@@ -1,4 +1,4 @@
-import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "../testFixtures/taskActionRefusals";
 /** @vitest-environment jsdom */
 
 import { makeTaskState, type TaskState } from "../types";
@@ -158,7 +158,11 @@ describe("Sidebar archive click guard", () => {
     const renderRow = (canManage: boolean) => {
       const state = {
         ...makeTaskState(7),
-        capabilities: { ...testTaskCapabilities, manage: canManage },
+        actionRefusals: {
+          ...testTaskActionRefusals,
+          manage: canManage ? null : "Task management is unavailable",
+          archive: canManage ? null : "Archiving is unavailable",
+        },
       };
       roots.render(
         withTaskLinks(

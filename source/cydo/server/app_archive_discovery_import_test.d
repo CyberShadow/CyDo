@@ -104,7 +104,7 @@ import cydo.protocol : ErrorOperation, TaskHistoryEndMessage, AskUserDraftUpdate
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
-	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
+	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
@@ -492,8 +492,8 @@ unittest
 		emitTaskReload: (int, TaskReloadReason, string) {},
 	));
 
-	auto caps = app.currentTaskCapabilities(*task);
-	assert(!caps.edit_message && !caps.edit_raw_event);
+	auto caps = app.currentTaskRefusals(*task);
+	assert(!caps.edit_message.isNull && !caps.edit_raw_event.isNull);
 	app.taskList.publisher.flush();
 	auto repliesBefore = fixture.socket.sent.length;
 	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.edit_message, tid: tid,
@@ -654,9 +654,224 @@ unittest
 	app.taskList.catalogChanged(tid);
 	app.taskList.publisher.flush();
 	const snapshot = jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task;
-	assert(!snapshot.capabilities.stop && !snapshot.canKill);
+	assert(!snapshot.action_refusals.get.stop.isNull && !snapshot.canKill);
 	assertRefused("kill", "This task does not support kill");
 	assert(fixture.session.stops == 0 && fixture.session.closes == 0);
+}
+
+@("A child history operation publishes the archive refusal for both the child and its ancestor")
+unittest
+{
+	import cydo.domain.tasks.model : HistoryLeaseKind;
+
+	auto scratch = TestDir("archive-history-lease");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	auto app = fixture.app;
+	auto socket = fixture.socket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+
+	auto parentTid = fixture.tid;
+	auto childTid = app.persistence.createTask();
+	auto projectPath = app.tasks[parentTid].projectPath;
+	app.tasks[childTid] = TaskData(childTid, "local", projectPath);
+	app.tasks[childTid].parentTid = parentTid;
+	app.tasks[childTid].installProcessQueue(new TaskProcessQueue(
+		(ProcessState state) => resolve(state), ProcessState.Dead,
+	));
+	foreach (tid; [parentTid, childTid])
+	{
+		app.tasks[tid].status = TaskStatus.active;
+		app.tasks[tid].agentName = "claude";
+		app.tasks[tid].agentSessionId = "saved-session";
+	}
+
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		tryGetTask: &app.tryGetArchiveTask,
+		snapshotTasks: &app.snapshotArchiveTasks,
+		updateTaskState: &app.updateArchiveTaskState,
+
+		runningWorkChanged: &app.taskList.catalogChanged,
+		sendAsyncError: &app.sendAsyncArchiveError,
+		markArchiveQueued: &app.markArchiveQueued,
+	), new TreeTurns);
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		taskAgent: &app.taskAgent,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
+		catalogChanged: &app.taskList.catalogChanged,
+		historyLeaseChanged: (int tid, bool) { app.archiveManager.taskChanged(tid); },
+	));
+
+	void assertPublishedArchiveRefusals(size_t start, Nullable!string expected)
+	{
+		app.taskList.publisher.flush();
+		Nullable!string[int] refusals;
+		foreach (frame; socket.sent[start .. $])
+		{
+			if (!jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
+				continue;
+			auto task = jsonParse!TestCatalogPublication(frame).task;
+			refusals[task.tid] = task.action_refusals.get.archive;
+		}
+		foreach (tid; [parentTid, childTid])
+		{
+			auto refusal = tid in refusals;
+			assert(refusal !is null && *refusal == expected,
+				format!"Unexpected published archive refusal for task %d"(tid));
+		}
+	}
+
+	foreach (tid; [parentTid, childTid])
+		assert(app.currentTaskRefusals(app.tasks[tid]).archive.isNull);
+
+	enum historyBusy = "Fork or undo is in progress";
+	void assertPublishedUndo(size_t start, Nullable!string expected)
+	{
+		app.taskList.publisher.flush();
+		foreach_reverse (frame; socket.sent[start .. $])
+		{
+			if (!jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
+				continue;
+			auto task = jsonParse!TestCatalogPublication(frame).task;
+			if (task.tid != childTid)
+				continue;
+			assert(task.action_refusals.get.undo == expected);
+			if (!expected.isNull)
+				assert(task.action_refusals.get.file_revert == expected);
+			return;
+		}
+		assert(false, "Missing child task update");
+	}
+
+	auto before = socket.sent.length;
+	auto release = app.taskSessionRunner.beginHistoryOperation(childTid, HistoryLeaseKind.mutation);
+	scope (exit) release();
+	auto reason = format!"Cannot archive: task %d is still running"(childTid);
+	assertPublishedArchiveRefusals(before, Nullable!string(reason));
+	assertPublishedUndo(before, Nullable!string(historyBusy));
+
+	foreach (dryRun; [true, false])
+	{
+		before = socket.sent.length;
+		app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.undo_task,
+			tid: childTid, anchor: "prompt", dry_run: dryRun, revert_conversation: true,
+			correlation_id: "undo-during-lease")));
+		assert(socket.sent.length == before + 1);
+		auto error = jsonParse!ErrorMessage(socket.sent[before]);
+		assert(error.type == "error" && error.tid == childTid && error.message == historyBusy);
+		assert(error.operation == (dryRun ? "undo_preview" : "undo")
+			&& error.correlation_id == "undo-during-lease");
+	}
+
+	foreach (tid; [parentTid, childTid])
+	{
+		before = socket.sent.length;
+		app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.set_archived,
+			tid: tid, content: JSONFragment(toJson("true")))));
+		assert(socket.sent.length == before + 1);
+		auto error = jsonParse!ErrorMessage(socket.sent[before]);
+		assert(error.type == "error" && error.tid == tid && error.message == reason);
+		assert(!app.tasks[tid].archived && !app.tasks[tid].archiving);
+	}
+
+	auto editRefusals = app.currentTaskRefusals(app.tasks[childTid]);
+	foreach (command, refusal; [
+		WsRequestType.edit_message: editRefusals.edit_message,
+		WsRequestType.edit_raw_event: editRefusals.edit_raw_event,
+	])
+	{
+		assert(refusal == "Fork or undo is in progress", command);
+		before = socket.sent.length;
+		app.handleWsMessage(socket.client, toJson(WsMessage(type: command,
+			tid: childTid, anchor: "prompt", seq: 0, content: JSONFragment(toJson("edit")))));
+		assert(socket.sent.length == before + 1);
+		assert(jsonParse!ErrorMessage(socket.sent[before]).message == refusal.get);
+	}
+
+	before = socket.sent.length;
+	release();
+	assertPublishedArchiveRefusals(before, Nullable!string.init);
+	assertPublishedUndo(before, Nullable!string.init);
+	drainNextTicks();
+}
+
+@("A sleeping child publishes and returns the archive refusal for itself and its ancestor")
+unittest
+{
+	auto scratch = TestDir("archive-sleeping-child");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	auto app = fixture.app;
+	auto socket = fixture.socket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+
+	const parentTid = fixture.tid;
+	const childTid = app.persistence.createTask();
+	app.tasks[childTid] = TaskData(childTid, "local", app.tasks[parentTid].projectPath);
+	auto child = childTid in app.tasks;
+	child.parentTid = parentTid;
+	foreach (tid; [parentTid, childTid])
+	{
+		app.tasks[tid].status = TaskStatus.active;
+		app.tasks[tid].agentName = "claude";
+		app.tasks[tid].installProcessQueue(new TaskProcessQueue(
+			(ProcessState state) => resolve(state), ProcessState.Dead,
+		));
+	}
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		taskAgent: &app.taskAgent,
+		taskTypeCatalog: app.taskTypeCatalog,
+	));
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		tryGetTask: &app.tryGetArchiveTask,
+		snapshotTasks: &app.snapshotArchiveTasks,
+		updateTaskState: &app.updateArchiveTaskState,
+
+		runningWorkChanged: &app.taskList.catalogChanged,
+		sendAsyncError: &app.sendAsyncArchiveError,
+		markArchiveQueued: &app.markArchiveQueued,
+	), new TreeTurns);
+
+	foreach (tid; [parentTid, childTid])
+		assert(app.currentTaskRefusals(app.tasks[tid]).archive.isNull);
+
+	Nullable!string[int] publishedArchiveRefusals(size_t start)
+	{
+		app.taskList.publisher.flush();
+		Nullable!string[int] refusals;
+		foreach (frame; socket.sent[start .. $])
+		{
+			if (!jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
+				continue;
+			auto task = jsonParse!TestCatalogPublication(frame).task;
+			refusals[task.tid] = task.action_refusals.get.archive;
+		}
+		return refusals;
+	}
+
+	auto before = socket.sent.length;
+	child.status = TaskStatus.sleeping;
+	auto blocked = publishedArchiveRefusals(before);
+	auto reason = format!"Cannot archive: task %d is still running"(childTid);
+	foreach (tid; [parentTid, childTid])
+	{
+		assert(tid in blocked && blocked[tid] == reason);
+		before = socket.sent.length;
+		app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.set_archived,
+			tid: tid, content: JSONFragment(toJson("true")))));
+		assert(socket.sent.length == before + 1);
+		auto error = jsonParse!ErrorMessage(socket.sent[before]);
+		assert(error.type == "error" && error.tid == tid && error.message == blocked[tid].get);
+		assert(!app.tasks[tid].archived && !app.tasks[tid].archiving);
+	}
+
+	before = socket.sent.length;
+	child.status = TaskStatus.active;
+	drainNextTicks();
+	auto cleared = publishedArchiveRefusals(before);
+	foreach (tid; [parentTid, childTid])
+		assert(tid in cleared && cleared[tid].isNull);
 }
 
 @("An import offer cannot be promoted while another task owns its live or saved session")
@@ -983,6 +1198,27 @@ unittest
 	fixture.requestHistory("remaining");
 	assert(fixture.driverReads == 2 && app.tasks[tid].history.isLoaded);
 	assert(fixture.base.socket.sent[$ - 1].canFind(`"type":"task_history_end"`));
+}
+
+@("Import offers publish the same Pause refusal that the browser receives")
+unittest
+{
+	auto scratch = TestDir("import-offer-pause");
+	auto fixture = new CodexOfferFixture(scratch.path);
+	scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto socket = fixture.base.socket;
+	auto tid = fixture.tid;
+	app.tasks[tid].title = "Import pause refusal fixture";
+	app.taskList.publisher.flush();
+	auto snapshot = jsonParse!TestCatalogPublication(socket.sent[$ - 1]).task;
+	assert(snapshot.tid == tid && snapshot.status == TaskStatus.importable);
+	auto reason = snapshot.action_refusals.get.pause.get;
+	assert(reason == "Import this session before using task commands");
+
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.pause, tid: tid)));
+	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
+	assert(error.type == "error" && error.tid == tid && error.message == reason);
 }
 
 @("A mixed importable scan publishes only the new offer")
@@ -2095,13 +2331,13 @@ unittest
 	drainNextTicks();
 }
 
-private TaskUpdatedMessage lastAdmissionUpdate(TestWebSocket socket, int tid, size_t since)
+private TestCatalogPublication lastAdmissionUpdate(TestWebSocket socket, int tid, size_t since)
 {
 	foreach_reverse (frame; socket.sent[since .. $])
 	{
-		if (jsonParse!TestPublicationProbe(frame).type != "task_updated")
+		if (!jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
 			continue;
-		auto update = jsonParse!TaskUpdatedMessage(frame);
+		auto update = jsonParse!TestCatalogPublication(frame);
 		if (update.task.tid == tid)
 			return update;
 	}
@@ -2165,8 +2401,8 @@ unittest
 	app.taskList.publisher.flush();
 	assert(historyReady !is null);
 	auto update = lastAdmissionUpdate(socket, tid, before);
-	assert(update.details.pause_unavailable.length != 0);
-	assert(update.task.capabilities.undo);
+	assert(!update.task.action_refusals.get.pause.isNull);
+	assert(update.task.action_refusals.get.undo.isNull);
 
 	before = socket.sent.length;
 	historyReady();
@@ -2223,28 +2459,18 @@ unittest
 	app.handleWsMessage(socket.client, end);
 	drainNextTicks();
 	assert(task.sessionEndPending && fixture.session.alive && !fixture.session.inputClosed);
-	app.taskList.publisher.flush();
-	bool refused;
-	foreach (frame; socket.sent[before .. $])
-	{
-		if (!jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
-			continue;
-		auto update = jsonParse!TestCatalogPublication(frame);
-		if (update.task.tid == tid)
-			refused = !update.task.capabilities.interrupt;
-	}
-	assert(refused);
-	enum refusal = "The session is not running";
+	auto refusal = lastAdmissionUpdate(socket, tid, before).task.action_refusals.get.interrupt;
+	assert(refusal == "The session is not running");
 
 	before = socket.sent.length;
 	app.handleWsMessage(socket.client, interrupt);
 	assert(socket.sent.length == before + 1);
 	auto error = jsonParse!ErrorMessage(socket.sent[before]);
-	assert(error.type == "error" && error.tid == tid && error.message == refusal);
+	assert(error.type == "error" && error.tid == tid && error.message == refusal.get);
 	assert(fixture.session.interrupts == 1);
 }
 
-@("Sealing a draft refuses settings writes while the task is starting")
+@("Sealing a draft publishes the starting refusal for settings writes")
 unittest
 {
 	auto scratch = TestDir("starting-draft-admission");
@@ -2261,12 +2487,12 @@ unittest
 	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
 	runner.binding.session = null;
 
-	size_t before;
+	auto before = socket.sent.length;
 	auto seal = testSealDraft(app, tid, "start this draft", "00000000-0000-4000-8000-000000000022");
 	app.handleWsMessage(socket.client, toJson(seal));
 	assert(!task.firstSubmissionAccepted && task.outbox.length == 1);
-	assert(!app.currentTaskCapabilities(*task).configure);
-	enum refusal = "The task is starting";
+	auto refusals = lastAdmissionUpdate(socket, tid, before).task.action_refusals.get;
+	assert(refusals.configure == "The task is starting" && refusals.overrides == refusals.configure);
 	foreach (command; [WsRequestType.set_task_overrides, WsRequestType.set_agent_name])
 	{
 		auto request = WsMessage(type: command, tid: tid, agent_name: "test",
@@ -2274,7 +2500,7 @@ unittest
 		before = socket.sent.length;
 		app.handleWsMessage(socket.client, toJson(request));
 		assert(socket.sent.length == before + 1);
-		assertTaskWriteResult(socket.sent[before], request, refusal);
+		assertTaskWriteResult(socket.sent[before], request, refusals.configure.get);
 	}
 	// A paused launch drain leaves the seal observable without launching a process.
 	task.paused = true;

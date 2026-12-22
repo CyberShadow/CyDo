@@ -12,7 +12,7 @@ import cydo.agent.session : AgentSession, InputState;
 
 import cydo.agent.contract : Agent;
 import cydo.domain.tasks.model : TaskData;
-import cydo.protocol : CatalogBase, TaskCapabilities, TaskCreatedMessage, TaskLiveModel,
+import cydo.protocol : CatalogBase, TaskActionRefusals, TaskCreatedMessage, TaskLiveModel,
 	TaskCatalogRow, TaskDetails, TaskDetailsMessage, TaskStatus;
 import cydo.web.catalog_publisher : CatalogPublisher, CatalogPublisherHost;
 public import cydo.web.catalog_store : TaskLaunchAvailability;
@@ -81,12 +81,11 @@ struct TaskListHost
 	void delegate(scope void delegate(ref TaskData td)) forEachTask;
 	AgentSession delegate(int tid, Nullable!TaskLiveModel* liveModel) sessionForTask;
 	bool delegate(int tid, out string killScope, bool permitsStop) taskCanKill;
-	string delegate(const TaskData* td) pauseUnavailable;
 	string delegate(ref TaskData td, AgentSession liveSession) imageInputUnavailable;
 	int[] delegate(int tid) dependents;
 	void delegate(int tid) prepareTask;
 	string delegate(const TaskData* td) tryEffectiveCwd;
-	TaskCapabilities delegate(ref TaskData td, Agent* resolved, Agent* runtime, bool* killAllowed) capabilities;
+	TaskActionRefusals delegate(ref TaskData td, Agent* resolved, Agent* runtime, bool* killAllowed) actionRefusals;
 	string delegate(int tid) usageAgent;
 	string delegate(int tid) usageModel;
 	long delegate() draftImageSequence;
@@ -330,7 +329,7 @@ final class TaskList
 
 	string encodeTaskCreated(TaskCreatedMessage message)
 	{
-		message.capabilities = host.capabilities(*host.getTask(message.tid), null, null, null);
+		message.action_refusals = host.actionRefusals(*host.getTask(message.tid), null, null, null);
 		return toJson(message);
 	}
 
@@ -346,11 +345,11 @@ final class TaskList
 		string killScope;
 		Agent agent;
 		bool killAllowed = true;
-		auto caps = host.capabilities(td, &agent, null, &killAllowed);
+		auto caps = host.actionRefusals(td, &agent, null, &killAllowed);
 		auto canKill = host.taskCanKill(td.tid, killScope, killAllowed);
 		const alive = session !is null && session.alive;
 		return buildCatalogRow(td, 0, alive, host.tryEffectiveCwd(&td),
-			availability.browseOnly, caps, canKill, host.usageAgent(td.tid), host.usageModel(td.tid),
+			availability.browseOnly, Nullable!TaskActionRefusals(caps), canKill, host.usageAgent(td.tid), host.usageModel(td.tid),
 			agent is null ? null : to!string(agent.driver), host.imageInputUnavailable(td, alive ? session : null),
 			liveModel);
 	}
@@ -359,13 +358,13 @@ final class TaskList
 	{
 		Agent runtimeAgent;
 		bool killAllowed = true;
-		host.capabilities(td, null, &runtimeAgent, &killAllowed);
+		host.actionRefusals(td, null, &runtimeAgent, &killAllowed);
 		string killScope;
 		host.taskCanKill(td.tid, killScope, killAllowed);
 		auto session = host.sessionForTask(td.tid, null);
 		return buildTaskDetails(td,
 			availability.importDestinations, availability.importUnavailableReason,
-			runtimeAgent is null ? null : to!string(runtimeAgent.driver), host.pauseUnavailable(&td),
+			runtimeAgent is null ? null : to!string(runtimeAgent.driver),
 			killScope, snapshotInputState(session), session !is null && td.sessionEndPending);
 	}
 
@@ -411,7 +410,7 @@ version (unittest) private final class TaskListFixture
 	TaskLaunchAvailability[int] availability;
 	string[int] importHistoryPaths;
 	long draftImageSequence;
-	TaskCapabilities[int] capabilities;
+	TaskActionRefusals[int] actionRefusals;
 	string[int] imageRefusals;
 	ClientHub hub;
 	TestClient socket;
@@ -431,11 +430,10 @@ version (unittest) private final class TaskListFixture
 			},
 			sessionForTask: (int, Nullable!TaskLiveModel*) => null,
 			taskCanKill: (int, out string, bool) => false,
-			pauseUnavailable: (const TaskData*) => cast(string) null,
 			imageInputUnavailable: (ref TaskData task, AgentSession) => imageRefusals.get(task.tid, null),
 			tryEffectiveCwd: (const TaskData* task) => task.projectPath,
-			capabilities: (ref TaskData task, Agent*, Agent*, bool*) =>
-				capabilities.get(task.tid, TaskCapabilities.init),
+			actionRefusals: (ref TaskData task, Agent*, Agent*, bool*) =>
+				actionRefusals.get(task.tid, TaskActionRefusals.init),
 			usageAgent: (int) => cast(string) null,
 			usageModel: (int) => cast(string) null,
 			draftImageSequence: () => draftImageSequence,
@@ -587,10 +585,10 @@ unittest
 	assert(deleted.type == "task_deleted" && deleted.tid == 7);
 	readDetails(9, "independent");
 
-	fixture.capabilities[9] = TaskCapabilities(promote: true);
+	fixture.actionRefusals[9] = TaskActionRefusals(manage: Nullable!string("Refused manage"));
 	auto message = TaskCreatedMessage("task_created", 9);
 	auto created = jsonParse!TaskCreatedMessage(list.encodeTaskCreated(message));
-	assert(created.capabilities == fixture.capabilities[9]);
+	assert(created.action_refusals == fixture.actionRefusals[9]);
 }
 
 @("Catalog resume covers both sides of the socket join in its revision cut")

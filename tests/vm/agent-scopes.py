@@ -230,7 +230,7 @@ with subtest("an idle resumed Claude task can be paused"):
     tid = assert_scoped_turn("vm-idle-resume", slice_name)
     assert not client("kill", tid).get("alive", False)
     resumed = client("resume", tid)
-    assert resumed.get("alive", False) and not resumed.get("isProcessing", False) and resumed.get("pause_unavailable") is None, resumed
+    assert resumed.get("alive", False) and not resumed.get("isProcessing", False) and resumed.get("action_refusals", {}).get("pause") is None, resumed
     _, group, _ = task_scope(tid, slice_name)
     paused = client("pause", tid)
     assert paused.get("paused", False), paused

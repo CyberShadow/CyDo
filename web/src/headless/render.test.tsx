@@ -13,12 +13,15 @@ import {
 import type { HarnessClient } from "./client";
 import { closeSnapshots } from "./snapshot";
 import { follow, messageListView, taskView, welcomeView } from "./render";
-import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "../testFixtures/taskActionRefusals";
 
 function makeTaskState(
   ...args: Parameters<typeof makeBaseTaskState>
 ): ReturnType<typeof makeBaseTaskState> {
-  return { ...makeBaseTaskState(...args), capabilities: testTaskCapabilities };
+  return {
+    ...makeBaseTaskState(...args),
+    actionRefusals: testTaskActionRefusals,
+  };
 }
 
 const waitFor: HarnessClient["waitFor"] = async (label, find) => {

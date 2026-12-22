@@ -4,7 +4,7 @@ import type {
   TaskCreatedMessage,
   DraftUpdatedMessage,
 } from "../protocol";
-import { testTaskCapabilities } from "./taskCapabilities";
+import { testTaskActionRefusals } from "./taskActionRefusals";
 
 export function agentInfoEntry(
   entry: Pick<AgentInfoEntry, "name" | "driver" | "availability"> &
@@ -37,7 +37,6 @@ export function taskListEntry(
     canKill: entry.alive ?? false,
     killScope: null,
     paused: false,
-    pause_unavailable: null,
     needsAttention: false,
     hasPendingQuestion: false,
     notificationBody: "",
@@ -66,7 +65,7 @@ export function taskListEntry(
     created_at: 0,
     last_active: 0,
     overrides: {},
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
     resource_id: "",
     resource_missing: false,
     tool_use_id: "",
@@ -85,7 +84,7 @@ export function taskCreatedMessage(
     parent_tid: 0,
     relation_type: "",
     correlation_id: "",
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
     ...entry,
   };
 }

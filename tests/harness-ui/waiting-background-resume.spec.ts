@@ -34,6 +34,7 @@ test(
     rmSync(childRelease, { force: true });
     try {
       const events: ParentEvent[] = [];
+      let lastStatus: Extract<ParentEvent, { kind: "status" }> | undefined;
       page.on("websocket", (ws) => {
         ws.on("framereceived", (frame) => {
           try {
@@ -46,11 +47,15 @@ test(
               data.task?.tid === 1 &&
               typeof data.task.status === "string"
             ) {
-              events.push({
-                kind: "status",
-                status: data.task.status,
-                isProcessing: data.task.isProcessing ?? false,
-              });
+              const status = data.task.status;
+              const isProcessing = data.task.isProcessing ?? false;
+              if (
+                lastStatus?.status !== status ||
+                lastStatus.isProcessing !== isProcessing
+              ) {
+                lastStatus = { kind: "status", status, isProcessing };
+                events.push(lastStatus);
+              }
             } else if (data.tid === 1 && typeof data.event?.type === "string") {
               events.push({
                 kind: "output",

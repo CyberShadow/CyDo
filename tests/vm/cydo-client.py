@@ -136,7 +136,7 @@ def run(args):
                 if frame.get("type") in TASK_UPDATES:
                     task = frame["task"]
                     if (task["tid"] == tid and task.get("alive", False) and not task.get("isProcessing", False)
-                            and frame["details"].get("pause_unavailable") is None):
+                            and task.get("action_refusals", {}).get("pause") is None):
                         return task | frame["details"]
         if args.command in ("pause", "unpause", "kill") and not getattr(args, "wait_turn", False):
             request = {"type": args.command, "tid": tid}
@@ -185,11 +185,13 @@ def run(args):
                 "correlation_id": nonce,
             }))
         if args.command == "expect-paused-rejection":
+            reason = tasks[tid]["action_refusals"]["send"]
+            assert reason == "Task is paused", tasks[tid]
             deadline = time.monotonic() + HANG_TIMEOUT
             while True:
                 frame = receive(ws, deadline, allow_rejection=True)
                 if frame.get("type") == "task_write_result" and frame.get("correlation_id") == nonce:
-                    assert frame["tid"] == tid and frame["error"] == "Task is paused", frame
+                    assert frame["tid"] == tid and frame["error"] == reason, frame
                     return frame
 
         titles = []

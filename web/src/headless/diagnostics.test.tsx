@@ -16,7 +16,7 @@ import type { AgnosticEvent } from "../protocol";
 import type { TaskState } from "../types";
 import { agentMessageHandlingFailedSubject } from "./diagnostics";
 import { TaskModel } from "./taskModel";
-import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "../testFixtures/taskActionRefusals";
 
 function renderAssistant(task: TaskState): HTMLElement {
   const message = task.messages.find((entry) => entry.type === "assistant")!;
@@ -393,7 +393,7 @@ describe("unknownAgentData", () => {
         input_state: "ready" as const,
         agent_bound: true,
         isProcessing: true,
-        capabilities: testTaskCapabilities,
+        action_refusals: testTaskActionRefusals,
         driver: "claude",
         runtime_driver: "claude",
       }),

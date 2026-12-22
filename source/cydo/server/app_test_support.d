@@ -105,7 +105,7 @@ import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, G
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
-	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
+	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskActionRefusals, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
@@ -4145,21 +4145,23 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		app.onClaudeTranscriptRow(id, row, events);
 	};
 
-	string latestPublishedPauseReason(size_t since)
+	TaskActionRefusals latestPublishedRefusals(size_t since)
 	{
 		foreach_reverse (payload; fixture.socket.sent[since .. $])
 		{
-			if (jsonParse!TestPublicationProbe(payload).type != "task_updated")
+			if (!jsonParse!TestPublicationProbe(payload).isCatalogUpdate)
 				continue;
-			auto taskUpdate = jsonParse!TaskUpdatedMessage(payload);
+			auto taskUpdate = jsonParse!TestCatalogPublication(payload);
 			auto task = taskUpdate.task;
 			if (task.tid == tid)
-				return taskUpdate.details.pause_unavailable;
+				return taskUpdate.task.action_refusals.get;
 		}
 		assert(false, "Expected a new task snapshot for Claude Undo");
 	}
 
-	const initialPauseReason = app.taskList.publisher.detailsFor(tid).pause_unavailable;
+	string latestPublishedPauseReason(size_t since) => latestPublishedRefusals(since).pause.get(null);
+
+	const initialPauseReason = app.currentTaskRefusals(app.tasks[tid]).pause.get(null);
 	enum undoPauseReason = "Undo is in progress";
 	assert(initialPauseReason != undoPauseReason);
 
@@ -4175,6 +4177,20 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	drainNextTicks();
 	assert(td.nativeUndoState == NativeUndoState.inFlight, fixture.socket.sent.join("\n"));
 	assert(latestPublishedPauseReason(beforeAdmission) == undoPauseReason);
+	auto duringUndo = latestPublishedRefusals(beforeAdmission);
+	enum deliveryBlocked = "Native undo is in progress";
+	assert(duringUndo.send == deliveryBlocked && duringUndo.approve_retry == deliveryBlocked);
+	{
+		auto sender = new TestWebSocket;
+		scope (exit) sender.disconnectIfConnected("test complete", DisconnectType.requested);
+		registerTestWebSocket(app, sender);
+		auto seal = testSealDraft(app, tid, "blocked by undo", "00000000-0000-4000-8000-000000000022");
+		app.handleWsMessage(sender.client, toJson(seal));
+		assertTaskWriteResult(sender.sent[$ - 1], seal, duringUndo.send.get);
+		assert(td.outbox.length == 0);
+		app.handleWsMessage(sender.client, toJson(WsMessage(type: WsRequestType.approve_retry, tid: tid)));
+		assert(jsonParse!ErrorMessage(sender.sent[$ - 1]).message == duringUndo.approve_retry.get);
+	}
 	const beforeSettlement = fixture.socket.sent.length;
 
 	auto wireCount(string type)
@@ -4241,8 +4257,7 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	drainNextTicks();
 	if (scenario == Scenario.exitBeforeMarker)
 	{
-		auto details = app.taskList.publisher.detailsFor(tid);
-		assert(details.pause_unavailable == "Task is ending", toJson(details));
+		assert(latestPublishedPauseReason(beforeSettlement) == "Task is ending");
 	}
 	else
 		assert(latestPublishedPauseReason(beforeSettlement) == initialPauseReason);
@@ -4288,16 +4303,20 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 			// The retired session is no longer mapped when the next user seals.
 			app.taskSessionRunner = new GatedSubmissionRunner(app, null);
 			enum correlation = "00000000-0000-4000-8000-000000000003";
-			td.draft = "blocked by undo";
-			auto seal = testSealDraft(app, tid, td.draft, correlation);
+			auto seal = testSealDraft(app, tid, "blocked by undo", correlation);
+			app.taskList.catalogChanged(tid);
+			app.taskList.publisher.flush();
+			auto refusedSend = jsonParse!TaskUpdatedMessage(sender.sent[$ - 1]).task.action_refusals.get.send.get;
+			assert(refusedSend.canFind("sends are blocked only in this running CyDo process"));
 			app.handleWsMessage(sender.client, toJson(seal));
-			assertTaskWriteResult(sender.sent[$ - 1], seal,
-				"The agent may already have changed or lost history; sends are blocked only in this running CyDo process");
-			assert(td.draft == "blocked by undo" && td.outbox.length == 0);
+			assertTaskWriteResult(sender.sent[$ - 1], seal, refusedSend);
+			assert(td.outbox.length == 0);
 		}
 		return;
 	}
 
+	auto settled = latestPublishedRefusals(beforeSettlement);
+	assert(settled.send.isNull && settled.approve_retry.isNull);
 	assert(td.nativeUndoState == NativeUndoState.idle);
 	assert(reloads == 1 && wireCount("task_reload") == 1 && wireCount("undo_result") == 1);
 	assert(td.history.generation > generation);
@@ -4562,8 +4581,8 @@ version (unittest) package(cydo.server) struct TaskTypeLoadNoticeFixture
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int tid) => tid in app.tasks,
-			taskAgent: &app.taskAgent,
 			taskTypeLoadRefusal: &app.taskTypeLoadRefusal,
+			taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog,
 		));
 	}
@@ -6027,6 +6046,7 @@ unittest
 		task.agentSessionId = "accepted-session";
 		auto runner = new GatedSubmissionRunner(app, null, false, TaskSessionRunnerHost(
 			broadcastHistoryOperations: (int) {},
+			pauseAvailabilityChanged: &app.schedulePauseAvailability,
 		));
 		app.taskSessionRunner = runner;
 		size_t launches;
@@ -6050,13 +6070,21 @@ unittest
 		default: assert(0);
 		}
 
+		if (runner.nativeHistorySourceOperationInProgress(tid))
+			drainNextTicks();
+		else
+			app.taskList.catalogChanged(tid);
+			app.taskList.publisher.flush();
+		auto snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
+		assert(snapshot.tid == tid && snapshot.action_refusals.get.resume == reason);
+
 		auto request = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "resume");
 		auto before = fixture.socket.sent.length;
 		app.handleWsMessage(fixture.socket.client, toJson(request));
 		drainNextTicks();
 		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
 		assert(replies.length == 1, reason);
-		assertTaskWriteResult(replies[0], request, reason);
+		assertTaskWriteResult(replies[0], request, snapshot.action_refusals.get.resume.get);
 		assert(launches == 0 && !task.processQueue.alivePending && runner.sessionForTask(tid) is null);
 	}
 }

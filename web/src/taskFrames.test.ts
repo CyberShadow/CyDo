@@ -47,7 +47,7 @@ import {
 } from "./taskProjections";
 import { makeTaskState, type TaskState, type UndoPending } from "./types";
 import { fieldsOfClass } from "./taskStateFields";
-import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "./testFixtures/taskActionRefusals";
 
 it.each([
   ["normal", {}, true, true],
@@ -62,7 +62,11 @@ it.each([
       ...makeTaskState(),
       ...flags,
       composerSendBlocked: false,
-      capabilities: { ...testTaskCapabilities, draft, send },
+      actionRefusals: {
+        ...testTaskActionRefusals,
+        draft: draft ? null : "Drafts are unavailable",
+        send: send ? null : "Sending is unavailable",
+      },
     });
     expect(projection.canCompose).toBe(draft);
     expect(projection.composerSendBlocked).toBe(!send);
@@ -110,7 +114,7 @@ const entry: TaskSnapshotFixture = taskListEntry({
   child_count: 2,
   browse_only: false,
   title: "Investigate replay",
-  capabilities: testTaskCapabilities,
+  action_refusals: testTaskActionRefusals,
   workspace: "/workspace",
   project_path: "/workspace/project",
   task_type: "review",
@@ -240,7 +244,10 @@ it("projects published Kill for an unpaused task without stop capability", () =>
     alive: false,
     paused: false,
     canKill: true,
-    capabilities: { ...testTaskCapabilities, stop: false },
+    action_refusals: {
+      ...testTaskActionRefusals,
+      stop: "Ending is unavailable",
+    },
   };
   const task = taskStateFromFixture(snapshot, undefined, undefined);
   expect(sessionChrome(task).canKill).toBe(true);
@@ -1051,7 +1058,7 @@ it("clears a pending Pi dialog when replacement history fails after reload", () 
       driver: "pi",
       alive: true,
       historyLoaded: true,
-      capabilities: testTaskCapabilities,
+      actionRefusals: testTaskActionRefusals,
     },
     {
       type: "agent_dialog",

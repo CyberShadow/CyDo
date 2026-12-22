@@ -337,7 +337,7 @@ export function resetTaskForHistoryReplay(
   return {
     ...reset,
     historyTotal: total,
-    // The full replay snapshot compares capabilities against the same socket’s last state.
+    // The full replay snapshot compares action refusals against the same socket’s last state.
     historyOperations: task.historyOperations,
     historyReceived: 0,
     preReloadDrafts: task.preReloadDrafts,

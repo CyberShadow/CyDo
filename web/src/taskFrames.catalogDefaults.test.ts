@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import type { TaskCatalogRow } from "./protocol";
 import { taskStateFromCatalogRow } from "./taskFrames";
 import { taskIndexKeys } from "./taskProjections";
-import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "./testFixtures/taskActionRefusals";
 import { makeTaskState, type TaskState } from "./types";
 
 const catalogDefaults = {
@@ -37,7 +37,7 @@ const entry = {
   child_count: 0,
   canKill: false,
   paused: false,
-  capabilities: testTaskCapabilities,
+  action_refusals: testTaskActionRefusals,
   resource_missing: false,
 } satisfies Omit<TaskCatalogRow, keyof typeof catalogDefaults>;
 

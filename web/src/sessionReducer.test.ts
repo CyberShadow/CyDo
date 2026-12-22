@@ -3,7 +3,7 @@ import {
   type HistoryOperation,
 } from "./historyWindowTestHelpers";
 import { fixtureEventStream } from "./testing/isolatedEventFixtures";
-import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "./testFixtures/taskActionRefusals";
 import { describe, expect, it } from "vitest";
 import {
   reduceMessage,
@@ -624,7 +624,7 @@ describe("agent notices and command output", () => {
 describe("session init and metadata reducers", () => {
   it("preserves the task capabilities when applying session init", () => {
     const task = reduceMessage(
-      { ...makeTaskState(1), capabilities: testTaskCapabilities },
+      { ...makeTaskState(1), actionRefusals: testTaskActionRefusals },
       {
         type: "session/init",
         session_id: "sid",
@@ -637,7 +637,7 @@ describe("session init and metadata reducers", () => {
       },
     );
 
-    expect(task.capabilities).toBe(testTaskCapabilities);
+    expect(task.actionRefusals).toBe(testTaskActionRefusals);
   });
 
   it("bootstraps session state from init, then applies metadata as a model update", () => {

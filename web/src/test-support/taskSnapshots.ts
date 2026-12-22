@@ -15,18 +15,13 @@ export type TaskSnapshotFixture = Omit<
 > &
   Omit<
     TaskDetails,
-    | "runtime_driver"
-    | "killScope"
-    | "pause_unavailable"
-    | "import_unavailable_reason"
-    | "input_state"
+    "runtime_driver" | "killScope" | "import_unavailable_reason" | "input_state"
   > & {
     status?: TaskCatalogRow["status"];
     draft_images?: DraftImageList;
     runtime_driver?: string | null;
     driver?: string | null;
     killScope?: string | null;
-    pause_unavailable?: string | null;
     notificationBody?: string | null;
     input_state?: TaskDetails["input_state"] | "stopped";
     import_unavailable_reason?:
@@ -47,7 +42,6 @@ export function taskUpdateFixture(
     killScope,
     driver,
     runtime_driver,
-    pause_unavailable,
     creator_tid,
     created_at,
     import_workspaces,
@@ -71,7 +65,6 @@ export function taskUpdateFixture(
       input_state: input_state === "stopped" ? undefined : input_state,
       condition_wait,
       runtime_driver: runtime_driver ?? undefined,
-      pause_unavailable: pause_unavailable ?? undefined,
       killScope: killScope ?? undefined,
       creator_tid,
       created_at,

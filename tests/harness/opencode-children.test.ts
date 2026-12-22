@@ -488,8 +488,14 @@ for (const action of ["interrupt", "end"] as const) {
             "owner lease closes",
             () => client.tasks.get(owner)?.alive === false,
           );
-          assert.equal(client.tasks.get(child)?.capabilities?.send, false);
-          assert.equal(client.tasks.get(child)?.capabilities?.draft, false);
+          assert.equal(
+            typeof client.tasks.get(child)?.actionRefusals?.send,
+            "string",
+          );
+          assert.equal(
+            typeof client.tasks.get(child)?.actionRefusals?.draft,
+            "string",
+          );
           await client.reloadHistory(child);
           assert.equal(client.tasks.get(child)?.status, "completed");
           assert.ok(client.toolBlocks(child, "opencode/shell")[0]?.result);
@@ -653,7 +659,7 @@ harnessTest(
     client.resumeTask(owner);
     await client.waitFor(
       "rediscovered child accepts direct input",
-      () => client.tasks.get(tid)?.capabilities?.send,
+      () => client.tasks.get(tid)?.actionRefusals?.send === null,
     );
     const followUp = "child reply after restart";
     const followUpPrompt = `reply with "${followUp}"`;
@@ -792,7 +798,7 @@ harnessTest(
       ).toBeVisible();
       await client.waitFor(
         "resumed child route",
-        () => client.tasks.get(child)?.capabilities?.send,
+        () => client.tasks.get(child)?.actionRefusals?.send === null,
       );
       client.subscribeHistory(child);
       await client.waitForHistory();

@@ -15,7 +15,7 @@ import cydo.domain.tasks.model : ProcessState, TaskData, TaskProcessQueue, TaskW
 import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.mcp : McpResult;
-import cydo.protocol : CydoMeta, ContentBlock, TaskCapabilities, TaskStatus;
+import cydo.protocol : CydoMeta, ContentBlock, TaskActionRefusals, TaskStatus;
 import cydo.workflow.batch.registry : BatchHandle;
 import cydo.workflow.mailbox : MailboxEvent;
 import cydo.workflow.sessions.task_runner : TaskSessionRunnerHost;

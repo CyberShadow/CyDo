@@ -225,7 +225,8 @@ async function expectSendRefused(client: HarnessClient, tid: number) {
     ),
   );
   assert.ok("type" in result && result.type === "task_write_result");
-  assert.equal(result.error, "This task does not support seal_draft");
+  assert.equal(typeof task.actionRefusals?.send, "string");
+  assert.equal(result.error, task.actionRefusals?.send);
 }
 
 for (const mode of ["sync", "background"]) {
@@ -243,14 +244,17 @@ for (const mode of ["sync", "background"]) {
       await responseGate(gate, "GET");
       try {
         const child = await subagentTask(client, owner);
-        await client.waitFor("running child accepts input and Interrupt", () => {
-          const task = client.tasks.get(child);
-          return (
-            task?.isProcessing &&
-            task.capabilities?.send &&
-            task.capabilities.interrupt
-          );
-        });
+        await client.waitFor(
+          "running child accepts input and Interrupt",
+          () => {
+            const task = client.tasks.get(child);
+            return (
+              task?.isProcessing &&
+              task.actionRefusals?.send === null &&
+              task.actionRefusals.interrupt === null
+            );
+          },
+        );
         if (mode === "background") {
           await expect(
             (await taskView(client, owner)).locator(".btn-background", {
@@ -284,8 +288,8 @@ for (const mode of ["sync", "background"]) {
         await client.waitForTurnIdle(
           child,
           (task) =>
-            task.capabilities?.interrupt === false &&
-            task.capabilities.send === false,
+            typeof task.actionRefusals?.interrupt === "string" &&
+            typeof task.actionRefusals.send === "string",
         );
         await client.waitFor("interrupted subagent result", () =>
           client.frames.some(
@@ -299,14 +303,16 @@ for (const mode of ["sync", "background"]) {
         await expectReply(client, owner, "spawn child done");
         await client.waitForTurnIdle(owner, (task) => task.alive);
 
-        const outcomes = client.frames.slice(cursor).flatMap((frame) =>
-          "event" in frame &&
-          frame.tid === child &&
-          frame.event.type === "user_message/consumed" &&
-          frame.event.correlation_id === correlation
-            ? [frame.event.consumed_as]
-            : [],
-        );
+        const outcomes = client.frames
+          .slice(cursor)
+          .flatMap((frame) =>
+            "event" in frame &&
+            frame.tid === child &&
+            frame.event.type === "user_message/consumed" &&
+            frame.event.correlation_id === correlation
+              ? [frame.event.consumed_as]
+              : [],
+          );
         assert.deepEqual(outcomes, ["cancelled"], "accepted steer settlement");
         await expect(promptRows).toHaveCount(0);
 
@@ -339,8 +345,8 @@ harnessTest(
     await client.waitForTurnIdle(
       child,
       (task) =>
-        task.capabilities?.stop === true &&
-        task.capabilities.interrupt === false,
+        task.actionRefusals?.stop === null &&
+        typeof task.actionRefusals?.interrupt === "string",
     );
     await expect(
       (await taskView(client, child)).locator(".btn-banner-end"),
@@ -349,7 +355,8 @@ harnessTest(
     await client.waitForTurnIdle(
       child,
       (task) =>
-        task.capabilities?.stop === false && task.capabilities.send === false,
+        typeof task.actionRefusals?.stop === "string" &&
+        typeof task.actionRefusals.send === "string",
     );
     await expectSendRefused(client, child);
     await expectReply(client, owner, "spawn child done");
@@ -360,7 +367,7 @@ harnessTest(
 function waitForChildInput(client: HarnessClient, tid: number) {
   return client.waitForTurnIdle(
     tid,
-    (task) => task.capabilities?.send === true,
+    (task) => task.actionRefusals?.send === null,
   );
 }
 
@@ -497,7 +504,7 @@ harnessTest(
       child = await subagentTask(client, owner);
       await client.waitFor("running child accepts input", () => {
         const task = client.tasks.get(child);
-        return task?.isProcessing && task.capabilities?.send;
+        return task?.isProcessing && task.actionRefusals?.send === null;
       });
       const cursor = client.frames.length;
       correlation = client.sendMessage(child, prompt);
@@ -568,7 +575,7 @@ harnessTest(
     await expectReply(client, owner, "resumed-owner-ok");
     await client.waitForTurnIdle(owner, (task) => task.alive);
     const history = await client.reloadHistory(child);
-    assert.equal(history.capabilities?.send, false);
+    assert.equal(typeof history.actionRefusals?.send, "string");
     await expectReply(client, child, "before-owner-restart");
     await expectSendRefused(client, child);
   },
@@ -710,7 +717,7 @@ for (const mode of ["promoted", "background"]) {
         const child = await subagentTask(client, owner);
         await client.waitFor(
           "running child is interruptible",
-          () => client.tasks.get(child)?.capabilities?.interrupt,
+          () => client.tasks.get(child)?.actionRefusals?.interrupt === null,
         );
         const { itemId } = await client.waitForOne("owner's task call", () =>
           client.toolBlocks(owner, "copilot/task"),
@@ -744,12 +751,13 @@ for (const mode of ["promoted", "background"]) {
         await backend.start();
         await client.reconnect();
         const childHistory = await client.reloadHistory(child);
-        assert.equal(childHistory.capabilities?.interrupt, false);
-        assert.equal(childHistory.capabilities?.send, false);
+        assert.equal(typeof childHistory.actionRefusals?.interrupt, "string");
+        assert.equal(typeof childHistory.actionRefusals?.send, "string");
         await client.reloadHistory(owner);
         await client.waitForTurnIdle(
           owner,
-          (task) => task.alive && task.historyOperations?.compact?.ready === true,
+          (task) =>
+            task.alive && task.historyOperations?.compact?.ready === true,
         );
 
         if (mode === "promoted") {
@@ -758,15 +766,21 @@ for (const mode of ["promoted", "background"]) {
 
           const cursor = client.frames.length;
           await client.reloadHistory(owner);
-          assert.equal(nativeTask()?.status, "killed", "reloaded live owner card");
-          const terminals = client.frames.slice(cursor).flatMap((frame) =>
-            "event" in frame &&
-            frame.tid === owner &&
-            frame.event.type === "task/notification" &&
-            frame.event.tool_use_id === itemId
-              ? [frame.event.status]
-              : [],
+          assert.equal(
+            nativeTask()?.status,
+            "killed",
+            "reloaded live owner card",
           );
+          const terminals = client.frames
+            .slice(cursor)
+            .flatMap((frame) =>
+              "event" in frame &&
+              frame.tid === owner &&
+              frame.event.type === "task/notification" &&
+              frame.event.tool_use_id === itemId
+                ? [frame.event.status]
+                : [],
+            );
           assert.deepEqual(terminals, ["killed"]);
         } else {
           const journal = historyRecordsIfPresent(owner);
@@ -950,7 +964,7 @@ harnessTest(
       await client.waitFor(
         "running child disables owner history operations",
         () =>
-          client.tasks.get(child)?.capabilities?.interrupt &&
+          client.tasks.get(child)?.actionRefusals?.interrupt === null &&
           client.tasks.get(owner)?.historyOperations?.compact?.ready !== true,
       );
       const reason =
@@ -992,9 +1006,9 @@ harnessTest(
       owner,
       (task) => task.historyOperations?.compact?.ready === true,
     );
-    await client.waitFor("owner Fork and Undo capabilities return", () => {
-      const capabilities = client.tasks.get(owner)?.capabilities;
-      return capabilities?.fork && capabilities.undo;
+    await client.waitFor("owner Fork and Undo become available again", () => {
+      const actionRefusals = client.tasks.get(owner)?.actionRefusals;
+      return actionRefusals?.fork === null && actionRefusals.undo === null;
     });
     await expectReply(client, owner, "root-mutation-anchor");
   },

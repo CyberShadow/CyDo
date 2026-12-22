@@ -3836,7 +3836,7 @@ version (unittest) private final class FileHistoryPipelineFixture
 	HistoryEventPipeline pipeline;
 	TestClient client;
 	bool deleted;
-	string pauseUnavailable;
+	string runtimeDriver;
 	string[] calls;
 	ResourceDiscovery[] discoveries;
 	string[] publications;
@@ -3858,7 +3858,7 @@ version (unittest) private final class FileHistoryPipelineFixture
 			normalizeKnownSystemMessageMeta: (string event, int) => event,
 			historyOperations: (int, Agent) => HistoryOperations.init,
 			sendTaskDetails: (Client ws, int id) => (cast(TestClient) ws).sendForTest(
-				Data(toJson(TaskDetailsMessage(tid: id, details: TaskDetails(pause_unavailable: pauseUnavailable))).representation)),
+				Data(toJson(TaskDetailsMessage(tid: id, details: TaskDetails(runtime_driver: runtimeDriver))).representation)),
 			taskState: (int id) => TaskStateMessage(tid: id),
 			subscribe: (Client, int, Nullable!HistoryOperations, ulong) {},
 			subscribers: (int) => cast(Client[]) null,
@@ -3947,7 +3947,7 @@ version (unittest) private final class FileHistoryPipelineFixture
 		assert(frames.length == task.history.length + 4);
 		auto details = jsonParse!TaskDetailsMessage(frames[0]);
 		assert(details.type == "task_details" && details.tid == id);
-		assert(details.details.pause_unavailable == pauseUnavailable);
+		assert(details.details.runtime_driver == runtimeDriver);
 		auto start = jsonParse!TaskHistoryStartMessage(frames[1]);
 		assert(start.type == "task_history_start" && start.tid == id);
 		auto end = jsonParse!TaskHistoryEndMessage(frames[$ - 1]);
@@ -3984,7 +3984,7 @@ unittest
 	assert(f.jobs.completions.length == 1 && f.client.sent.length == 0);
 	f.pipeline.appendAndBroadcastTaskEvent(f.owner, TranslatedEvent(f.live, null));
 	assert(f.client.sent.length == 0 && f.publications.length == 0);
-	f.pauseUnavailable = "Pause changed while history was loading";
+	f.runtimeDriver = "claude";
 
 	f.jobs.release();
 	auto events = f.assertReply();

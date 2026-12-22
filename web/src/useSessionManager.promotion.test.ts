@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "./testFixtures/taskActionRefusals";
 import {
   deliverTaskList,
   taskUpdateFixture,
@@ -170,7 +170,7 @@ describe("agent usage", () => {
 
 describe("task promotion", () => {
   const offer = {
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
     tid: 42,
     child_count: 0,
     browse_only: false,

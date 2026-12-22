@@ -11,7 +11,7 @@ import {
   taskStateFromCatalogRow,
 } from "./taskFrames";
 import { composer } from "./taskProjections";
-import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "./testFixtures/taskActionRefusals";
 import type { TaskState } from "./types";
 
 const catalogRow = {
@@ -35,7 +35,6 @@ const details = {
   input_state: "ready",
   condition_wait: null,
   runtime_driver: "claude",
-  pause_unavailable: "Disabled by configuration",
   killScope: "task",
   creator_tid: 2,
   created_at: 123,
@@ -47,7 +46,6 @@ const loadedDetails = {
   detailsLoaded: true,
   inputState: "ready",
   driver: "claude",
-  pauseUnavailable: "Disabled by configuration",
   killScope: "task",
   creatorTid: 2,
   createdAt: 123,
@@ -62,7 +60,7 @@ it.each([
   "offers the composer before details load (alive: $alive, resumable: $resumable)",
   (lifecycle) => {
     const task = taskStateFromCatalogRow(
-      { ...catalogRow, ...lifecycle, capabilities: testTaskCapabilities },
+      { ...catalogRow, ...lifecycle, action_refusals: testTaskActionRefusals },
       undefined,
       undefined,
       0,
@@ -78,7 +76,7 @@ it("waits for details before deciding whether a dead non-resumable task can comp
       ...catalogRow,
       error: undefined,
       status: "completed",
-      capabilities: testTaskCapabilities,
+      action_refusals: testTaskActionRefusals,
     },
     undefined,
     undefined,
@@ -96,7 +94,11 @@ it("waits for details before deciding whether a dead non-resumable task can comp
 
 it("offers the pending composer and its saved settings from the row", () => {
   const task = taskStateFromCatalogRow(
-    { ...catalogRow, error: undefined, capabilities: testTaskCapabilities },
+    {
+      ...catalogRow,
+      error: undefined,
+      action_refusals: testTaskActionRefusals,
+    },
     undefined,
     undefined,
     0,
@@ -171,7 +173,7 @@ it("clears row values that return to their defaults", () => {
       draft_rev: 4,
       outbox: [{ id: "sealed-1", text: "Queued", images: [], state: "queued" }],
       paused: true,
-      capabilities: testTaskCapabilities,
+      action_refusals: testTaskActionRefusals,
       usage_model: "gpt-5.6",
       resource_kind: "codex_thread",
       resource_id: "native-thread",

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import type { HarnessClient } from "../../web/src/headless/client";
 import type { ProbeView } from "../../web/src/headless/locator";
+import { admits } from "../../web/src/taskProjections";
 import { hasHistoryBoundary } from "../../web/src/taskFrames";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 
@@ -117,7 +118,8 @@ export function waitForUserHistoryAnchor(
       boundary.kind === "user" && message === firstUserMessage
         ? "first_user"
         : boundary.kind;
-    if (!task.historyOperations?.undo[operationKind]) return;
+    const mode = task.historyOperations?.undo[operationKind];
+    if (!mode || !admits(task, "undo")) return;
     assert.ok(
       typeof boundary.anchor === "string" && boundary.anchor.trim().length > 0,
     );
@@ -266,7 +268,11 @@ export async function assistantUndoAnchor(
   const anchor = await waitForReplyBoundary(client, tid, view, marker);
   await client.waitFor(
     `undo capability for ${marker}`,
-    () => client.tasks.get(tid)?.historyOperations?.undo.agent_turn,
+    () => {
+      const task = client.tasks.get(tid);
+      const mode = task?.historyOperations?.undo.agent_turn;
+      return mode && admits(task, "undo");
+    },
   );
   return anchor;
 }

@@ -34,7 +34,7 @@ import cydo.agent.contract : ActionState, ActionSupport, HistoryTarget, Agent, D
 import cydo.workflow.sessions.condition_waits : ConditionWaits, WakeOrigin;
 import cydo.workflow.sessions.capabilities : taskCapabilities;
 import cydo.protocol : LiveModelStatus, TaskLiveModel;
-import cydo.protocol : TaskCapabilities, TaskResourceKind, TaskStatus;
+import cydo.protocol : TaskActionRefusals, TaskResourceKind, TaskStatus;
 import cydo.agent.process : ExecFailure;
 public import cydo.agent.process : SandboxedCommandResult;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
@@ -536,6 +536,8 @@ struct UserGate
 
 enum noSavedSessionToResume = "This task has no saved session to resume";
 
+enum importableTaskCommandRefusal = "Import this session before using task commands";
+
 struct TaskRefusal
 {
 	enum Kind
@@ -682,7 +684,7 @@ struct TaskActionDecision
 
 struct TaskAdmission
 {
-	private Nullable!TaskRefusal[TaskAction.max + 1] refusals;
+	private Nullable!TaskRefusal[TaskAction.max + 1] actionRefusals;
 	private Agent agent;
 	private Agent configuredAgent;
 	private TaskAgentName agentName;
@@ -697,7 +699,7 @@ struct TaskAdmission
 
 	TaskActionDecision decide(TaskAction action)
 	{
-		auto refusal = refusals[action];
+		auto refusal = actionRefusals[action];
 		if (!userOverlayApplied && refusal.isNull && !launchRefusal.isNull
 			&& gatesFor(action, false).canFind(Gate.launchPrerequisites)
 			&& (action != TaskAction.resume || launchRefusal.get.kind == TaskRefusal.Kind.launch))
@@ -709,7 +711,7 @@ struct TaskAdmission
 			if (undo)
 			{
 				decision.inPlace = inPlace;
-				decision.fileRevert = refusals[TaskAction.file_revert].isNull;
+				decision.fileRevert = actionRefusals[TaskAction.file_revert].isNull;
 			}
 			if (action == TaskAction.fork || (undo && !inPlace))
 				decision.destination = child;
@@ -723,7 +725,7 @@ struct TaskAdmission
 		userOverlayApplied = true;
 		foreach (action; EnumMembers!TaskAction)
 		{
-			auto intrinsic = refusals[action];
+			auto intrinsic = actionRefusals[action];
 			if (!intrinsic.isNull && intrinsic.get.kind <= TaskRefusal.Kind.poolUnassigned)
 				continue;
 
@@ -735,7 +737,7 @@ struct TaskAdmission
 				auto refusal = gateRefusal(kind, action, gate, intrinsic.isNull);
 				if (!refusal.isNull)
 				{
-					refusals[action] = refusal;
+					actionRefusals[action] = refusal;
 					break;
 				}
 			}
@@ -816,7 +818,7 @@ struct TaskAdmission
 	static assert(gatesFor(TaskAction.stop, false)[$ - 1] == Gate.stopEnding);
 	bool killDecision() const
 	{
-		auto refusal = refusals[TaskAction.stop];
+		auto refusal = actionRefusals[TaskAction.stop];
 		return refusal.isNull || (refusal.get.kind == TaskRefusal.Kind.session
 			&& refusal.get.session == TaskRefusal.Session.stopEnding);
 	}
@@ -824,12 +826,16 @@ struct TaskAdmission
 	Agent displayAgent() => configuredAgent;
 	Agent runtimeAgent() => agent;
 
-	TaskCapabilities capabilities()
+	TaskActionRefusals refusals(string function(const TaskRefusal, TaskAction, bool) text, bool virtualTask)
 	{
-		TaskCapabilities result;
-		static foreach (name; __traits(allMembers, TaskCapabilities))
-			static if (__traits(hasMember, TaskAction, name))
-				__traits(getMember, result, name) = refusals[__traits(getMember, TaskAction, name)].isNull;
+		TaskActionRefusals result;
+		static foreach (name; __traits(allMembers, TaskAction))
+		{{
+			enum action = __traits(getMember, TaskAction, name);
+			auto refusal = actionRefusals[action];
+			if (!refusal.isNull)
+				__traits(getMember, result, name) = Nullable!string(text(refusal.get, action, virtualTask));
+		}}
 		return result;
 	}
 }
@@ -945,6 +951,7 @@ static foreach (field; FieldNameTuple!LaunchGitProbes)
 struct TaskSessionRunnerHost
 {
 	ProjectRepoResolution delegate(string projectPath) projectRepo;
+	TaskActionRefusals delegate(ref TaskData) actionRefusals;
 	Promise!LaunchGitProbes delegate(LaunchGitProbes delegate()) runLaunchProbe;
 	void delegate(int, ExtensionDialogSession) attachExtensionDialogs;
 	RuntimeDirBase runtimeBase;
@@ -2300,15 +2307,9 @@ class TaskSessionRunner
 			claude !is null && !claude.supportsSendNow);
 		const poolUnassigned = !task.resource.isVirtual
 			&& selected.name.state == TaskAgentState.unallocatedPool && task.status != TaskStatus.importable;
-		TaskCapabilities base;
-		static foreach (name; __traits(allMembers, ActionSupport))
-			__traits(getMember, base, name) = __traits(getMember, support, name) == ActionState.available;
 		if (poolUnassigned)
-		{
-			base = TaskCapabilities(send: true, draft: true, configure: true, manage: true,
-				ask_target: base.ask_target);
 			support.send = support.draft = support.configure = support.manage = ActionState.available;
-		}
+		support.approve_retry = task.resource.isVirtual ? ActionState.unsupported : support.respond;
 
 		auto copilot = cast(CopilotSession) mappedSession;
 		const compacting = copilot !is null && copilot.manualCompactionInProgress;
@@ -2329,7 +2330,7 @@ class TaskSessionRunner
 
 		NativeHistoryProfile source;
 		string sourceFailure;
-		if (base.fork || base.undo || base.edit_message || base.edit_raw_event)
+		if (support.fork == ActionState.available || support.undo == ActionState.available || support.edit_message == ActionState.available || support.edit_raw_event == ActionState.available)
 		{
 			try
 				source = historySourceProfile(launchTask.tid, launchTask, agent, binding);
@@ -2338,7 +2339,7 @@ class TaskSessionRunner
 		}
 
 		bool inPlace = selected.name.state == TaskAgentState.configured
-			&& base.undo && binding !is null
+			&& support.undo == ActionState.available && binding !is null
 			&& (task.resource.isVirtual
 				? !undoRequiresHistoryChild(task, route)
 				: cast(NativeHistoryMutationSession) binding.session !is null
@@ -2346,7 +2347,7 @@ class TaskSessionRunner
 		HistoryOperationLaunchContext child;
 		string destinationFailure = sourceFailure;
 		if (selected.name.state == TaskAgentState.configured && destinationFailure.length == 0
-			&& (base.fork || (base.undo && !inPlace)))
+			&& (support.fork == ActionState.available || (support.undo == ActionState.available && !inPlace)))
 		{
 			try
 			{
@@ -2359,7 +2360,6 @@ class TaskSessionRunner
 				destinationFailure = e.msg;
 		}
 
-		support.approve_retry = task.resource.isVirtual ? ActionState.unsupported : support.respond;
 		const needsLaunch = !task.resource.isVirtual
 			&& (support.send == ActionState.available || support.resume == ActionState.available)
 			&& (!alive || task.treeKilled || !writableBinding(task, mappedSession));
@@ -2387,7 +2387,7 @@ class TaskSessionRunner
 			}
 
 			if (task.status == TaskStatus.importable && action != TaskAction.promote)
-				return refuse(TaskRefusal.Kind.importable, "Import this session before using task commands");
+				return refuse(TaskRefusal.Kind.importable, importableTaskCommandRefusal);
 
 			if (childDeliveryBlocked && action == TaskAction.send)
 				return refuse(TaskRefusal.Kind.destination, "Wait for the owner history operation before sending a message");
@@ -2451,11 +2451,11 @@ class TaskSessionRunner
 		if (task.hasPendingWait || task.status == TaskStatus.sleeping)
 			support.stop = ActionState.available;
 		static foreach (name; __traits(allMembers, ActionSupport))
-			admission.refusals[__traits(getMember, TaskAction, name)] =
+			admission.actionRefusals[__traits(getMember, TaskAction, name)] =
 				refusalFor(__traits(getMember, TaskAction, name), __traits(getMember, support, name));
-		admission.refusals[TaskAction.archive] = refusalFor(TaskAction.archive, support.manage);
-		admission.refusals[TaskAction.overrides] = refusalFor(TaskAction.overrides, support.configure);
-		admission.refusals[TaskAction.disk_cleanup] = refusalFor(TaskAction.disk_cleanup,
+		admission.actionRefusals[TaskAction.archive] = refusalFor(TaskAction.archive, support.manage);
+		admission.actionRefusals[TaskAction.overrides] = refusalFor(TaskAction.overrides, support.configure);
+		admission.actionRefusals[TaskAction.disk_cleanup] = refusalFor(TaskAction.disk_cleanup,
 			task.resource.isVirtual || selected.name.state != TaskAgentState.configured
 				? ActionState.unsupported : support.send);
 		return admission;
@@ -2674,7 +2674,8 @@ class TaskSessionRunner
 					: new SessionSubmissionCancelled(reason));
 			}
 		const publish = !host_.shuttingDown() && task !is null;
-		auto previous = publish ? admitTask(*task).capabilities : TaskCapabilities.init;
+		auto previous = publish && host_.actionRefusals !is null
+			? host_.actionRefusals(*task) : TaskActionRefusals.init;
 		if (publish && host_.sessionRemoving !is null)
 			host_.sessionRemoving(tid);
 		removeLiveHistoryBinding(tid);
@@ -2695,7 +2696,7 @@ class TaskSessionRunner
 			return;
 		if (host_.resourceOwnerBindingChanged !is null)
 			host_.resourceOwnerBindingChanged(tid);
-		bool changed = previous != admitTask(*task).capabilities;
+		bool changed = host_.actionRefusals !is null && previous != host_.actionRefusals(*task);
 		if (changed || cast(NativeHistoryMutationSession) binding.session !is null
 			|| cast(ClaudeCodeSession) binding.session !is null)
 			host_.broadcastHistoryOperations(tid);
@@ -7412,7 +7413,7 @@ unittest
 	import core.exception : AssertError;
 	import std.exception : collectException;
 	import cydo.agent.contract : ActionSupport, ResourceLiveState;
-	import cydo.protocol : TaskCapabilities, TaskResourceKind;
+	import cydo.protocol : TaskResourceKind;
 
 	static final class NoResumeAgent : ClaudeCodeAgent
 	{
@@ -9669,7 +9670,10 @@ unittest
 	auto claude = new ClaudeCodeAgent;
 	auto codex = new CodexAgent;
 	int snapshots, historyUpdates;
-	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+	TaskSessionRunner runner;
+	runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		actionRefusals: (ref TaskData task) => runner.admitTask(task).refusals(
+			(refusal, action, virtualTask) => refusal.reason, false),
 		getTask: (int) => &task,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, codex),
 		closeToolCalls: (int) {},
@@ -12215,8 +12219,8 @@ unittest
 		assert(owned.processLaunch.sandbox.paths.exact(checkout).get.effectiveMode == PathMode.rw);
 		auto forkFailure = collectException(runner.forkDestinationReadOnly(&tasks[1]));
 		assert(forkFailure && forkFailure.msg == failure.msg);
-		auto caps = runner.admitTask(tasks[1]).capabilities;
-		assert(!caps.fork && !caps.undo);
+		auto admission = runner.admitTask(tasks[1]);
+		assert(!admission.decide(TaskAction.fork).admitted && !admission.decide(TaskAction.undo).admitted);
 
 		tasks[1].releaseLaunch();
 		tasks[1].worktreeTid = 0;
@@ -16357,7 +16361,7 @@ unittest
 	])
 	{
 		TaskAdmission admission;
-		admission.refusals[cell[0]] = TaskRefusal(cell[1]);
+		admission.actionRefusals[cell[0]] = TaskRefusal(cell[1]);
 		admission.forUser(cell[2]);
 		assert(admission.decide(cell[0]).refusal.get.kind == cell[3]);
 	}

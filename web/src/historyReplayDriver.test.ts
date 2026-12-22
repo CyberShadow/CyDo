@@ -2,7 +2,7 @@ import {
   type TaskSnapshotFixture,
   taskStateFromFixture,
 } from "./test-support/taskSnapshots";
-import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "./testFixtures/taskActionRefusals";
 // Driver identity for tasks whose transcript comes from a history replay.
 //
 // On a page reload the frontend learns about a task from `tasks_list` /
@@ -31,7 +31,7 @@ function asEvent(event: object): Parameters<typeof reduceMessage>[1] {
 }
 
 const BASE_ENTRY: TaskSnapshotFixture = {
-  capabilities: testTaskCapabilities,
+  action_refusals: testTaskActionRefusals,
   tid: 42,
   child_count: 0,
   browse_only: false,

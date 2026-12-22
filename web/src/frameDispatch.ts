@@ -114,12 +114,7 @@ function isHistoryOperationKind(
 function isHistoryOperations(value: unknown): boolean {
   if (typeof value !== "object" || value === null) return false;
   const operations = value as Record<string, unknown>;
-  const { edit_message, edit_raw_event, compact } = operations;
-  if (
-    (edit_message !== undefined && typeof edit_message !== "boolean") ||
-    (edit_raw_event !== undefined && typeof edit_raw_event !== "boolean")
-  )
-    return false;
+  const { compact } = operations;
   if (compact !== undefined) {
     if (
       typeof compact !== "object" ||

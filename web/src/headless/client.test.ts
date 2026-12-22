@@ -1,4 +1,4 @@
-import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "../testFixtures/taskActionRefusals";
 import {
   tasksListFixture,
   taskUpdateFixture,
@@ -268,12 +268,12 @@ it("discards old tasks and subscriptions while retaining frames and unknown diag
   const taskCreated = {
     type: "task_created",
     tid: 2,
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
   } as const;
   oldSocket.receive({
     type: "task_created",
     tid: 1,
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
   });
   oldSocket.receive(taskCreated);
   const unknown = {
@@ -352,7 +352,7 @@ it("replaces live messages with the empty replay", async () => {
   socket.receive({
     type: "task_created",
     tid: 1,
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
   });
   socket.receive({
     type: "task_history_start",
@@ -539,7 +539,7 @@ it("waits for the replay to end after a server-initiated task reload", async () 
   socket.receive({
     type: "task_created",
     tid: 1,
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
   });
   historyReply(socket, 1);
   await client.waitForHistory();
@@ -741,7 +741,7 @@ it("returns the final replay when a task reload overlaps an explicit reload", as
   socket.receive({
     type: "task_created",
     tid: 1,
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
   });
   const explicit = client.reloadHistory(1);
   expect(socket.sentFrames()).toEqual([{ type: "request_history", tid: 1 }]);
@@ -785,7 +785,7 @@ it("captures an explicit reply that completes before a task reload arrives", asy
   socket.receive({
     type: "task_created",
     tid: 1,
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
   });
   historyReply(socket, 1, "initial");
   const explicit = client.reloadHistory(1);
@@ -812,7 +812,7 @@ it("fails an explicit reload when the final overlapping reply is an error", asyn
   socket.receive({
     type: "task_created",
     tid: 1,
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
   });
   historyReply(socket, 1, "initial");
   const explicit = client.reloadHistory(1);
@@ -837,7 +837,7 @@ it("settles after both overlapping history bundles without duplicating the final
   socket.receive({
     type: "task_created",
     tid: 1,
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
   });
   socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
   expect(socket.sentFrames()).toHaveLength(2);
@@ -864,7 +864,7 @@ it("rejects a deleted task’s pending reload while another task finishes replay
   socket.receive({
     type: "task_created",
     tid: 1,
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
   });
   historyReply(socket, 1);
   await client.waitForHistory();
@@ -877,7 +877,7 @@ it("rejects a deleted task’s pending reload while another task finishes replay
   socket.receive({
     type: "task_created",
     tid: 2,
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
   });
   const drained = vi.fn();
   const history = client
@@ -918,7 +918,7 @@ it.each(["queued", "started", "crossing"] as const)(
     socket.receive({
       type: "task_created",
       tid: 1,
-      capabilities: testTaskCapabilities,
+      action_refusals: testTaskActionRefusals,
     });
     if (phase === "started") startHistory(socket, 1, 0);
     if (phase === "crossing")
@@ -926,7 +926,7 @@ it.each(["queued", "started", "crossing"] as const)(
     socket.receive({
       type: "task_created",
       tid: 2,
-      capabilities: testTaskCapabilities,
+      action_refusals: testTaskActionRefusals,
     });
     socket.receive({ type: "task_deleted", catalog_rev: 1, tid: 1 });
 

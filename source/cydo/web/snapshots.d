@@ -22,7 +22,7 @@ import cydo.runtime.config : CydoConfig, configPath, configWorkspaceName;
 import cydo.agent.session : InputState;
 import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, entryPointAllowed, resolveTaskAgentPolicy;
 import cydo.protocol.fingerprint : serverProtocolFingerprint;
-import cydo.protocol : HeicConversionStatus, ServerConfigEditorUi, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi, TaskCapabilities, serverPathPrefix;
+import cydo.protocol : HeicConversionStatus, ServerConfigEditorUi, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi, TaskActionRefusals, serverPathPrefix;
 
 private string omitEmpty(string value)
 {
@@ -30,7 +30,7 @@ private string omitEmpty(string value)
 }
 
 TaskCatalogRow buildCatalogRow(ref TaskData td, size_t childCount, bool alive,
-	string effectiveCwd, bool browseOnly, TaskCapabilities capabilities = TaskCapabilities.init,
+	string effectiveCwd, bool browseOnly, Nullable!TaskActionRefusals actionRefusals = Nullable!TaskActionRefusals.init,
 	bool canKill = false, string usageAgent = null, string usageModel = null,
 	string driver = null, string imageInputUnavailable = null, Nullable!TaskLiveModel liveModel = Nullable!TaskLiveModel.init)
 {
@@ -76,7 +76,7 @@ TaskCatalogRow buildCatalogRow(ref TaskData td, size_t childCount, bool alive,
 		canKill: canKill,
 		usage_agent: omitEmpty(usageAgent),
 		usage_model: omitEmpty(usageModel),
-		capabilities: capabilities,
+		action_refusals: actionRefusals,
 		resource_kind: td.resource.kind,
 		resource_id: omitEmpty(td.resource.id),
 		resource_missing: td.resourceMissing,
@@ -85,7 +85,7 @@ TaskCatalogRow buildCatalogRow(ref TaskData td, size_t childCount, bool alive,
 
 TaskDetails buildTaskDetails(ref TaskData td,
 	Nullable!(string[]) importWorkspaces, ImportUnavailableReason importUnavailableReason,
-	string runtimeDriver = null, string pauseUnavailable = null, string killScope = null,
+	string runtimeDriver = null, string killScope = null,
 	Nullable!InputState sessionInput = Nullable!InputState.init, bool sessionEnding = false)
 {
 	assert(importWorkspaces.isNull == (td.status != TaskStatus.importable));
@@ -103,7 +103,7 @@ TaskDetails buildTaskDetails(ref TaskData td,
 			state.nextCheckAt, state.checking, state.checkCount, state.consecutiveErrors, state.lastCheck);
 	}
 	return TaskDetails(inputState, conditionWait, omitEmpty(runtimeDriver),
-		omitEmpty(pauseUnavailable), omitEmpty(killScope),
+		omitEmpty(killScope),
 		td.creatorTid, stdTimeToUnixMillis(td.createdAt),
 		// Explicit empty means an import offer has no eligible destinations.
 		importWorkspaces, importUnavailableReason);
@@ -112,16 +112,22 @@ TaskDetails buildTaskDetails(ref TaskData td,
 @("Task snapshots preserve pause state and the live pause refusal reason")
 unittest
 {
+	import std.json : parseJSON;
 	auto task = TaskData(1, "local", "/workspace/project");
 	task.paused = true;
-	auto dormant = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none);
-	assert(buildCatalogRow(task, 0, false, task.projectPath, false).paused && dormant.pause_unavailable is null);
+	auto dormant = buildCatalogRow(task, 0, false, task.projectPath, false);
+	assert(dormant.paused && dormant.action_refusals.isNull);
+	assert("action_refusals" !in parseJSON(toJson(dormant)));
 
 	task.paused = false;
+	auto admitted = buildCatalogRow(task, 0, true, task.projectPath, false,
+		Nullable!TaskActionRefusals(TaskActionRefusals.init));
+	assert(!admitted.paused && parseJSON(toJson(admitted))["action_refusals"].object.length == 0);
+
 	enum reason = "Task is starting";
-	auto starting = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none,
-		pauseUnavailable: reason);
-	assert(!buildCatalogRow(task, 0, true, task.projectPath, false).paused && starting.pause_unavailable == reason);
+	auto starting = buildCatalogRow(task, 0, true, task.projectPath, false,
+		Nullable!TaskActionRefusals(TaskActionRefusals(pause: Nullable!string(reason))));
+	assert(!starting.paused && parseJSON(toJson(starting))["action_refusals"]["pause"].str == reason);
 }
 
 unittest

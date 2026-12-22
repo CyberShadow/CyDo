@@ -141,7 +141,7 @@ struct TaskWriteResultMessage
 	string type = "task_write_result";
 	int tid;
 	string correlation_id;
-	@WireSemantics("A failed correlated create reports tid -1 (no task created), error and optional error_field. Draft writes can fail with draft_conflict, validation or already_returned. A refused Seal carries the Send admission reason in error. already_sent is reserved for an item that has begun draining. A prompt answer can report Question is no longer active, Permission prompt is no longer active, Task does not exist, or the task's admission refusal.")
+	@WireSemantics("A failed correlated create reports tid -1 (no task created), error and optional error_field. Draft writes can fail with draft_conflict, validation or already_returned. Seal refused by admission carries the action_refusals.send text. already_sent is reserved for an item that has begun draining. A prompt answer can report Question is no longer active, Permission prompt is no longer active, Task does not exist, or the task's admission refusal.")
 	@JSONOptional string error;
 	@JSONOptional string error_field;
 	@JSONOptional string notice;
@@ -370,34 +370,42 @@ enum TaskResourceKind : string
 	opencode_session = "opencode_session",
 }
 
-struct TaskCapabilities
+@WireSemantics("Null means the action is currently available; otherwise the user-facing reason it is unavailable. Browser actions rejected by the shared admission gate receive the same text. MCP ask_target and command-specific configuration checks have their own refusals.")
+@WireSemantics("A missing member and a null member both mean the action is admitted. Non-null members give the current task-wide refusal.")
+struct TaskActionRefusals
 {
-	@WireSemantics("Capability admission for seal_draft. Paused, archived and archiving tasks cannot seal a prompt even when draft editing is admitted.")
-	bool send;
-	bool interrupt;
-	bool stop;
-	bool resume;
-	bool fork;
-	bool undo;
-	bool edit_message;
-	bool edit_raw_event;
-	bool unsend;
-	@WireSemantics("Only live Claude whole-session tasks. The user may ask the agent to deliver its waiting queued messages now, in queue order; the running reply or tool may be interrupted or moved to the background. Refused with an error, without contacting the agent, when the running CLI did not advertise support.")
-	bool send_now;
-	bool draft;
-	bool configure;
-	bool respond;
-	bool approve_retry;
-	bool manage;
-	bool promote;
-	bool ask_target;
-	bool file_revert;
-	@WireSemantics("The user may move an eligible running tool call to the background, including a correlated CyDo call waiting for mailbox results.")
-	bool background_tool_call;
-	bool mcp_status, mcp_reconnect, mcp_toggle;
-	bool disk_cleanup;
-	@WireSemantics("Effective pause state. Virtual resources inherit it from their owner. Pause disables send, interrupt, stop, resume, fork, undo, message and raw-event editing, unsend, Send now, background tool calls, retry approval, file reverts, disk cleanup, MCP status, reconnect and toggle.")
-	@JSONOptional bool actions_paused;
+	@JSONOptional Nullable!string send;
+	@JSONOptional Nullable!string interrupt;
+	@JSONOptional Nullable!string stop;
+	@JSONOptional Nullable!string resume;
+	@JSONOptional Nullable!string fork;
+	@JSONOptional Nullable!string undo;
+	@JSONOptional Nullable!string edit_message;
+	@JSONOptional Nullable!string edit_raw_event;
+	@JSONOptional Nullable!string unsend;
+	@WireSemantics("Available for queued messages in a writable live Claude session that advertised Send now.")
+	@JSONOptional Nullable!string send_now;
+	@JSONOptional Nullable!string draft;
+	@JSONOptional Nullable!string configure;
+	@JSONOptional Nullable!string respond;
+	@JSONOptional Nullable!string approve_retry;
+	@JSONOptional Nullable!string manage;
+	@JSONOptional Nullable!string promote;
+	@JSONOptional Nullable!string ask_target;
+	@WireSemantics("The file part of undo.")
+	@JSONOptional Nullable!string file_revert;
+	@JSONOptional Nullable!string background_tool_call;
+	@WireSemantics("Archive is refused when the task or a descendant included in the archive plan has running work or an undelivered batch result.")
+	@JSONOptional Nullable!string archive;
+	@JSONOptional Nullable!string overrides;
+	@WireSemantics("The current reason Pause is unavailable, or null when there is no refusal reason. Virtual resources direct Pause to their owner. A live agent requires a freezable scope.")
+	@WireSemantics("A new Copilot session remains unavailable for Pause until its native ID is persisted.")
+	@WireSemantics("A fresh Claude session remains unavailable for Pause until both control initialization and native init complete; a resumed Claude session becomes available after control initialization.")
+	@WireSemantics("Queued pause availability updates publish after the queue or registry update completes unless a task snapshot already carried the new state.")
+	@JSONOptional Nullable!string pause;
+	@WireSemantics("MCP actions require a writable live session. An ending session can retain its last MCP snapshot.")
+	@JSONOptional Nullable!string mcp_status, mcp_reconnect, mcp_toggle;
+	@JSONOptional Nullable!string disk_cleanup;
 }
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
@@ -1816,7 +1824,7 @@ enum WsRequestType : string
 {
 	@WireSemantics("Missing required fields (correlation_id) close the connection. A well-formed request returns one task_disk_usage to the sender, including on refusal. Scans coalesce per task; the reply reflects a scan started at or after the request. Refused with an error reply for virtual resource tasks and unaccepted drafts.")
 	request_disk_usage = "request_disk_usage",
-	@WireSemantics("Missing required fields (correlation_id) close the connection. A well-formed request returns one task_write_result after the session accepts the message, or with the refusal or failure. Requires the disk_cleanup capability. Scans the task, then sends a system message on a turn that preserves the task’s result, waking the task if needed. Does not mark the automatic gate as nagged.")
+	@WireSemantics("Missing required fields (correlation_id) close the connection. A well-formed request returns one task_write_result after the session accepts the message, or with the refusal or failure. An admission refusal matches action_refusals.disk_cleanup. Scans the task, then sends a system message on a turn that preserves the task’s result, waking the task if needed. Does not mark the automatic gate as nagged.")
 	request_disk_cleanup = "request_disk_cleanup",
 	@WireSemantics("Missing required fields (correlation_id) close the connection. A well-formed request returns one task_write_result, including on refusal. A settled query publishes task_mcp_status only if its reply is current and its session has not begun ending. A query that settles during or after End still returns its correlated result to the requester.")
 	request_mcp_status = "request_mcp_status",
@@ -1866,7 +1874,7 @@ enum WsRequestType : string
 	@WireSemantics("A Copilot owner cannot fork while a native subagent may be running.")
 	fork_task = "fork_task",
 	@WireSemantics(`Set dry_run to preview. A scope-checked confirmation must echo a nonempty preview scope as expected_scope.`)
-	@WireSemantics("Files-only Undo uses file revert admission. Undoing the conversation and files checks conversation admission first, then file revert admission. With correlation_id, a refusal echoes it and the operation is undo_preview or undo, respectively.")
+	@WireSemantics("Files-only Undo uses file_revert admission. Undoing the conversation and files checks undo first, then file_revert. Each refusal returns its action_refusals text. With correlation_id, the error echoes it and the operation is undo_preview or undo, respectively.")
 	@WireSemantics("Copilot conversation undo requires a bound preview and a matching expected_scope. A successful undo on a stopped Copilot task publishes the reload before waking the task. Kill of the private undo owner preserves a confirmed reload and suppresses the wake.")
 	@WireSemantics("A Copilot owner refuses Undo preview and confirmation while a native subagent may be running.")
 	@WireSemantics("A successful Copilot owner Undo invalidates the history of every Copilot subagent resource of that owner.")
@@ -1878,9 +1886,8 @@ enum WsRequestType : string
 	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	set_task_title = "set_task_title",
 	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
-	@WireSemantics("An effectively paused task gets a task_write_result with error Task is paused when correlation_id is nonempty.")
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
-	@WireSemantics("Validates and saves the overrides exactly as sent. On a running task, a catalog row with the saved overrides marks an available live model as applying before task_write_result. The server reconciles after acknowledgement. A live_model-only outcome uses task_catalog_updated, status or stored details changes use task_updated, and identical catalog state sends no delta.")
+	@WireSemantics("A task-wide refusal matches action_refusals.overrides. Otherwise validates and saves the overrides exactly as sent. On a running task, a catalog row with the saved overrides marks an available live model as applying before task_write_result. The server reconciles after acknowledgement. A live_model-only outcome uses task_catalog_updated, status or stored details changes use task_updated, and identical catalog state sends no delta.")
 	set_task_overrides = "set_task_overrides",
 	request_task_settings = "request_task_settings",
 	request_task_prompts = "request_task_prompts",
@@ -1942,7 +1949,7 @@ enum KillScope : string
 	subtree = "subtree",
 }
 
-@WireSemantics("For actions gated by effective pause, import, unsupported and agent availability refusals take precedence. Commands gated by effective pause are refused with Task is paused, or The owning task is paused for a virtual task whose owner is paused. The pause and unpause commands are not gated by pause: pausing a paused task and unpausing an unpaused one succeed silently. A refused pause replies with its reason, for example Pause the owning task on a virtual task. MCP ask_target and command-specific configuration checks have their own refusals. Seal, correlated Resume, Send now, correlated settings writes and Undo use their command-specific reply shapes. End still settles a sleeping task or closes a session with an armed WaitUntil.")
+@WireSemantics("For actions gated by effective pause, import, unsupported and agent availability refusals take precedence. Commands gated by effective pause are refused with Task is paused, or The owning task is paused for a virtual task whose owner is paused. The pause and unpause commands are not gated by pause: pausing a paused task and unpausing an unpaused one succeed silently. A refused pause replies with the action_refusals.pause text, for example Pause the owning task on a virtual task. Browser actions rejected by shared admission receive the matching action_refusals text. MCP ask_target and command-specific configuration checks have their own refusals. Seal, correlated Resume, Send now, correlated settings writes and Undo use their command-specific reply shapes. End still settles a sleeping task or closes a session with an armed WaitUntil.")
 @WireSemantics("When parsing or decoding a request fails, including for an unknown type or an undecodable nested payload, the connection closes without a reply.")
 struct WsMessage
 {
@@ -2110,7 +2117,7 @@ unittest
 	@JSONOptional @TSType("DraftSaveTrigger") JSONFragment trigger;
 }
 
-@WireSemantics("Uses send admission without requiring a history subscription. An admission refusal returns a task_write_result with the Send admission reason in error. If pause, archive or archiving is the deciding reason, this is Task is paused (or The owning task is paused for inherited pause), Task is archived, or Task is being archived, respectively. On success, atomically queues the item, moves the listed images, replaces the composer and increments its revision. Empty text without images returns validation. Text is queued and delivered verbatim, including whitespace-only content.")
+@WireSemantics("Uses send admission without requiring a history subscription. An admission refusal returns a task_write_result whose error matches action_refusals.send. If pause, archive or archiving is the deciding reason, this is Task is paused (or The owning task is paused for inherited pause), Task is archived, or Task is being archived, respectively. On success, atomically queues the item, moves the listed images, replaces the composer and increments its revision. Empty text without images returns validation. Text is queued and delivered verbatim, including whitespace-only content.")
 @WireSemantics("On the first launch from a pool draft, the outbox binds a concrete member and broadcasts its agent_name in task_updated before launch preflight and before the first alive update. If binding fails, the sealed item returns to the composer with the error and the task retains the pool name.")
 @JSONPartial struct SealDraftRequest
 {
@@ -2307,7 +2314,7 @@ struct TaskCreatedMessage
 	string relation_type;
 	string correlation_id;
 	@JSONOptional string agent_name;
-	TaskCapabilities capabilities;
+	TaskActionRefusals action_refusals;
 }
 
 struct AttentionProject
@@ -2517,7 +2524,8 @@ struct TaskCatalogRow
 	@JSONOptional bool canKill;
 	@JSONOptional string usage_agent;
 	@JSONOptional string usage_model;
-	@JSONOptional TaskCapabilities capabilities;
+	@WireSemantics("The row carries action admission before task details arrive. An omitted object leaves admission unavailable.")
+	@JSONOptional Nullable!TaskActionRefusals action_refusals;
 	@JSONOptional TaskResourceKind resource_kind;
 	@JSONOptional string resource_id;
 	@JSONOptional bool resource_missing;
@@ -2530,11 +2538,6 @@ struct TaskDetails
 	@JSONOptional TaskInputState input_state;
 	@JSONOptional Nullable!ConditionWaitView condition_wait;
 	@JSONOptional string runtime_driver;
-	@WireSemantics("The current reason Pause is unavailable. Omitted when there is no refusal reason. Virtual resources direct Pause to their owner. A live agent requires a freezable scope.")
-	@WireSemantics("A new Copilot session remains unavailable for Pause until its native ID is persisted.")
-	@WireSemantics("Queued pause availability updates publish after the queue or registry update completes unless a task snapshot already carried the new state.")
-	@WireSemantics("A fresh Claude session remains unavailable for Pause until both control initialization and native init complete; a resumed Claude session becomes available after control initialization.")
-	@JSONOptional string pause_unavailable;
 	@JSONOptional string killScope;
 	@JSONOptional int creator_tid;
 	@JSONOptional long created_at;
@@ -2984,14 +2987,13 @@ struct CompactOperation
 	@JSONOptional bool ready;
 }
 
-@WireSemantics("Effective pause suppresses fork, undo and both edit operations, and makes compaction unready.")
-@WireSemantics("Pending manual Copilot compaction suppresses fork and undo.")
+@WireSemantics("Effective pause makes compaction unready.")
 struct HistoryOperations
 {
+	@WireSemantics("Which boundaries the current fork mechanism can target. Task-level availability is in action_refusals.")
 	HistoryOperationKinds fork;
+	@WireSemantics("Which boundaries the current undo mechanism can target. Task-level availability is in action_refusals.")
 	HistoryOperationKinds undo;
-	@JSONOptional bool edit_message;
-	@JSONOptional bool edit_raw_event;
 	@WireSemantics(`The mapped Codex session's open-turn snapshot for Undo invalidation.`)
 	@JSONOptional string codex_undo_state;
 	@JSONOptional CompactOperation compact;

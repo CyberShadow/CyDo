@@ -172,10 +172,7 @@ export function sidebarRow(task: TaskState) {
     hasPendingQuestion: task.hasPendingQuestion,
     archiving: task.archiving,
     hasOrdinaryDraft: hasOrdinaryDraft(task),
-    canManage:
-      !task.paused &&
-      !task.capabilities?.actions_paused &&
-      !!task.capabilities?.manage,
+    canManage: admits(task, "archive"),
   };
 }
 
@@ -230,7 +227,7 @@ export function paneIdentity(task: TaskState) {
 export function draftBannerMetadata(task: TaskState) {
   return {
     error: task.error,
-    canManage: !!task.capabilities?.manage,
+    canManage: admits(task, "manage"),
     status: task.status,
     alive: task.alive,
     resourceKind: task.resourceKind,
@@ -254,7 +251,7 @@ export function draftBannerMetadata(task: TaskState) {
 export const taskUsageModel = (task: TaskState) => task.usageModel;
 export const taskUsageAgent = (task: TaskState) => task.usageAgent;
 export const taskNeedsAttention = (task: TaskState) =>
-  task.needsAttention && !!task.capabilities?.manage;
+  task.needsAttention && admits(task, "manage");
 export const taskTitle = (task: TaskState) => task.title;
 
 export const taskIndexKeys = {
@@ -359,11 +356,26 @@ export function attentionTids(tasks: Iterable<AttentionKey>): Set<number> {
   return tids;
 }
 
-function canCompose(task: TaskState): boolean {
-  const caps = task.capabilities;
+export function refusal(
+  task: TaskState,
+  action: keyof NonNullable<TaskState["actionRefusals"]>,
+): string | undefined {
+  return task.actionRefusals?.[action] ?? undefined;
+}
+
+export function admits(
+  task: Pick<TaskState, "actionRefusals"> | undefined,
+  action: keyof NonNullable<TaskState["actionRefusals"]>,
+): boolean {
   return (
-    !!caps?.draft &&
-    (!task.resourceKind || caps.send) &&
+    task?.actionRefusals !== undefined && task.actionRefusals[action] == null
+  );
+}
+
+function canCompose(task: TaskState): boolean {
+  return (
+    admits(task, "draft") &&
+    (!task.resourceKind || admits(task, "send")) &&
     !task.browseOnly &&
     task.status !== "importable" &&
     (task.alive ||
@@ -381,11 +393,11 @@ export function canTaskActivateSuggestion(
   return (
     canCompose(task) &&
     (!historyRefreshing(task) || stagesHistoryReplay(task)) &&
-    (fill || !!task.capabilities?.send) &&
+    (fill || admits(task, "send")) &&
     (task.paused ? fill : !task.isProcessing) &&
     !task.ending &&
     !(
-      task.capabilities?.respond &&
+      admits(task, "respond") &&
       (task.pendingAgentDialog || task.pendingAskUser || task.pendingPermission)
     )
   );
@@ -403,17 +415,17 @@ export function sessionChrome(task: TaskState) {
     archived: task.archived,
     archiving: task.archiving,
     canKill: task.detailsLoaded && task.canKill,
-    canConfigure: task.detailsLoaded && !!task.capabilities?.configure,
-    canRequestMcp: !!task.capabilities?.mcp_status,
-    canReconnectMcp: !!task.capabilities?.mcp_reconnect,
-    canToggleMcp: !!task.capabilities?.mcp_toggle,
-    canEditOverrides: !task.paused && !task.capabilities?.actions_paused,
-    canArchive: !task.paused && !task.capabilities?.actions_paused,
-    canManage: !!task.capabilities?.manage,
-    canResume: !!task.capabilities?.resume,
-    canStop: !!task.capabilities?.stop,
+    canConfigure: task.detailsLoaded && admits(task, "configure"),
+    canEditOverrides: admits(task, "overrides"),
+    canArchive: admits(task, "archive"),
+    canManage: admits(task, "manage"),
+    canResume: admits(task, "resume"),
+    canStop: admits(task, "stop"),
+    canRequestMcp: admits(task, "mcp_status"),
+    canReconnectMcp: admits(task, "mcp_reconnect"),
+    canToggleMcp: admits(task, "mcp_toggle"),
     virtualStop:
-      task.resourceKind === "copilot_subagent" && !!task.capabilities?.stop,
+      task.resourceKind === "copilot_subagent" && admits(task, "stop"),
     hasConditionWait: task.conditionWait !== undefined,
     hasStatusFile: task.statusFile != null,
     createdAt: task.createdAt,
@@ -428,7 +440,7 @@ export function sessionChrome(task: TaskState) {
     isProcessing: task.isProcessing,
     killScope: task.killScope,
     paused: task.paused,
-    pauseUnavailable: task.pauseUnavailable,
+    pauseUnavailable: refusal(task, "pause"),
     lastActive: task.lastActive,
     overrides: task.overrides,
     liveModel: task.liveModel,
@@ -440,7 +452,7 @@ export function sessionChrome(task: TaskState) {
     diskCleanup: task.diskCleanup,
     diskUsage: task.diskUsage,
     diskUsageEligible: task.firstSubmissionAccepted && !task.resourceKind,
-    canRequestCleanup: !!task.capabilities?.disk_cleanup,
+    canRequestCleanup: admits(task, "disk_cleanup"),
     mcpStatus: task.mcpStatus,
     mcpRowWrites: task.mcpRowWrites,
     agent_session_id: task.agent_session_id,
@@ -478,7 +490,6 @@ export function outlineFrame(task: TaskState) {
 
 export function transcriptFrame(task: TaskState) {
   const refreshing = historyRefreshing(task);
-  const caps = refreshing ? undefined : task.capabilities;
   return {
     browseOnly: task.browseOnly,
     alive: task.alive,
@@ -504,34 +515,43 @@ export function transcriptFrame(task: TaskState) {
     status: task.status,
     historyBusy: historyBusy(task),
     historyRefreshing: refreshing,
-    supportsToolCallBackgrounding: !!caps?.background_tool_call,
-    canFork: !!caps?.fork,
-    canUndo: !!caps?.undo,
-    canEditMessage: !!caps?.edit_message,
-    canEditRawEvent: !!caps?.edit_raw_event,
-    canUnsend: !!caps?.unsend,
-    canSendNow: !!caps?.send_now && !caps.actions_paused,
-    canApproveRetry: !!caps?.approve_retry,
+    supportsToolCallBackgrounding:
+      !refreshing && admits(task, "background_tool_call"),
+    canFork: !refreshing && admits(task, "fork"),
+    canUndo: !refreshing && admits(task, "undo"),
+    canEditMessage: !refreshing && admits(task, "edit_message"),
+    canEditRawEvent: !refreshing && admits(task, "edit_raw_event"),
+    canSendNow: !refreshing && admits(task, "send_now"),
+    canUnsend: !refreshing && admits(task, "unsend"),
+    approveRetryRefusal: refusal(task, "approve_retry"),
+    browseOnlyApproveRetry:
+      task.browseOnly &&
+      task.alive &&
+      task.inputState !== "stopped" &&
+      !task.ending &&
+      !task.paused &&
+      task.resourceKind === undefined &&
+      admits(task, "respond"),
   };
 }
 
 export function composer(task: TaskState) {
-  const caps = task.capabilities;
   const refreshing = historyRefreshing(task);
-  const canRespond = caps?.respond;
-  const ask = canRespond ? task.pendingAskUser : undefined;
-  const permission = canRespond ? task.pendingPermission : undefined;
+  const ask = admits(task, "respond") ? task.pendingAskUser : undefined;
+  const permission = admits(task, "respond")
+    ? task.pendingPermission
+    : undefined;
   return {
     canCompose: canCompose(task),
     imageInputUnavailable: task.imageInputUnavailable,
     detailsLoaded: task.detailsLoaded,
-    capabilities: caps,
+    actionRefusals: task.actionRefusals,
     suggestionSendAllowed:
       task.publishedReplay?.suggestionSendAllowed ??
       canTaskActivateSuggestion(task),
-    canInterrupt: !!caps?.interrupt,
-    canManage: !!caps?.manage,
-    canPromote: !!caps?.promote,
+    canInterrupt: admits(task, "interrupt"),
+    canManage: admits(task, "manage"),
+    canPromote: admits(task, "promote"),
     resourceKind: task.resourceKind,
     parentTid: task.parentTid,
     alive: task.alive,
@@ -547,10 +567,11 @@ export function composer(task: TaskState) {
     serverDraft: task.serverDraft,
     serverDraftImages: task.serverDraftImages,
     pendingSeals: task.pendingSeals,
-    composerSendBlocked: refreshing || !caps?.send || task.composerSendBlocked,
+    composerSendBlocked:
+      refreshing || !admits(task, "send") || task.composerSendBlocked,
     status: task.status,
     uuid: task.uuid,
-    agentDialog: canRespond ? task.pendingAgentDialog : undefined,
+    agentDialog: admits(task, "respond") ? task.pendingAgentDialog : undefined,
     askToolUseId: ask?.toolUseId,
     askQuestions: ask?.questions,
     permissionToolUseId: permission?.toolUseId,

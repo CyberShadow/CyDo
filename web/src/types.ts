@@ -33,7 +33,7 @@ import type {
   ResultMessage,
   SessionContextUsageEvent,
   TaskOverrides,
-  TaskCapabilities,
+  TaskActionRefusals,
   DiskUsageView,
   TaskResourceKind,
   SystemTaskStartedMessage,
@@ -421,7 +421,7 @@ export interface HistoryCheckpoint {
 export type RecoveredDraft = { readonly seq: number; readonly text: string };
 
 export interface TaskState {
-  capabilities?: TaskCapabilities;
+  actionRefusals?: TaskActionRefusals;
   usageAgent?: string;
   usageModel?: string;
   liveModel?: TaskLiveModel;
@@ -455,7 +455,6 @@ export interface TaskState {
   canKill: boolean;
   killScope?: string;
   paused: boolean;
-  pauseUnavailable?: string;
   imageInputUnavailable?: string;
   needsAttention: boolean;
   hasPendingQuestion: boolean;

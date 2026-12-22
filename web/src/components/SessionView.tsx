@@ -38,6 +38,7 @@ import {
 import { MarkdownQuote, selectionToMarkdown } from "../vendor/quote-selection";
 import { useTaskProjection, useTaskStore } from "../useTaskStore";
 import {
+  admits,
   askDraft,
   composer,
   fileViewerData,
@@ -561,7 +562,11 @@ function SessionViewInner({
       const insertText = insertTextRef.current;
       if (!insertText) {
         const current = store.getTask(uuid);
-        if (current?.capabilities?.respond && current.pendingPermission) {
+        if (
+          current &&
+          admits(current, "respond") &&
+          current.pendingPermission
+        ) {
           addToast?.("info", "Click Deny to add a reason, then quote into it");
         } else {
           return false;
@@ -1005,7 +1010,7 @@ function SessionViewInner({
           onSetArchived &&
           task.historyLoaded &&
           task.canManage &&
-          task.canArchive
+          (task.canArchive || task.archiving)
             ? handleSetArchived
             : undefined
         }
@@ -1560,7 +1565,13 @@ const TranscriptHost = memo(function TranscriptHost({
           : undefined
       }
       onApproveRetry={
-        task.alive && task.canApproveRetry ? onApproveRetry : undefined
+        !task.historyRefreshing &&
+        (task.approveRetryRefusal === undefined || task.browseOnlyApproveRetry)
+          ? onApproveRetry
+          : undefined
+      }
+      approveRetryDisabledReason={
+        task.browseOnlyApproveRetry ? task.approveRetryRefusal : undefined
       }
       onEditMessage={
         task.canEditMessage && !task.alive ? onEditMessage : undefined
@@ -1845,7 +1856,7 @@ const ComposerArea = memo(function ComposerArea({
             tid,
             resourceKind: task.resourceKind,
             parentTid: task.parentTid,
-            capabilities: task.capabilities,
+            actionRefusals: task.actionRefusals,
           }}
           onInterrupt={
             task.canInterrupt && connectionStatus === "connected"

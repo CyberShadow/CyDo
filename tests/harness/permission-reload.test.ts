@@ -65,7 +65,8 @@ async function reload(client: HarnessClient, tid: number, alias: string) {
         frame.task.tid === tid,
     );
   assert.ok(update && "type" in update && (update.type === "task_updated" || update.type === "task_catalog_updated"));
-  return update.task.capabilities;
+  assert.ok(update.task.action_refusals);
+  return update.task.action_refusals;
 }
 
 for (const [change, alias] of [
@@ -82,8 +83,12 @@ for (const [change, alias] of [
     async ({ client }) => {
       const prompt = await pendingCommand(client);
       const { tid } = prompt;
-      const caps = await reload(client, tid, alias);
-      assert.equal(caps?.respond, false);
+      const refusals = await reload(client, tid, alias);
+      const message =
+        change === "removal"
+          ? "Unknown configured agent: reload-alias"
+          : `Task ${tid} has native history but names pool reload-alias. Restore the original agent under this name in the config to resume its history.`;
+      assert.equal(refusals.respond, message);
 
       const cursor = client.frames.length;
       for (const type of [
@@ -179,9 +184,9 @@ harnessTest(
   async ({ client }) => {
     const tid = await warmClaude(client);
     const caps = await reload(client, tid, "  reload-alias: {driver: codex}\n");
-    assert.equal(caps?.send, true);
-    assert.equal(caps?.respond, true);
-    assert.equal(caps?.unsend, true);
+    assert.equal(caps.send ?? null, null);
+    assert.equal(caps.respond ?? null, null);
+    assert.equal(caps.unsend ?? null, null);
 
     const reply = "the mapped Claude process answered";
     client.sendMessage(tid, `reply with "${reply}"`);

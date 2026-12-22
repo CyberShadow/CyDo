@@ -101,7 +101,7 @@ import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, G
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
-	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
+	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
@@ -1413,12 +1413,12 @@ unittest
 	scope (exit) confirmedExit(0);
 	readyCodexSessionForTest(session);
 	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
-	assert(session.threadIdle && app.currentTaskCapabilities(*task).undo);
+	assert(session.threadIdle && app.currentTaskRefusals(*task).undo.isNull);
 
 	app.runtimeState.testConfig.agents.remove("test");
-	assert(!app.currentTaskCapabilities(*task).undo);
+	assert(!app.currentTaskRefusals(*task).undo.isNull);
 	app.runtimeState.testConfig.agents.pools["test"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
-	assert(!app.currentTaskCapabilities(*task).undo);
+	assert(!app.currentTaskRefusals(*task).undo.isNull);
 }
 
 @("Known system acceptance precedes the Codex echo and preserves a wait entered during flush")

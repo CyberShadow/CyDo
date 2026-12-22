@@ -36,6 +36,7 @@ test(
     // The child outlasts the parent's MCP timeout and its resumed work.
     const gate = blockedCommand(backend.wsDir, "waiting-child");
     const events: Event[] = [];
+    let lastStatus: Extract<Event, { kind: "status" }> | undefined;
     page.on("websocket", (ws) => {
       ws.on("framereceived", (frame) => {
         const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskUpdatedMessage, "type"> & TaskEventEnvelope> & {
@@ -46,11 +47,15 @@ test(
           data.task?.tid === 1 &&
           data.task.status
         ) {
-          events.push({
-            kind: "status",
-            status: data.task.status,
-            isProcessing: data.task.isProcessing ?? false,
-          });
+          const status = data.task.status;
+          const isProcessing = data.task.isProcessing ?? false;
+          if (
+            lastStatus?.status !== status ||
+            lastStatus.isProcessing !== isProcessing
+          ) {
+            lastStatus = { kind: "status", status, isProcessing };
+            events.push(lastStatus);
+          }
         } else if (data.tid === 1 && data.event?.type) {
           events.push({ kind: "output", event: data.event });
         }

@@ -10,6 +10,7 @@ import { uploadDraftImage } from "./draftImages";
 import type { ComponentChildren, ComponentProps } from "preact";
 import { memo } from "preact/compat";
 import {
+  admits,
   attentionTids,
   draftBannerMetadata,
   lineageLookup,
@@ -595,11 +596,7 @@ function AppContent() {
   const handleDraftArchive = useCallback(() => {
     if (draftTid === null) return;
     const task = store.getByTid(draftTid);
-    if (
-      task?.capabilities?.manage &&
-      !task.paused &&
-      !task.capabilities.actions_paused
-    ) {
+    if (task && admits(task, "archive")) {
       setArchived(draftTid, !task.archived);
     }
   }, [draftTid, store, setArchived]);
@@ -671,12 +668,7 @@ function AppContent() {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "A") {
         const active =
           activeTid === null ? undefined : store.getByTid(activeTid);
-        if (
-          active?.capabilities?.manage &&
-          !active.paused &&
-          !active.capabilities.actions_paused &&
-          active.tid !== null
-        ) {
+        if (active && admits(active, "archive") && active.tid !== null) {
           e.preventDefault();
           setArchived(active.tid, !active.archived);
         }
@@ -700,7 +692,7 @@ function AppContent() {
           !active.ending &&
           (active.status === "sleeping" ||
             ((active.alive || active.resourceKind === "copilot_subagent") &&
-              active.capabilities?.stop))
+              admits(active, "stop")))
         ) {
           e.preventDefault();
           closeStdin(active.uuid);
@@ -801,11 +793,7 @@ function AppContent() {
   const handleSidebarArchive = useCallback(
     (tid: number) => {
       const task = getByTid(tid);
-      if (
-        task?.capabilities?.manage &&
-        !task.paused &&
-        !task.capabilities.actions_paused
-      ) {
+      if (task && admits(task, "archive")) {
         setArchived(tid, !task.archived);
       }
     },

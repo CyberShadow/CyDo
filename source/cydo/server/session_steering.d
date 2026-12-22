@@ -394,7 +394,7 @@ final class SessionSteering
 		}).except(host.failFast).ignoreResult();
 	}
 
-	void compactTask(Client ws, WsMessage json)
+	void compactTask(Client ws, WsMessage json, bool paused)
 	{
 		auto tid = json.tid;
 		void refuse(string reason)
@@ -404,6 +404,8 @@ final class SessionSteering
 		auto refuseAsync = (string reason) {
 			host.sendTo(ws, Data(toJson(ErrorMessage("error", reason, tid)).representation));
 		};
+		if (paused)
+			return refuse("Task is paused");
 		if (host.getTask(tid) is null)
 			return refuse("Task is no longer available");
 		auto target = host.taskSessionRunner().sessionForTask(tid);
@@ -751,7 +753,7 @@ unittest
 	auto socket = new TestClient;
 	scope (exit) socket.disconnect();
 
-	steering.compactTask(socket, WsMessage(type: WsRequestType.compact_task, tid: 1));
+	steering.compactTask(socket, WsMessage(type: WsRequestType.compact_task, tid: 1), false);
 	assert(socket.sent.length == 1);
 	auto error = jsonParse!ErrorMessage(socket.sent[0]);
 	assert(error.type == "error" && error.tid == 1);

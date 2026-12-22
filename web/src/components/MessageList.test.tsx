@@ -662,7 +662,7 @@ describe("MessageList top-edge badges", () => {
 
   it("hides badges while editing a message", async () => {
     const root = renderMessages([{ ...steering, uuid: "steering-uuid" }], {
-      historyOperations: { fork: {}, undo: {}, edit_message: true },
+      historyOperations: { fork: {}, undo: {} },
       onEditMessage: vi.fn(),
     });
 
@@ -888,8 +888,8 @@ describe("MessageList sub-task end footer", () => {
 });
 
 describe("MessageList history editing", () => {
-  it.each([{ edit_message: true }, { edit_raw_event: true }])(
-    "gates edit controls independently for %j",
+  it.each(["message", "raw event"] as const)(
+    "gates edit controls independently for %s",
     async (editing) => {
       const root = document.createElement("div");
       const rawEvent = { type: "user", rawText: "original history entry" };
@@ -912,20 +912,19 @@ describe("MessageList history editing", () => {
                   rawSource: { type: "item/started" },
                 },
               ]}
-              historyOperations={{ fork: {}, undo: {}, ...editing }}
               replacementEvents={new Map()}
               blocks={new Map()}
               isProcessing={false}
               bandStatus=""
-              onEditMessage={() => {}}
-              onEditRawEvent={() => {}}
+              onEditMessage={editing === "message" ? vi.fn() : undefined}
+              onEditRawEvent={editing === "raw event" ? vi.fn() : undefined}
             />,
             root,
           );
         });
         expect
           .soft(root.querySelector('[title="Edit message"]') !== null)
-          .toBe(editing.edit_message === true);
+          .toBe(editing === "message");
 
         await act(() => {
           root
@@ -949,7 +948,7 @@ describe("MessageList history editing", () => {
               ?.textContent.includes(rawEvent.rawText) === true,
         });
         expect(root.querySelector('[title="Edit raw event"]') !== null).toBe(
-          editing.edit_raw_event === true,
+          editing === "raw event",
         );
       } finally {
         await act(() => {
@@ -1683,7 +1682,7 @@ describe("MessageList task diagnostics", () => {
         messages={[diagnostic]}
         blocks={new Map()}
         replacementEvents={new Map()}
-        historyOperations={{ fork: {}, undo: {}, edit_message: true }}
+        historyOperations={{ fork: {}, undo: {} }}
         isProcessing={false}
         bandStatus=""
         onEditMessage={() => {}}
@@ -1838,7 +1837,7 @@ describe("MessageList task diagnostics", () => {
             ],
           ])
         }
-        historyOperations={{ fork: {}, undo: {}, edit_message: true }}
+        historyOperations={{ fork: {}, undo: {} }}
         isProcessing={false}
         bandStatus=""
         onEditMessage={() => {}}
@@ -1865,7 +1864,7 @@ describe("MessageList task diagnostics", () => {
         messages={[nudge]}
         blocks={new Map()}
         replacementEvents={new Map()}
-        historyOperations={{ fork: {}, undo: {}, edit_message: true }}
+        historyOperations={{ fork: {}, undo: {} }}
         isProcessing={false}
         bandStatus=""
         onEditMessage={() => {}}
@@ -3110,7 +3109,7 @@ describe("MessageList history window", () => {
         replacementEvents={state.replacementEvents}
         isProcessing={false}
         bandStatus=""
-        historyOperations={{ fork: {}, undo: {}, edit_message: true }}
+        historyOperations={{ fork: {}, undo: {} }}
         onEditMessage={vi.fn()}
         historyWindow={{
           start: state.historyWindowStart,

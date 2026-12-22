@@ -1224,7 +1224,7 @@ unittest // Draft model overrides persist in order without a live session.
 	import cydo.agent.resolver : testTaskAgent;
 	import cydo.foundation.testing : TestDir;
 	import cydo.foundation.client : TestClient;
-	import cydo.protocol : TaskCapabilities, TaskLiveModel;
+	import cydo.protocol : TaskActionRefusals, TaskLiveModel;
 	import cydo.runtime.config : configPath;
 	import cydo.server.config_resolution : loadRuntimeConfig;
 	import cydo.server.runtime_state : RuntimeStateHost;
@@ -1261,10 +1261,9 @@ unittest // Draft model overrides persist in order without a live session.
 		},
 		sessionForTask: (int, Nullable!TaskLiveModel*) => null,
 		taskCanKill: (int, out string, bool) => false,
-		pauseUnavailable: (const TaskData*) => string.init,
 		imageInputUnavailable: (ref TaskData, AgentSession) => string.init,
 		tryEffectiveCwd: (const TaskData* td) => td.projectPath,
-		capabilities: (ref TaskData, Agent*, Agent*, bool*) => TaskCapabilities.init,
+		actionRefusals: (ref TaskData, Agent*, Agent*, bool*) => TaskActionRefusals.init,
 		usageAgent: (int) => string.init,
 		usageModel: (int) => string.init,
 		draftImageSequence: () => 0L,

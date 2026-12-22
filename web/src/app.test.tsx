@@ -1,6 +1,6 @@
 import { sidebarRow } from "./taskProjections";
 import { agentInfoEntry } from "./testFixtures/controlMessages";
-import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "./testFixtures/taskActionRefusals";
 import {
   deliverTaskList,
   tasksListFixture,
@@ -488,7 +488,10 @@ import { App } from "./app";
 function makeTaskState(
   ...args: Parameters<typeof makeBaseTaskState>
 ): ReturnType<typeof makeBaseTaskState> {
-  return { ...makeBaseTaskState(...args), capabilities: testTaskCapabilities };
+  return {
+    ...makeBaseTaskState(...args),
+    actionRefusals: testTaskActionRefusals,
+  };
 }
 
 beforeEach(() => {
@@ -816,7 +819,7 @@ describe.each(["question", "permission"] as const)(
 
     async function renderPrompt() {
       const task = {
-        capabilities: testTaskCapabilities,
+        actionRefusals: testTaskActionRefusals,
         ...makeTaskState(tid, true, false, "Prompt task", true),
         status: "active" as const,
         ...prompt(toolUseId),
@@ -973,7 +976,7 @@ describe("server command errors", () => {
         receive,
         [
           {
-            capabilities: testTaskCapabilities,
+            action_refusals: testTaskActionRefusals,
             tid,
             alive: false,
             resumable: false,
@@ -1247,7 +1250,11 @@ describe("server command errors", () => {
         "workspace",
         "/project",
       ),
-      capabilities: { ...testTaskCapabilities, manage },
+      actionRefusals: {
+        ...testTaskActionRefusals,
+        manage: manage ? null : "Task management is unavailable",
+        archive: manage ? null : "Archiving is unavailable",
+      },
       uuid: "pending-draft",
       status: "pending" as const,
       serverDraft: "controlled draft",
@@ -1351,7 +1358,7 @@ describe("server command errors", () => {
   it("does not hydrate an ordinary composer from a submitted controlled peer update", async () => {
     const controlledSubmit = vi.fn();
     const controlledTask = {
-      capabilities: testTaskCapabilities,
+      actionRefusals: testTaskActionRefusals,
       ...makeTaskState(
         71,
         false,
@@ -1421,7 +1428,7 @@ describe("server command errors", () => {
     expect(controlledSubmit).toHaveBeenCalledWith([]);
 
     const ordinaryTask = {
-      capabilities: testTaskCapabilities,
+      actionRefusals: testTaskActionRefusals,
       ...makeTaskState(
         71,
         true,
@@ -1456,7 +1463,7 @@ describe("server command errors", () => {
 
   it("shows numeric loading while a known pending task is not renderable", () => {
     const pending = {
-      capabilities: testTaskCapabilities,
+      actionRefusals: testTaskActionRefusals,
       ...makeTaskState(
         72,
         false,
@@ -1616,7 +1623,7 @@ describe("server command errors", () => {
       });
 
       const pending = {
-        capabilities: testTaskCapabilities,
+        actionRefusals: testTaskActionRefusals,
         ...makeTaskState(
           71,
           false,
@@ -1911,7 +1918,7 @@ describe("server command errors", () => {
       onSubmit: vi.fn(),
     } satisfies DraftViewSnapshot;
     const realTaskB = {
-      capabilities: testTaskCapabilities,
+      actionRefusals: testTaskActionRefusals,
       ...makeTaskState(
         72,
         true,
@@ -1927,7 +1934,7 @@ describe("server command errors", () => {
       uuid: "real-task-b",
     };
     const pendingTaskB = {
-      capabilities: testTaskCapabilities,
+      actionRefusals: testTaskActionRefusals,
       ...makeTaskState(
         72,
         false,
@@ -2363,7 +2370,7 @@ describe("server command errors", () => {
       textarea.dispatchEvent(event);
     };
     const persistedA = {
-      capabilities: testTaskCapabilities,
+      actionRefusals: testTaskActionRefusals,
       ...makeTaskState(
         71,
         false,
@@ -2380,7 +2387,7 @@ describe("server command errors", () => {
       agentName: "agent A",
     };
     const persistedB = {
-      capabilities: testTaskCapabilities,
+      actionRefusals: testTaskActionRefusals,
       ...makeTaskState(
         72,
         false,
@@ -2579,7 +2586,7 @@ describe("project routes", () => {
   }
 
   const stoppedTask: TaskSnapshotFixture = {
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
     tid: 7,
     alive: false,
     resumable: true,
@@ -2907,7 +2914,7 @@ describe("project routes", () => {
     const offer: TaskSnapshotFixture = {
       ...stoppedTask,
       status: "importable",
-      capabilities: { ...testTaskCapabilities, promote: true },
+      action_refusals: { ...testTaskActionRefusals, promote: null },
       workspace: "",
       project_path: projectPath,
       import_workspaces: [],
@@ -4147,7 +4154,7 @@ describe("completion-aware task loading", () => {
 
   it("passes live partial loading to Sidebar and both session view paths", () => {
     const active = {
-      capabilities: testTaskCapabilities,
+      actionRefusals: testTaskActionRefusals,
       ...makeTaskState(41, false, false, "Known task"),
       status: "completed" as const,
     };
@@ -4201,7 +4208,7 @@ describe("completion-aware task loading", () => {
 
   it("shows the task layout without a connection overlay when disconnected", () => {
     const active = {
-      capabilities: testTaskCapabilities,
+      actionRefusals: testTaskActionRefusals,
       ...makeTaskState(42, false, false, "Disconnected task"),
       status: "completed" as const,
     };
@@ -4652,7 +4659,10 @@ describe("completion-aware task loading", () => {
 
       const refusing = {
         ...first,
-        capabilities: { ...testTaskCapabilities, undo: false },
+        actionRefusals: {
+          ...testTaskActionRefusals,
+          undo: "Native undo is already in progress",
+        },
       };
       const reloading = resetTaskForReload(refusing, undefined);
       state.tasks = new Map(state.tasks).set(first.uuid, reloading);
@@ -5058,7 +5068,7 @@ describe("completion-aware task loading", () => {
     expect(componentProps.sessionView).toHaveLength(0);
 
     const appeared = {
-      capabilities: testTaskCapabilities,
+      actionRefusals: testTaskActionRefusals,
       ...makeTaskState(tid, false, false, "Late task"),
       status: "completed" as const,
     };

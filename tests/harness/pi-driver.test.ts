@@ -1144,9 +1144,16 @@ harnessTest(
     for (const operations of capabilities) {
       assert.deepEqual(operations.fork, {});
       assert.deepEqual(operations.undo, {});
-      assert.equal(operations.edit_message ?? false, false);
-      assert.equal(operations.edit_raw_event ?? false, false);
     }
+    const refusals = client.tasks.get(tid)?.actionRefusals;
+    assert.equal(
+      refusals?.edit_message,
+      "This agent does not support editing messages",
+    );
+    assert.equal(
+      refusals?.edit_raw_event,
+      "This agent does not support editing raw events",
+    );
     assert.equal(capture.effort, "max");
     for (const task of [
       client.tasks.get(tid),

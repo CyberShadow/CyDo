@@ -221,7 +221,7 @@ export function taskStateFromCatalogRow(
     usageAgent: entry.usage_agent || undefined,
     usageModel: entry.usage_model || undefined,
     liveModel: entry.live_model ?? undefined,
-    capabilities: entry.capabilities,
+    actionRefusals: entry.action_refusals ?? undefined,
     resourceKind: entry.resource_kind,
     resourceId: entry.resource_id || undefined,
     resourceToolUseId: entry.tool_use_id || undefined,
@@ -317,7 +317,6 @@ export function applyTaskDetails(
     inputState: details.input_state ?? "stopped",
     conditionWait: details.condition_wait ?? undefined,
     driver: details.runtime_driver || undefined,
-    pauseUnavailable: details.pause_unavailable || undefined,
     killScope: details.killScope || undefined,
     creatorTid: details.creator_tid || task.creatorTid,
     createdAt: details.created_at || undefined,
@@ -340,7 +339,7 @@ export function taskStateFromCreated(msg: TaskCreatedMessage): TaskState {
     msg.relation_type || undefined,
     "pending",
   );
-  return { ...task, capabilities: msg.capabilities, detailsLoaded: false };
+  return { ...task, actionRefusals: msg.action_refusals, detailsLoaded: false };
 }
 
 export function appendRecoveredDraft(task: TaskState, text: string): TaskState {

@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync } from "node:fs";
-import type { ControlMessage, TaskListEntry } from "../../web/src/protocol";
+import type { ControlMessage, TaskCatalogRow } from "../../web/src/protocol";
 import { serverEndpoints } from "../../web/src/serverEndpoints";
 import { withTestAgentEnvironment } from "../lib/config";
 import {
@@ -44,10 +44,10 @@ ui: {config_editor: true, sidebar: {order: oldest_first}}
   test("Settings reads both files and reuses its configure draft on home", async ({
     page,
   }) => {
-    const tasks = new Map<number, TaskListEntry>();
+    const tasks = new Map<number, TaskCatalogRow>();
     const fileRequestTaskIds = new Set<string | null>();
     let catalogComplete = false;
-    function receiveTask(task: TaskListEntry) {
+    function receiveTask(task: TaskCatalogRow) {
       tasks.set(task.tid, task);
     }
     page.on("websocket", (socket) => {

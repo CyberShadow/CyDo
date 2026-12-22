@@ -115,7 +115,7 @@ def ws_connect():
 
 def ready(task, details):
     return (task.get("alive", False) and not task.get("isProcessing", False) and not task.get("paused", False)
-            and details.get("pause_unavailable") is None and task["status"] != "failed")
+            and task.get("action_refusals", {}).get("pause") is None and task["status"] != "failed")
 
 
 with ws_connect() as ws:
@@ -126,9 +126,8 @@ with ws_connect() as ws:
     if not force_shutdown:
         asker, asker_revision = create_ready("pause-asker-ready")
     send("pause", tid=target)
-    task_update(target, lambda task: task.get("paused", False))
-    details = task_details[target]
-    assert details.get("pause_unavailable") is None, details
+    paused = task_update(target, lambda task: task.get("paused", False))
+    assert paused.get("action_refusals", {}).get("pause") is None, paused
     assert_frozen(scope)
     if force_shutdown:
         print(scope)

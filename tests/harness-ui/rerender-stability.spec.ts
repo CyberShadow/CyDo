@@ -135,8 +135,6 @@ test(
           provisional_user: "jsonl",
           agent_turn: "jsonl",
         },
-        edit_message: true,
-        edit_raw_event: true,
         // The idle live session accepts `/compact` with focus instructions.
         compact: {
           mechanism: "claude_command",

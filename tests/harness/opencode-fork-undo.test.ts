@@ -1,3 +1,4 @@
+import { admits } from "../../web/src/taskProjections";
 import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -375,9 +376,102 @@ for (const revertFiles of [true, false]) {
   );
 }
 
+const drainWrapper = "/tmp/cydo-test-workspace/opencode-hold-drain";
+
+// OpenCode only: its native server stays mapped until the serve process exits.
+harnessTest(
+  "refuses undo while the OpenCode owner drains",
+  { ...nativeHistory, backendEnv: { CYDO_OPENCODE_BIN: drainWrapper } },
+  async ({ client, backend }) => {
+    const cli = execFileSync("sh", ["-c", "command -v opencode"], {
+      encoding: "utf8",
+    }).trim();
+    const inputClosed = join(backend.wsDir, "opencode-input-closed");
+    const release = join(backend.wsDir, "opencode-release-drain");
+    writeFileSync(
+      drainWrapper,
+      `#!${process.execPath}
+(async () => {
+  const { spawn } = await import("node:child_process");
+  const { existsSync, writeFileSync } = await import("node:fs");
+  const { setTimeout } = await import("node:timers/promises");
+  const args = process.argv.slice(2);
+  const hold = args[0] === "serve" &&
+    process.env.OPENCODE_CONFIG_CONTENT?.includes("instructions");
+  const worker = spawn(${JSON.stringify(cli)}, args, {
+    stdio: [hold ? "pipe" : "inherit", "inherit", "inherit"],
+  });
+  process.on("SIGTERM", () => worker.kill("SIGTERM"));
+  worker.on("exit", (code) => process.exit(code ?? 1));
+  if (hold) {
+    process.stdin.on("end", async () => {
+      writeFileSync(${JSON.stringify(inputClosed)}, "");
+      while (!existsSync(${JSON.stringify(release)})) await setTimeout(20);
+      worker.stdin.end();
+    });
+    process.stdin.resume();
+  }
+})();
+`,
+      { mode: 0o700 },
+    );
+
+    initGit(backend.wsDir);
+    const file = join(backend.wsDir, "a.txt");
+    const tid = await client.createTask(agent, first, "blank");
+    await waitForReply(client, tid, "OpenCode first reply");
+    client.sendMessage(tid, "create file a.txt with content snapshot");
+    await client.waitFor("a.txt exists", () => existsSync(file));
+    await client.waitForTurnIdle(tid);
+    await anchorFor(client, tid, "agent_turn", 1);
+    await waitForNativeUndo(client, tid, "user");
+    const anchor = await anchorFor(client, tid, "user");
+    const preview = await previewUndo(client, tid, anchor);
+    assert.equal(preview.canRevertFiles, true);
+
+    const reason = "Undo needs the OpenCode session and its subagents idle";
+    try {
+      client.closeStdin(tid);
+      await client.waitFor("OpenCode stdin closed", () =>
+        existsSync(inputClosed),
+      );
+      await client.waitFor("catalog reports the draining owner", () => {
+        const task = client.tasks.get(tid)!;
+        return task.alive && task.ending;
+      });
+      const task = client.tasks.get(tid)!;
+      assert.equal(task.actionRefusals?.undo, reason);
+      assert.equal(task.actionRefusals?.file_revert, reason);
+      assert.deepEqual(task.historyOperations?.undo, {});
+
+      const previewRefused = client.expectServerError(
+        tid,
+        reason,
+        "undo_preview",
+      );
+      client.undoTask(tid, anchor, true, false, false);
+      await previewRefused;
+
+      const confirmationRefused = client.expectServerError(tid, reason);
+      client.undoTask(tid, anchor, false, true, true, preview.scope);
+      await confirmationRefused;
+      assert.ok(existsSync(file));
+      assert.deepEqual(client.childTids(tid, "undo-backup"), []);
+    } finally {
+      writeFileSync(release, "");
+    }
+
+    await waitForStopped(client, tid);
+    await waitForNativeUndo(client, tid, "user");
+    assert.ok(admits(client.tasks.get(tid), "undo"));
+    assert.ok(admits(client.tasks.get(tid), "file_revert"));
+    assert.equal((await previewUndo(client, tid, anchor)).canRevertFiles, true);
+  },
+);
+
 // OpenCode only: holds its real shell tool at the native permission gate.
 harnessTest(
-  "refuses undo while a root tool waits for permission",
+  "refuses fork and undo while a root tool waits for permission",
   {
     ...nativeHistory,
     cydoConfig: `default_agent: opencode
@@ -402,20 +496,28 @@ agents:
       () => client.tasks.get(tid)?.pendingPermission ?? undefined,
     );
     try {
-      await client.waitFor("busy root hides fork and undo", () => {
-        const operations = client.tasks.get(tid)?.historyOperations;
-        return (
-          operations &&
-          !Object.keys(operations.undo).length &&
-          !Object.keys(operations.fork).length
-        );
-      });
-      const refused = client.expectServerError(
-        tid,
-        "UUID not found in task history",
+      const refusals = await client.waitFor(
+        "busy root refuses fork and undo",
+        () => {
+          const task = client.tasks.get(tid);
+          const operations = task?.historyOperations;
+          const refusals = task?.actionRefusals;
+          return operations &&
+            !Object.keys(operations.undo).length &&
+            !Object.keys(operations.fork).length &&
+            refusals?.fork &&
+            refusals.undo
+            ? { fork: refusals.fork, undo: refusals.undo }
+            : undefined;
+        },
       );
+      const forkRefused = client.expectServerError(tid, refusals.fork);
+      client.forkTask(tid, anchor);
+      await forkRefused;
+      const undoRefused = client.expectServerError(tid, refusals.undo);
       client.undoTask(tid, anchor, false, true, false, preview.scope);
-      await refused;
+      await undoRefused;
+      assert.deepEqual(client.childTids(tid, "fork"), []);
       assert.deepEqual(client.childTids(tid, "undo-backup"), []);
     } finally {
       client.send({
@@ -536,23 +638,72 @@ harnessTest(
         event.history_boundary?.kind === "agent_turn",
     ).length;
     const anchor = await anchorFor(client, owner, "agent_turn", ownerTip - 1);
+    const rootUndoAnchor = await anchorFor(client, owner, "first_user");
+    const childAnchor = await anchorFor(client, child, "first_user");
+    const rootPreview = await previewUndo(client, owner, rootUndoAnchor);
+    const childPreview = await previewUndo(client, child, childAnchor);
     const held = blockedCommand(backend.wsDir, "opencode-undo-child-idle");
     sealTaskMessage(client, child, held.prompt);
     try {
       await held.waitForStart(client);
-      await client.waitFor(
-        "both open histories hide undo while child runs",
+      const refusals = await client.waitFor(
+        "root refuses undo and child refuses fork and undo while child runs",
         () => {
-          const root = client.tasks.get(owner)?.historyOperations;
-          const route = client.tasks.get(child)?.historyOperations;
-          return (
-            root &&
-            route &&
-            !Object.keys(root.undo).length &&
-            !Object.keys(route.undo).length
-          );
+          const root = client.tasks.get(owner);
+          const route = client.tasks.get(child);
+          const rootOperations = root?.historyOperations;
+          const childOperations = route?.historyOperations;
+          const rootRefusals = root?.actionRefusals;
+          const childRefusals = route?.actionRefusals;
+          return rootOperations &&
+            childOperations &&
+            !Object.keys(rootOperations.undo).length &&
+            !Object.keys(childOperations.undo).length &&
+            !Object.keys(childOperations.fork).length &&
+            rootRefusals?.undo &&
+            childRefusals?.fork &&
+            childRefusals.undo
+            ? {
+                rootUndo: rootRefusals.undo,
+                childFork: childRefusals.fork,
+                childUndo: childRefusals.undo,
+              }
+            : undefined;
         },
       );
+      assert(admits(client.tasks.get(owner), "fork"));
+      const rootUndoRefused = client.expectServerError(
+        owner,
+        refusals.rootUndo,
+      );
+      client.undoTask(
+        owner,
+        rootUndoAnchor,
+        false,
+        true,
+        false,
+        rootPreview.scope,
+      );
+      await rootUndoRefused;
+      const childForkRefused = client.expectServerError(
+        child,
+        refusals.childFork,
+      );
+      client.forkTask(child, childAnchor);
+      await childForkRefused;
+      const childUndoRefused = client.expectServerError(
+        child,
+        refusals.childUndo,
+      );
+      client.undoTask(
+        child,
+        childAnchor,
+        false,
+        true,
+        false,
+        childPreview.scope,
+      );
+      await childUndoRefused;
       assert.equal(
         client.tasks.get(owner)?.historyOperations?.fork.agent_turn,
         "opencode_native",

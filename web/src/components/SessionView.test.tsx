@@ -8,7 +8,7 @@ import { createDraftImageUploads } from "../draftImageUploads";
 import { BROWSE_ONLY_REASON } from "../browseOnly";
 import { OverlayProvider } from "../overlay";
 import { diskUsageView } from "../testFixtures/diskUsage";
-import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "../testFixtures/taskActionRefusals";
 import { options, type ComponentProps } from "preact";
 import { act } from "preact/test-utils";
 import { mockMultiRangeSelection } from "../test-support/multiRangeSelection";
@@ -101,7 +101,7 @@ function session(
 ) {
   const task = {
     ...makeTaskState(7),
-    capabilities: testTaskCapabilities,
+    actionRefusals: testTaskActionRefusals,
     ...state,
   };
   return withTaskLinks(
@@ -252,12 +252,13 @@ it("keeps a paused task's draft editable and blocks Send until unpause", async (
           ...task,
           paused,
           canKill: true,
-          capabilities: {
-            ...testTaskCapabilities,
-            actions_paused: paused,
-            send: !paused,
-            stop: !paused,
-            interrupt: !paused,
+          actionRefusals: {
+            ...testTaskActionRefusals,
+            send: paused ? "Task is paused" : null,
+            stop: paused ? "Task is paused" : null,
+            interrupt: paused ? "Task is paused" : null,
+            archive: paused ? "Task is paused" : null,
+            overrides: paused ? "Task is paused" : null,
           },
         },
         false,
@@ -821,7 +822,10 @@ it("requires the unsend capability to remove a live Claude message from the queu
           alive: true,
           historyLoaded: true,
           driver: "claude",
-          capabilities: { ...testTaskCapabilities, unsend },
+          actionRefusals: {
+            ...testTaskActionRefusals,
+            unsend: unsend ? null : "Unsend is unavailable",
+          },
           messages: [
             {
               id: nonce,
@@ -864,7 +868,7 @@ describe("Send now", () => {
     alive: true,
     historyLoaded: true,
     driver: "claude",
-    capabilities: { ...testTaskCapabilities, send_now: true },
+    actionRefusals: { ...testTaskActionRefusals, send_now: null },
     messages: [
       {
         id: nonce,
@@ -904,13 +908,21 @@ describe("Send now", () => {
   it.each<{ state: Partial<TaskState>; reason: string; prompt: string }>([
     {
       reason: "the capability is unavailable",
-      state: { capabilities: { ...testTaskCapabilities, send_now: false } },
+      state: {
+        actionRefusals: {
+          ...testTaskActionRefusals,
+          send_now: "This agent does not support sending queued messages now",
+        },
+      },
       prompt: "Native queued prompt",
     },
     {
       reason: "actions are paused",
       state: {
-        capabilities: { ...testTaskCapabilities, actions_paused: true },
+        actionRefusals: {
+          ...testTaskActionRefusals,
+          send_now: "Task is paused",
+        },
       },
       prompt: "Native queued prompt",
     },
@@ -1005,7 +1017,12 @@ it("requires the approve_retry capability to retry a denied tool call", async ()
       session(
         {
           ...deniedReadTask,
-          capabilities: { ...testTaskCapabilities, approve_retry },
+          actionRefusals: {
+            ...testTaskActionRefusals,
+            approve_retry: approve_retry
+              ? null
+              : "Retry approval is unavailable",
+          },
         },
         false,
         undefined,
@@ -1035,48 +1052,109 @@ it("requires the approve_retry capability to retry a denied tool call", async ()
 });
 
 it.each([
-  { name: "paused", paused: true, approve: false },
-  { name: "ending", alive: false, ending: true, approve: true },
-  { name: "native undo in flight", approve: false },
-])("hides Approve & retry when $name", ({ approve, ...task }) => {
-  const root = roots.create();
-  roots.render(
-    session(
-      {
-        ...deniedReadTask,
-        ...task,
-        capabilities: { ...testTaskCapabilities, approve_retry: approve },
-      },
-      false,
-      undefined,
-      undefined,
-      undefined,
-      { onApproveRetry: vi.fn() },
-    ),
-    root,
-  );
-  expect(root.querySelector(".tool-denial")).not.toBeNull();
-  expect(root.querySelector(".approve-retry-btn")).toBeNull();
-});
+  { name: "admitted", browseOnly: false, paused: false, approve_retry: null },
+  {
+    name: "browse-only",
+    showDisabled: true,
+    browseOnly: true,
+    paused: false,
+    approve_retry:
+      "Tasks cannot be started for projects outside their configured workspace. Add or update a workspace in config.yaml.",
+  },
+  {
+    name: "browse-only during a model switch",
+    browseOnly: true,
+    showDisabled: true,
+    paused: false,
+    inputState: "busy" as const,
+    approve_retry:
+      "Tasks cannot be started for projects outside their configured workspace. Add or update a workspace in config.yaml.",
+  },
+  {
+    name: "paused",
+    browseOnly: false,
+    paused: true,
+    approve_retry: "Task is paused",
+  },
+  {
+    name: "browse-only and paused",
+    browseOnly: true,
+    paused: true,
+    approve_retry: "Task is paused",
+  },
+  {
+    name: "browse-only without a writable session",
+    browseOnly: true,
+    paused: false,
+    inputState: "stopped" as const,
+    alive: false,
+    approve_retry: "The session is not running",
+  },
+  {
+    name: "browse-only with an unavailable agent",
+    browseOnly: true,
+    paused: false,
+    respond: "The selected agent is unavailable",
+    approve_retry: "The selected agent is unavailable",
+  },
+])(
+  "shows the tool denial and respects Approve admission when $name",
+  async ({
+    browseOnly,
+    paused,
+    approve_retry,
+    showDisabled,
+    inputState,
+    alive,
+    respond,
+  }) => {
+    const root = roots.create();
+    const onApproveRetry = vi.fn();
+    roots.render(
+      session(
+        {
+          ...deniedReadTask,
+          browseOnly,
+          paused,
+          inputState: inputState ?? "ready",
+          alive: alive ?? true,
+          actionRefusals: {
+            ...testTaskActionRefusals,
+            respond: respond ?? null,
+            approve_retry,
+          },
+        },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        { onApproveRetry },
+      ),
+      root,
+    );
 
-it("disables approving a retry in a live browse-only task", () => {
-  const root = roots.create();
-  roots.render(
-    session(
-      { ...deniedReadTask, browseOnly: true },
-      false,
-      undefined,
-      undefined,
-      undefined,
-      { onApproveRetry: vi.fn() },
-    ),
-    root,
-  );
-
-  const button = root.querySelector<HTMLButtonElement>(".approve-retry-btn");
-  expect(button?.disabled).toBe(true);
-  expect(button?.title).toBe(BROWSE_ONLY_REASON);
-});
+    expect(root.querySelector(".tool-denial")?.textContent).toContain(
+      "Blocked by the auto mode classifier",
+    );
+    const button = root.querySelector<HTMLButtonElement>(".approve-retry-btn");
+    if (approve_retry === null) {
+      expect(button).toMatchObject({ disabled: false });
+      await act(() => {
+        button!.click();
+      });
+      expect(onApproveRetry).toHaveBeenCalledExactlyOnceWith(7, "Read", {
+        file_path: "/sample/read.txt",
+      });
+    } else {
+      if (showDisabled) {
+        expect(button).toMatchObject({ disabled: true, title: approve_retry });
+      } else {
+        expect(button).toBeNull();
+      }
+      expect(onApproveRetry).not.toHaveBeenCalled();
+    }
+  },
+);
 
 it.each([
   { sessionId: "native-thread-alpha", expected: ["native-thread-alpha"] },
@@ -1423,7 +1501,12 @@ it.each([
         ...makeTaskState(7),
         alive,
         historyLoaded: true,
-        capabilities: { ...testTaskCapabilities, background_tool_call },
+        actionRefusals: {
+          ...testTaskActionRefusals,
+          background_tool_call: background_tool_call
+            ? null
+            : "Backgrounding is unavailable",
+        },
       },
       {
         type: "session/init",
@@ -1505,8 +1588,6 @@ it("keeps raw inspection when history mutations are unavailable", () => {
     historyOperations: {
       fork: { first_user: "jsonl" },
       undo: { first_user: "jsonl" },
-      edit_message: true,
-      edit_raw_event: true,
     },
   };
   const imported = renderToString(session({ ...state, status: "completed" }));
@@ -1515,14 +1596,15 @@ it("keeps raw inspection when history mutations are unavailable", () => {
       session({
         ...state,
         status,
-        capabilities: {
-          ...testTaskCapabilities,
-          promote: status === "importable",
-          fork: false,
-          undo: false,
-          edit_message: false,
-          edit_raw_event: false,
-          send: false,
+        actionRefusals: {
+          ...testTaskActionRefusals,
+          promote:
+            status === "importable" ? null : testTaskActionRefusals.promote,
+          fork: "Forking is unavailable",
+          undo: "Undo is unavailable",
+          edit_message: "Message editing is unavailable",
+          edit_raw_event: "Raw event editing is unavailable",
+          send: "Sending is unavailable",
         },
       }),
     );
@@ -1598,11 +1680,11 @@ it("hides the composer and stop actions when the server disables them", () => {
     session({
       ...state,
       canKill: false,
-      capabilities: {
-        ...testTaskCapabilities,
-        draft: false,
-        send: false,
-        stop: false,
+      actionRefusals: {
+        ...testTaskActionRefusals,
+        draft: "Draft editing is unavailable",
+        send: "Sending is unavailable",
+        stop: "Ending is unavailable",
       },
     }),
   );
@@ -3383,10 +3465,15 @@ describe("existing task details", () => {
         session(
           {
             status,
-            capabilities:
+            actionRefusals:
               status === "importable"
-                ? { ...testTaskCapabilities, configure: false, promote: true }
-                : testTaskCapabilities,
+                ? {
+                    ...testTaskActionRefusals,
+                    configure: "Import this session before using task commands",
+                    overrides: "Import this session before using task commands",
+                    promote: null,
+                  }
+                : testTaskActionRefusals,
           },
           false,
           undefined,
@@ -3527,7 +3614,7 @@ describe("existing task details", () => {
         session(
           {
             firstSubmissionAccepted: true,
-            capabilities: { ...testTaskCapabilities, disk_cleanup: true },
+            actionRefusals: testTaskActionRefusals,
             diskUsage: {
               requestId: "reading",
               pending: false,
@@ -3859,7 +3946,7 @@ it("renders an enabled composer for an interactive virtual task", () => {
       historyLoaded: true,
       parentTid: 1,
       resourceKind: "codex_thread",
-      capabilities: { ...testTaskCapabilities, send: true, draft: true },
+      actionRefusals: testTaskActionRefusals,
     }),
   );
 
@@ -3880,7 +3967,11 @@ it.each([
         historyLoaded: true,
         parentTid: 1,
         resourceKind: "codex_thread",
-        capabilities: { ...testTaskCapabilities, send, draft },
+        actionRefusals: {
+          ...testTaskActionRefusals,
+          send: send ? null : "Sending is unavailable",
+          draft: draft ? null : "Draft editing is unavailable",
+        },
       }),
     );
 
@@ -3904,7 +3995,11 @@ it("shows the read-only resource notice and links to the whole-session owner", (
         historyLoaded: true,
         parentTid: 2,
         resourceKind: "claude_subagent",
-        capabilities: { ...testTaskCapabilities, send: false, draft: false },
+        actionRefusals: {
+          ...testTaskActionRefusals,
+          send: "Sending is unavailable",
+          draft: "Draft editing is unavailable",
+        },
       },
       false,
       undefined,
@@ -3934,11 +4029,11 @@ it.each([false, true])(
         historyLoaded: true,
         parentTid: 1,
         resourceKind: "claude_subagent",
-        capabilities: {
-          ...testTaskCapabilities,
-          send: false,
-          draft: false,
-          interrupt,
+        actionRefusals: {
+          ...testTaskActionRefusals,
+          send: "Sending is unavailable",
+          draft: "Draft editing is unavailable",
+          interrupt: interrupt ? null : "This task is not running",
         },
       }),
     );
@@ -3968,7 +4063,10 @@ describe("inline suggestions in the live transcript", () => {
             historyLoaded: true,
             isProcessing,
             paused,
-            capabilities: { ...testTaskCapabilities, send: !paused },
+            actionRefusals: {
+              ...testTaskActionRefusals,
+              send: paused ? "Task is paused" : null,
+            },
             messages: [
               {
                 id: "reply",
@@ -4278,10 +4376,10 @@ it.each(["browse-only", "subagent", "failed"] as const)(
             ? {
                 resourceKind: "claude_subagent" as const,
                 parentTid: 1,
-                capabilities: {
-                  ...testTaskCapabilities,
-                  send: false,
-                  draft: false,
+                actionRefusals: {
+                  ...testTaskActionRefusals,
+                  send: "Sending is unavailable",
+                  draft: "Draft editing is unavailable",
                 },
               }
             : {}),

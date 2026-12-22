@@ -108,7 +108,7 @@ final class CatalogStore
 		entry.row.draft_images = entry.row.draft_images.dup;
 		if (!entry.availability.importDestinations.isNull)
 			entry.availability.importDestinations = entry.availability.importDestinations.get.dup;
-		entries.require(entry.row.tid).value = entry;
+		entries.require(entry.row.tid, StoredEntry(entry)).value = entry;
 	}
 
 	long upsert(Entry entry, Nullable!TaskDetails details = Nullable!TaskDetails.init)

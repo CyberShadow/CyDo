@@ -5,14 +5,14 @@ import {
   sendMessage,
   test,
 } from "./fixtures";
-import type { TaskListEntry } from "../../web/src/protocol";
+import type { TaskCatalogRow } from "../../web/src/protocol";
 
 // Copilot's attached subagent reads the owner's native journal on its first visit.
 test(
   "opens a settled Copilot child while its owner is alive",
   { tag: "@copilot-only" },
   async ({ page }) => {
-    const children = new Map<number, TaskListEntry>();
+    const children = new Map<number, TaskCatalogRow>();
     const subscribed = new Set<number>();
     page.on("websocket", (socket) => {
       if (new URL(socket.url()).pathname !== "/_/ws") return;

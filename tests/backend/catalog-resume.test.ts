@@ -5,6 +5,12 @@ import {
 } from "../../web/src/composerModel";
 import { HarnessClient } from "../../web/src/headless/client";
 import { harnessTest } from "../lib/harness";
+import {
+  markerCommand,
+  waitForSleep,
+  waitPrompt,
+  waitUntilOptions,
+} from "../lib/wait-until";
 
 function resumeFrame(client: HarnessClient, cursor: number) {
   const frames = client.frames.slice(cursor);
@@ -210,6 +216,100 @@ harnessTest(
       assert.deepEqual(recovered.effects, []);
       assert.equal(peer.tasks.get(tid)?.serverDraft, "Replacement saved draft");
       assert.equal(peer.tasks.get(tid)?.draftRev, base.rev + 1);
+    } finally {
+      peer.close();
+    }
+  },
+);
+
+harnessTest(
+  "Catalog reconnect replaces action refusals changed by pause and unpause",
+  waitUntilOptions,
+  async ({ client, agentType, backend }) => {
+    // A draft cannot be paused; a sleeping task can, without a live process.
+    const target = await client.createTask(
+      agentType,
+      waitPrompt(markerCommand(`${backend.wsDir}/never-ready`), 60),
+    );
+    await waitForSleep(client, target);
+    const drafts = [
+      await client.createTask(agentType),
+      await client.createTask(agentType),
+    ];
+    const peer = new HarnessClient();
+    try {
+      await peer.waitForTaskList();
+      await client.waitFor("draft rows", () =>
+        drafts.every((tid) => client.tasks.has(tid)),
+      );
+      const refusals = (from: HarnessClient, tid: number) =>
+        from.tasks.get(tid)!.actionRefusals!;
+      const admitted = refusals(client, target);
+      assert.notEqual(admitted.send, "Task is paused");
+      const untouched = drafts.map((tid) => refusals(client, tid));
+
+      const setPaused = async (paused: boolean) => {
+        peer.send({ type: paused ? "pause" : "unpause", tid: target });
+        await peer.waitFor(
+          paused ? "peer sees the pause" : "peer sees the unpause",
+          () =>
+            peer.tasks.get(target)!.paused === paused &&
+            (refusals(peer, target).send === "Task is paused") === paused,
+        );
+      };
+      const assertDraftsKept = () =>
+        assert.deepEqual(
+          drafts.map((tid) => refusals(client, tid)),
+          untouched,
+        );
+      const resumeChangedRow = async () => {
+        const cursor = client.frames.length;
+        await client.reconnect();
+        const resume = resumeFrame(client, cursor);
+        assert.deepEqual(
+          resume.tasks.map(({ tid }) => tid),
+          [target],
+        );
+        assert.deepEqual(
+          resume.tasks[0]!.action_refusals,
+          refusals(peer, target),
+        );
+        assert.deepEqual(refusals(client, target), refusals(peer, target));
+        assertDraftsKept();
+      };
+
+      for (const catalogResume of [true, false]) {
+        client.disconnect();
+        await setPaused(true);
+        await resumeChangedRow();
+        assert.equal(refusals(client, target).send, "Task is paused");
+
+        client.disconnect();
+        await setPaused(false);
+        if (catalogResume) {
+          await resumeChangedRow();
+        } else {
+          const cursor = client.frames.length;
+          await client.reconnect({ catalogResume });
+          const frames = client.frames.slice(cursor);
+          assert.ok(
+            frames.some(
+              (frame) =>
+                "type" in frame &&
+                frame.type === "tasks_list" &&
+                frame.complete,
+            ),
+          );
+          assert.ok(
+            !frames.some(
+              (frame) => "type" in frame && frame.type === "tasks_resume",
+            ),
+          );
+          assert.deepEqual(refusals(client, target), refusals(peer, target));
+          assertDraftsKept();
+        }
+        assert.deepEqual(refusals(client, target), admitted);
+      }
     } finally {
       peer.close();
     }

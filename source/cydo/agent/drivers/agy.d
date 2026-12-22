@@ -4484,7 +4484,10 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 			format("Unsampled native history: published %s, live %s", published, owner.sampleNativeHistory()));
 	}
 
-	void reply(string result = "{}", FakeAcpConnection peer = null, bool error = false)
+	private static void drainLoop() { socketManager.loop(); }
+
+	void reply(string result = "{}", FakeAcpConnection peer = null, bool error = false,
+		void function() drain = &drainLoop)
 	{
 		import ae.utils.jsonrpc : JsonRpcRequest;
 		import cydo.foundation.json : SerializedObject;
@@ -4499,7 +4502,7 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 			{
 				peer.feed(format(`{"jsonrpc":"2.0","id":%s,"%s":%s}`,
 					toJson(request.id), error ? "error" : "result", result));
-				socketManager.loop();
+				drain();
 				assertNativeHistorySampled();
 				return;
 			}
@@ -4541,11 +4544,11 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 		return ids;
 	}
 
-	void finish()
+	void finish(void function() drain = &drainLoop)
 	{
 		assert(methods()[$ - 1] == "session/close");
 		assert(!server.dead);
-		reply();
+		reply(drain: drain);
 		assert(server.state == AcpProcess.State.dead && exits.length == 1);
 		assertLeaseFree();
 	}

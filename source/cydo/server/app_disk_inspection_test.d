@@ -88,6 +88,67 @@ unittest { verifyDiskCleanupRequest(ScanOutcome.taskBecameBusy); }
 @("a turn completed during a disk scan prevents manual cleanup delivery")
 unittest { verifyDiskCleanupRequest(ScanOutcome.turnCompleted); }
 
+@("A revoked saved override refuses disk cleanup before scanning")
+unittest
+{
+	import configy.attributes : SetInfo;
+	import std.algorithm : canFind;
+	import cydo.domain.tasks.model : ProcessState, TaskProcessQueue;
+	import cydo.protocol : TaskOverrides;
+	import cydo.server.app_test_support : GatedSubmissionRunner, TestCatalogPublication,
+		installDiskInspectionFixture, resumeReplies;
+
+	auto scratch = TestDir("disk-cleanup-revoked-override");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+	auto task = app.lookupTask(tid);
+	task.status = TaskStatus.completed;
+	task.agentName = "claude";
+	task.agentSessionId = "saved-session";
+	task.installProcessQueue(new TaskProcessQueue(delegate Promise!ProcessState(ProcessState) {
+		assert(false, "Refused cleanup must not start a process");
+	}, ProcessState.Dead));
+	app.taskSessionRunner = new GatedSubmissionRunner(app, null);
+	installDiskInspectionFixture(app);
+	app.diskInspections.setScanForTest(delegate Promise!DiskEvaluation(int) {
+		assert(false, "Refused cleanup must not scan the disk");
+	});
+
+	auto policy = &app.runtimeState.testConfig.workspaces[0].sandbox.allow_privileged_task_overrides;
+	*policy = SetInfo!bool(true);
+	TaskOverrides overrides;
+	overrides.system_prompt_template = "Saved custom prompt";
+	task.overrides = overrides;
+	app.persistence.setOverrides(tid, toJson(task.overrides));
+
+	auto publish()
+	{
+		app.taskList.catalogChanged(tid);
+		app.taskList.publisher.flush();
+		auto row = jsonParse!TestCatalogPublication(fixture.socket.sent[$ - 1]).task;
+		assert(row.tid == tid);
+		return row.action_refusals.get;
+	}
+
+	assert(publish().disk_cleanup.isNull);
+	*policy = SetInfo!bool(false);
+	auto refusals = publish();
+	assert(!refusals.disk_cleanup.isNull && refusals.disk_cleanup == refusals.resume);
+	auto reason = refusals.disk_cleanup.get;
+	assert(reason.canFind("sandbox.allow_privileged_task_overrides"), reason);
+
+	auto request = WsMessage(type: WsRequestType.request_disk_cleanup, tid: tid,
+		correlation_id: "revoked-override-cleanup");
+	const before = fixture.socket.sent.length;
+	app.handleWsMessage(fixture.socket.client, toJson(request));
+	drainNextTicks();
+	auto replies = resumeReplies(fixture.socket.sent[before .. $]);
+	assert(replies.length == 1);
+	assertTaskWriteResult(replies[0], request, reason);
+}
+
 @("manual disk cleanup preserves the result of an idle task")
 unittest { testSubmissionThroughExit("manual disk cleanup on idle task"); }
 

@@ -28,6 +28,7 @@ import {
   type PromptDraftWrite,
 } from "./promptControls";
 import {
+  admits,
   canTaskActivateSuggestion,
   ordinaryDraftIndicatorPresent,
   sidebarRow,
@@ -723,7 +724,7 @@ function replayComposerFields(live: TaskState) {
     serverDraftImages: live.serverDraftImages,
     composerSendBlocked: live.composerSendBlocked,
     ending: live.ending,
-    capabilities: live.capabilities,
+    actionRefusals: live.actionRefusals,
     inputState: live.inputState,
     draftRev: live.draftRev,
     outbox: live.outbox,
@@ -833,7 +834,7 @@ function useTaskPublication() {
           published.serverDraftImages !== draft.serverDraftImages ||
           published.composerSendBlocked !== draft.composerSendBlocked ||
           published.ending !== draft.ending ||
-          published.capabilities !== draft.capabilities ||
+          published.actionRefusals !== draft.actionRefusals ||
           published.inputState !== draft.inputState ||
           published.draftRev !== draft.draftRev ||
           published.outbox !== draft.outbox ||
@@ -2073,7 +2074,7 @@ export function useTaskManager(
   const saveDraft = useCallback(
     (tid: number, trigger: DraftSaveTrigger) => {
       const task = findByTid(tid);
-      if (!task?.capabilities?.draft) return false;
+      if (!task || !admits(task, "draft")) return false;
       ensureComposer(tid, task);
       dispatchComposer(tid, { type: "flush", trigger });
       return isCurrentOpenEpoch(openConnectionEpochRef.current);
@@ -2093,7 +2094,7 @@ export function useTaskManager(
         throw new Error(`Cannot send to missing real task ${uuid}`);
       if (
         !isCurrentOpenEpoch(openConnectionEpochRef.current) ||
-        !task.capabilities?.send ||
+        !admits(task, "send") ||
         task.ending ||
         composerSendBlocked(task.tid)
       )
@@ -2283,7 +2284,7 @@ export function useTaskManager(
       parentTid: number | undefined,
       relationType: string | undefined,
       agentName: string,
-      capabilities: TaskCreatedMessage["capabilities"],
+      actionRefusals: TaskCreatedMessage["action_refusals"],
       composerText: string,
       desired: Exclude<
         ReturnType<typeof getEditor>["desired"],
@@ -2321,7 +2322,7 @@ export function useTaskManager(
         ...base,
         detailsLoaded: false,
         agentName,
-        capabilities,
+        actionRefusals,
         composerSendBlocked: true,
       };
       bindTaskUuid(tid, task.uuid);
@@ -3074,7 +3075,7 @@ export function useTaskManager(
                 parentTid,
                 relationType,
                 msg.agent_name,
-                msg.capabilities,
+                msg.action_refusals,
                 composers.current.get(editorId)?.model.local ?? "",
                 desired,
               );
@@ -5589,14 +5590,16 @@ export function useTaskManager(
           draftRoute.remoteTid === null
             ? undefined
             : store.getByTid(draftRoute.remoteTid);
-        const caps = task?.capabilities;
         const local = draftRoute.remoteTid === null;
-        const imageInputUnavailable = task?.imageInputUnavailable;
-        const textAllowed = local || !!caps?.draft;
-        const manageAllowed = local || !!caps?.manage;
-        const configureAllowed = local || !!caps?.configure;
+        const imageInputUnavailable = local
+          ? undefined
+          : task?.imageInputUnavailable;
+        const textAllowed = local || admits(task, "draft");
+        const manageAllowed = local || admits(task, "manage");
+        const configureAllowed = local || admits(task, "configure");
         const sendAllowed =
-          !!task?.capabilities?.send &&
+          !!task &&
+          admits(task, "send") &&
           !task.ending &&
           task.composerSendBlocked === false;
         if (

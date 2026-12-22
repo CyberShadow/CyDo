@@ -208,7 +208,7 @@ harnessTest(
       const task = client.tasks.get(childTid);
       return (
         task?.needsAttention &&
-        task.capabilities?.respond === true &&
+        task.actionRefusals?.respond === null &&
         task.pendingPermission?.toolUseId === block.itemId
       );
     });
@@ -243,7 +243,7 @@ harnessTest(
     assert.equal((await waitForResult(client, tid)).is_error, false);
     await client.waitForTurnIdle(
       tid,
-      (task) => task.capabilities?.send === true
+      (task) => task.actionRefusals?.send === null
     );
     const [block] = client.toolBlocks(tid, "codex/commandExecution");
     assert.ok(block?.completed);

@@ -137,6 +137,7 @@ interface Props {
   taskEnding?: boolean;
   onBackgroundToolCall?: (tid: number, toolUseId: string) => void;
   /** Overrule an auto mode classifier denial (live tasks only). */
+  approveRetryDisabledReason?: string;
   onApproveRetry?: (tid: number, toolName: string, input: unknown) => void;
   onEditMessage?: (tid: number, uuid: string, content: string) => void;
   onEditRawEvent?: (tid: number, seq: number, content: string) => void;
@@ -940,6 +941,7 @@ const MessageView = memo(
     onRecall,
     taskEnding,
     onBackgroundToolCall,
+    approveRetryDisabledReason,
     onApproveRetry,
     onEdit,
     onEditRaw,
@@ -964,6 +966,7 @@ const MessageView = memo(
     onRecall?: (tid: number, id: string) => void;
     taskEnding?: boolean;
     onBackgroundToolCall?: (toolUseId: string) => void;
+    approveRetryDisabledReason?: string;
     onApproveRetry?: (toolName: string, input: unknown) => void;
     onEdit?: (uuid: string, content: string) => void;
     onEditRaw?: (seq: number, content: string) => void;
@@ -1072,7 +1075,7 @@ const MessageView = memo(
             taskEnding={taskEnding}
             onBackgroundToolCall={onBackgroundToolCall}
             onApproveRetry={onApproveRetry}
-            retryDisabledReason={browseOnlyReason}
+            approveRetryDisabledReason={approveRetryDisabledReason}
             sessionId={tid}
             itemEnrichments={itemEnrichments}
           />
@@ -1324,6 +1327,7 @@ const MessageView = memo(
     prev.onRecall === next.onRecall &&
     prev.taskEnding === next.taskEnding &&
     prev.onBackgroundToolCall === next.onBackgroundToolCall &&
+    prev.approveRetryDisabledReason === next.approveRetryDisabledReason &&
     prev.onApproveRetry === next.onApproveRetry &&
     prev.onEdit === next.onEdit &&
     prev.onEditRaw === next.onEditRaw &&
@@ -1404,6 +1408,7 @@ export function MessageList({
   onRecall,
   taskEnding,
   onBackgroundToolCall,
+  approveRetryDisabledReason,
   onApproveRetry,
   onEditMessage,
   onEditRawEvent,
@@ -1529,25 +1534,23 @@ export function MessageList({
         : undefined,
     [onApproveRetry, taskTid],
   );
-  const canEditMessage = historyOperations?.edit_message;
-  const canEditRawEvent = historyOperations?.edit_raw_event;
   const handleEditMessage = useMemo(
     () =>
-      canEditMessage && onEditMessage
+      onEditMessage
         ? (uuid: string, content: string) => {
             onEditMessage(taskTid, uuid, content);
           }
         : undefined,
-    [canEditMessage, onEditMessage, taskTid],
+    [onEditMessage, taskTid],
   );
   const handleEditRawEvent = useMemo(
     () =>
-      canEditRawEvent && onEditRawEvent
+      onEditRawEvent
         ? (seq: number, content: string) => {
             onEditRawEvent(taskTid, seq, content);
           }
         : undefined,
-    [canEditRawEvent, onEditRawEvent, taskTid],
+    [onEditRawEvent, taskTid],
   );
 
   const historyExpanding = historyWindow?.expanding === true;
@@ -1698,6 +1701,7 @@ export function MessageList({
                         onRecall={onRecall}
                         taskEnding={taskEnding}
                         onBackgroundToolCall={handleBackgroundToolCall}
+                        approveRetryDisabledReason={approveRetryDisabledReason}
                         onApproveRetry={handleApproveRetry}
                         onEdit={
                           msg.type === "user" ? handleEditMessage : undefined

@@ -102,7 +102,7 @@ import cydo.protocol : TaskHistoryStartMessage, AskUserDraftUpdatedMessage, AskU
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
-	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
+	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskActionRefusals, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
@@ -1052,8 +1052,8 @@ unittest
 	runner.binding.agent = claude;
 	app.taskSessionRunner = runner;
 	auto task = &app.tasks[tid];
-	auto caps = app.currentTaskCapabilities(*task);
-	assert(caps.manage && caps.fork && !caps.draft && !caps.respond);
+	auto caps = app.currentTaskRefusals(*task);
+	assert(caps.manage.isNull && caps.fork.isNull && !caps.draft.isNull && !caps.respond.isNull);
 
 	enum existing = "00000000-0000-4000-8000-000000000201";
 	enum uploaded = "00000000-0000-4000-8000-000000000202";
@@ -1088,9 +1088,9 @@ unittest
 	assert(app.persistence.loadDraftImage(tid, uploaded).isNull);
 
 	app.runtimeState.testConfig.agents.remove("claude");
-	assert(!app.currentTaskCapabilities(*task).fork);
+	assert(!app.currentTaskRefusals(*task).fork.isNull);
 	app.runtimeState.testConfig.agents.pools["claude"] = AgentPoolConfig(null, PoolSpec(["other"], PoolStrategy.round_robin));
-	assert(!app.currentTaskCapabilities(*task).fork);
+	assert(!app.currentTaskRefusals(*task).fork.isNull);
 }
 
 @("Resource allocation resolves a parent listed after its child")
@@ -1115,7 +1115,7 @@ unittest
 	assert(parentRow.resourceId == "parent" && parentRow.parentTid == owner);
 	assert(childRow.resourceToolUseId == "tool-child" && parentRow.resourceToolUseId == "tool-parent");
 	assert(app.tasks[tids[0]].parentTid == tids[1] && app.tasks[tids[1]].parentTid == owner);
-	assert(buildCatalogRow(app.tasks[tids[0]], 0, false, app.tasks[tids[0]].projectPath, false, TaskCapabilities.init)
+	assert(buildCatalogRow(app.tasks[tids[0]], 0, false, app.tasks[tids[0]].projectPath, false)
 		.tool_use_id == childRow.resourceToolUseId);
 
 	import std.exception : collectException;
@@ -1398,7 +1398,7 @@ unittest
 	discovery.runId = "child-run";
 	auto tid = app.taskResources.allocate(owner, [discovery])[0];
 	auto task = &app.tasks[tid];
-	auto entry = buildCatalogRow(*task, 0, false, task.projectPath, false, TaskCapabilities.init);
+	auto entry = buildCatalogRow(*task, 0, false, task.projectPath, false);
 	assert(entry.status == "active" && entry.isProcessing);
 	assert(!entry.alive && !entry.resumable);
 	assert(entry.resource_kind == discovery.resource.kind && entry.resource_id == discovery.resource.id);
@@ -1463,8 +1463,8 @@ unittest
 		NativeHistoryProfile(AgentDriver.codex));
 	f.status(resource.id, "active");
 	auto tid = app.taskResources.allocate(owner, [discovery])[0];
-	auto entry = buildCatalogRow(app.tasks[tid], 0, false, app.tasks[tid].projectPath, false, app.currentTaskCapabilities(app.tasks[tid]));
-	assert(entry.status == "active" && entry.isProcessing && !entry.capabilities.fork);
+	auto entry = buildCatalogRow(app.tasks[tid], 0, false, app.tasks[tid].projectPath, false, Nullable!TaskActionRefusals(app.currentTaskRefusals(app.tasks[tid])));
+	assert(entry.status == "active" && entry.isProcessing && !entry.action_refusals.get.fork.isNull);
 	foreach (target; [claudeTid, claudeOwner, tid, owner])
 	{
 		app.archiveManager.handleSetArchived(null, target, true);
@@ -2413,7 +2413,8 @@ unittest
 	assert(app.historyPipeline.resolveResource(tid).requireAccess().path == path);
 	update = resourceUpdate();
 	assert(update.task.tid == tid && !update.task.resource_missing);
-	assert(update.task.capabilities == TaskCapabilities(manage: true));
+	assert(update.task.action_refusals.get.manage.isNull
+		&& !update.task.action_refusals.get.fork.isNull && !update.task.action_refusals.get.send.isNull);
 
 	app.taskSettings.setAgentName(writer.client, WsMessage(tid: owner, agent_name: "alternate",
 		correlation_id: "agent-change"));
@@ -2421,7 +2422,8 @@ unittest
 	assert(app.historyPipeline.resolveResource(tid).kind == TaskHistoryResolutionKind.missingResource);
 	update = resourceUpdate();
 	assert(update.task.tid == tid && update.task.resource_missing);
-	assert(update.task.capabilities == TaskCapabilities(manage: true));
+	assert(update.task.action_refusals.get.manage.isNull
+		&& !update.task.action_refusals.get.fork.isNull && !update.task.action_refusals.get.send.isNull);
 
 	app.taskSettings.setAgentName(writer.client, WsMessage(tid: owner, agent_name: "claude",
 		correlation_id: "agent-change"));
@@ -2429,7 +2431,8 @@ unittest
 	assert(app.historyPipeline.resolveResource(tid).requireAccess().path == path);
 	update = resourceUpdate();
 	assert(update.task.tid == tid && !update.task.resource_missing);
-	assert(update.task.capabilities == TaskCapabilities(manage: true));
+	assert(update.task.action_refusals.get.manage.isNull
+		&& !update.task.action_refusals.get.fork.isNull && !update.task.action_refusals.get.send.isNull);
 }
 
 @("Resource history requests replace missing and displaced owner lineages")
@@ -2989,7 +2992,7 @@ unittest
 				app.taskList.publisher.flush();
 				auto entry = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
 				assert(entry.tid == tid && entry.isProcessing == (expected == ResourceRunState.running));
-				assert(entry.capabilities.interrupt == (supportsInterrupt && entry.isProcessing));
+				assert(entry.action_refusals.get.interrupt.isNull == (supportsInterrupt && entry.isProcessing));
 			}
 			with (ResourceRunState)
 			{
@@ -3028,7 +3031,7 @@ unittest
 			assert(observedTasks.length == 2);
 			auto nativeTid = observedTasks[0];
 			app.taskResources.deliverRuns(owner);
-			assert(!app.currentTaskCapabilities(app.tasks[nativeTid]).interrupt);
+			assert(!app.currentTaskRefusals(app.tasks[nativeTid]).interrupt.isNull);
 			session.translateTestLine(frames[3]);
 			assert(observedTasks.length == 3);
 			assert(app.tasks[nativeTid].resourceRunState == ResourceRunState.running);
@@ -3040,7 +3043,7 @@ unittest
 			assert(observedTasks == [nativeTid, nativeTid, nativeTid, nativeTid]);
 			assert(app.tasks[nativeTid].resource.id == nativeAgentId);
 			assert(app.tasks[nativeTid].resourceRunState == ResourceRunState.finished);
-			assert(!app.currentTaskCapabilities(app.tasks[nativeTid]).interrupt);
+			assert(!app.currentTaskRefusals(app.tasks[nativeTid]).interrupt.isNull);
 			app.taskResources.deliverRuns(owner);
 			assert(!app.tasks[nativeTid].history.resourceTail.holds);
 		}
@@ -3104,7 +3107,7 @@ unittest
 			request(1);
 			auto start = fixture.socket.sent.length;
 			assert(app.tasks[tid].resourceRunState == ResourceRunState.running);
-			assert(app.currentTaskCapabilities(app.tasks[tid]).interrupt);
+			assert(app.currentTaskRefusals(app.tasks[tid]).interrupt.isNull);
 			fixture.session.deliverServerExit(0);
 			drainNextTicks();
 			assert(app.tasks[tid].resourceRunState == ResourceRunState.unknown);
@@ -3112,7 +3115,7 @@ unittest
 				if (!jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
 					return false;
 				auto entry = jsonParse!TestCatalogPublication(frame).task;
-				return entry.tid == tid && !entry.isProcessing && !entry.capabilities.interrupt;
+				return entry.tid == tid && !entry.isProcessing && !entry.action_refusals.get.interrupt.isNull;
 			}));
 			assert(fixture.socket.sent[start .. $].any!(frame =>
 				jsonParse!TestPublicationProbe(frame).type == "task_reload"));

@@ -12,7 +12,15 @@ import {
   responseTimeout,
 } from "./fixtures";
 import type { Locator, Page } from "@playwright/test";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import type {
+  ControlMessage,
+  ErrorMessage,
+  TaskCatalogRow,
+  TaskEventEnvelope,
+  WsMessage,
+} from "../../web/src/protocol";
+import { writeTestConfig } from "../lib/config";
 
 async function undoMenuState(message: Locator) {
   return message.evaluate((wrapper) => {
@@ -549,5 +557,119 @@ test(
     } finally {
       await peer.close();
     }
+  },
+);
+
+// Claude supports files-only Undo through a stored file checkpoint.
+test(
+  "files-only undo follows the catalog refusal after config reload",
+  { tag: "@claude-only" },
+  async ({ page, backend, agentType }) => {
+    const timeout = responseTimeout(agentType);
+    const config = "/tmp/playwright-home/.config/cydo/config.yaml";
+    const original = readFileSync(config, "utf8");
+    const file = `${backend.wsDir}/held-files-only.txt`;
+    const rows = new Map<number, TaskCatalogRow>();
+    let held: { request: WsMessage; release: () => void } | undefined;
+    let refusal: ErrorMessage | undefined;
+    await page.routeWebSocket(
+      (url) => url.pathname === "/_/ws",
+      (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((payload) => {
+          const request = JSON.parse(payload.toString()) as WsMessage;
+          if (
+            !held &&
+            request.type === "undo_task" &&
+            !request.dry_run &&
+            request.revert_files &&
+            !request.revert_conversation
+          ) {
+            held = { request, release: () => server.send(payload) };
+            return;
+          }
+          server.send(payload);
+        });
+        server.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString()) as
+            | ControlMessage
+            | TaskEventEnvelope;
+          if ("type" in frame) {
+            if (
+              frame.type === "task_updated" ||
+              frame.type === "task_catalog_updated"
+            )
+              rows.set(frame.task.tid, frame.task);
+            if (
+              frame.type === "error" &&
+              held?.request.correlation_id &&
+              frame.correlation_id === held.request.correlation_id
+            )
+              refusal = frame;
+          }
+          socket.send(payload);
+        });
+      },
+    );
+
+    await enterSession(page);
+    for (const [index, content] of [
+      "original-content",
+      "changed-content",
+    ].entries()) {
+      await sendMessage(page, `create file ${file} with content ${content}`);
+      await expect(assistantText(page, "Done.")).toHaveCount(index + 1, {
+        timeout,
+      });
+    }
+    await killSession(page, agentType);
+    const tid = currentTaskTid(page);
+    const readContents = () => readFileSync(file, "utf8").trimEnd();
+    expect(readContents()).toBe("changed-content");
+
+    const selected = page.locator(".message-wrapper", {
+      has: page.locator(".user-message", { hasText: "changed-content" }),
+    });
+    await openUndoMenu(selected);
+    await chooseUndo(page, "Undo files only");
+    await expect
+      .poll(() => held?.request.correlation_id, { timeout })
+      .toBeTruthy();
+    expect(held!.request.tid).toBe(tid);
+
+    try {
+      writeTestConfig(
+        config,
+        `default_agent: replacement
+log_level: trace
+workspaces:
+  local:
+    root: ${backend.wsDir}
+agents:
+  replacement: {driver: claude}`,
+      );
+      const reason = "Unknown configured agent: claude";
+      const fileRefusal = () => rows.get(tid)?.action_refusals?.file_revert;
+      await expect.poll(fileRefusal, { timeout }).toBeTruthy();
+      expect(fileRefusal()).toBe(reason);
+      held!.release();
+      await expect.poll(() => refusal, { timeout }).toBeDefined();
+      expect(refusal).toMatchObject({ tid, operation: "undo" });
+      expect(refusal!.message).toBe(fileRefusal());
+      expect(readContents()).toBe("changed-content");
+    } finally {
+      writeFileSync(config, original);
+    }
+
+    await expect
+      .poll(() => rows.get(tid)?.action_refusals?.file_revert ?? null, {
+        timeout,
+      })
+      .toBeNull();
+    const dialog = page.locator(".command-error-dialog");
+    await dialog.getByRole("button", { name: "Dismiss" }).click();
+    await openUndoMenu(selected);
+    await chooseUndo(page, "Undo files only");
+    await expect.poll(readContents, { timeout }).toBe("original-content");
   },
 );

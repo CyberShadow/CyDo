@@ -40,7 +40,10 @@ type Registration =
   | { command: string; args: string[] }
   | { type: "http"; url: string };
 
-function configure(agentType: AgentType, servers: Record<string, Registration>) {
+function configure(
+  agentType: AgentType,
+  servers: Record<string, Registration>,
+) {
   if (agentType === "codex") {
     const sections = Object.entries(servers).map(([name, registration]) =>
       [
@@ -205,7 +208,9 @@ harnessTest(
         ) &&
         current.servers.some(
           (server) =>
-            server.name === failing && server.state === "failed" && server.error,
+            server.name === failing &&
+            server.state === "failed" &&
+            server.error,
         ) &&
         current.servers.some(
           (server) =>
@@ -282,18 +287,21 @@ harnessTest(
       }
 
       // Claude's OAuth discovery can still be pending at turn start.
-      const server = await client.waitFor("MCP authentication discovery", async () => {
-        assert.equal(
-          await write(client, tid, { type: "request_mcp_status" }),
-          undefined,
-        );
-        return client.tasks
-          .get(tid)
-          ?.mcpStatus?.servers.find(
-            (server) =>
-              server.name === "mcpauth" && server.state === "needs_auth",
+      const server = await client.waitFor(
+        "MCP authentication discovery",
+        async () => {
+          assert.equal(
+            await write(client, tid, { type: "request_mcp_status" }),
+            undefined,
           );
-      });
+          return client.tasks
+            .get(tid)
+            ?.mcpStatus?.servers.find(
+              (server) =>
+                server.name === "mcpauth" && server.state === "needs_auth",
+            );
+        },
+      );
       assert.equal(server.native_status, "needs-auth");
     } finally {
       fixture.kill();
@@ -519,17 +527,26 @@ harnessTest(
     const tid = await start(client, agentType);
     await snapshot(client, tid, healthy, "connected");
 
+    const refusals = client.tasks.get(tid)?.actionRefusals;
+    assert.equal(
+      refusals?.mcp_toggle,
+      "This agent does not support enabling or disabling MCP servers",
+    );
+    assert.equal(
+      refusals.mcp_reconnect,
+      "This agent does not support reconnecting MCP servers",
+    );
     assert.equal(
       await write(client, tid, {
         type: "mcp_toggle",
         mcp_server: healthy,
         enabled: false,
       }),
-      "This task does not support mcp_toggle",
+      refusals.mcp_toggle,
     );
     assert.equal(
       await write(client, tid, { type: "mcp_reconnect", mcp_server: healthy }),
-      "This task does not support mcp_reconnect",
+      refusals.mcp_reconnect,
     );
   },
 );

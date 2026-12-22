@@ -247,6 +247,61 @@ unittest
 	}
 }
 
+@("An ending live session publishes and returns the same refusal for all MCP requests")
+unittest
+{
+	import std.typecons : Nullable;
+	import ae.net.asockets : DisconnectType;
+	import cydo.foundation.json : toJson;
+	import cydo.foundation.testing : TestDir;
+	import cydo.protocol : TaskUpdatedMessage;
+	import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionRunner,
+		assertTaskWriteResult;
+
+	auto scratch = TestDir("mcp-ending-admission");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	auto socket = fixture.socket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "claude";
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	auto session = new FakeMcpSession;
+	runner.binding.session = session;
+	runner.binding.agent = app.runtimeState.registeredAgent("claude");
+
+	app.taskList.catalogChanged(tid);
+	app.taskList.publisher.flush();
+	auto beforeEnd = jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task;
+	assert(beforeEnd.tid == tid && beforeEnd.alive);
+	assert(beforeEnd.action_refusals.get.mcp_status.isNull
+		&& beforeEnd.action_refusals.get.mcp_reconnect.isNull
+		&& beforeEnd.action_refusals.get.mcp_toggle.isNull);
+
+	task.ending = true;
+	app.taskList.catalogChanged(tid);
+	app.taskList.publisher.flush();
+	auto ending = jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task;
+	assert(ending.tid == tid && ending.alive);
+	foreach (command, refusal; [
+		WsRequestType.request_mcp_status: ending.action_refusals.get.mcp_status,
+		WsRequestType.mcp_reconnect: ending.action_refusals.get.mcp_reconnect,
+		WsRequestType.mcp_toggle: ending.action_refusals.get.mcp_toggle,
+	])
+	{
+		assert(refusal == "The session is not running", command);
+		auto request = WsMessage(type: command, tid: tid, correlation_id: command,
+			mcp_server: "fixture", enabled: Nullable!bool(true));
+		auto before = socket.sent.length;
+		app.handleWsMessage(socket.client, toJson(request));
+		assert(socket.sent.length == before + 1, command);
+		assertTaskWriteResult(socket.sent[before], request, refusal.get);
+	}
+	assert(app.taskAlive(tid) && runner.sessionForTask(tid) is session && !session.inputClosed);
+	assert(session.queries.length == 0 && session.action is null);
+}
+
 @("A failed MCP status refresh retains the last successful observation")
 unittest
 {

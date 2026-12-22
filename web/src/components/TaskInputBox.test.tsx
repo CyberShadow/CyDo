@@ -7,7 +7,7 @@ import { createDraftImageUploads } from "../draftImageUploads";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 import { ownedRoots } from "../test-support/preactAct";
 import { withTaskLinks } from "../test-support/taskLinks";
-import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "../testFixtures/taskActionRefusals";
 import { makeTaskState } from "../types";
 import { TaskInputBox } from "./TaskInputBox";
 
@@ -16,7 +16,7 @@ const roots = ownedRoots();
 function fixture() {
   const task = {
     ...makeTaskState(42),
-    capabilities: testTaskCapabilities,
+    actionRefusals: testTaskActionRefusals,
     serverDraft: "Saved request",
   };
   const drafts = new Map<string, string>();

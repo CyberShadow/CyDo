@@ -15,7 +15,7 @@ import cydo.protocol : CompactOperation, CompactionMechanism, HistoryOperations,
 import cydo.web.client_hub : ClientHub;
 import cydo.workflow.history.operations : compactionAcceptsInstructions, compactionMechanism, selectHistoryOperations, servedNativeHistoryMode;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
-import cydo.workflow.sessions.task_runner : LiveHistoryBinding, TaskAction, TaskSessionRunner;
+import cydo.workflow.sessions.task_runner : LiveHistoryBinding, TaskSessionRunner;
 
 package(cydo):
 
@@ -67,20 +67,10 @@ final class HistoryOperationsPublisher
 		if (task(tid).status == TaskStatus.importable)
 			return HistoryOperations.init;
 		auto admission = host.taskSessionRunner().admitTask(task(tid));
-		auto fork = admission.decide(TaskAction.fork);
-		auto undo = admission.decide(TaskAction.undo);
-		auto editMessage = admission.decide(TaskAction.edit_message);
-		auto editRawEvent = admission.decide(TaskAction.edit_raw_event);
 		auto runtime = admission.runtimeAgent;
 		auto operations = runtime is null ? HistoryOperations.init : selectHistoryOperations(runtime.driver,
 			nativeSessionState(tid), servedHistoryMode(tid));
 		const paused = host.effectivelyPaused(task(tid));
-		if (paused || !fork.admitted)
-			operations.fork = operations.fork.init;
-		if (paused || !undo.admitted)
-			operations.undo = operations.undo.init;
-		operations.edit_message = !paused && editMessage.admitted;
-		operations.edit_raw_event = !paused && editRawEvent.admitted;
 		auto session = host.taskSessionRunner().sessionForTask(tid);
 		if (session !is null)
 			operations.compact = liveCompactOperation(tid, session, host.taskSessionRunner().liveHistoryBinding(tid, session));

@@ -3,7 +3,7 @@
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "./testFixtures/taskActionRefusals";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import type { AgnosticEvent, ControlMessage } from "./protocol";
 import {
@@ -21,7 +21,7 @@ const task = {
   child_count: 0,
   status: "alive",
   alive: true,
-  capabilities: testTaskCapabilities,
+  action_refusals: testTaskActionRefusals,
   workspace: "source",
   project_path: "/source-project",
 } satisfies TaskSnapshotFixture;

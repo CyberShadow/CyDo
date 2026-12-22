@@ -1,7 +1,7 @@
 import type { TaskState } from "../types";
 import { TaskLink, resourceOwnerTid } from "./TaskLink";
 import { useTaskIndex } from "../useTaskStore";
-import { lineageLookup } from "../taskProjections";
+import { admits, lineageLookup } from "../taskProjections";
 
 const resourceLabels = {
   claude_subagent: ["subagent", "Claude"],
@@ -17,7 +17,10 @@ export function ResourceTaskNotice({
   missing = false,
   onInterrupt,
 }: {
-  task: Pick<TaskState, "tid" | "resourceKind" | "parentTid" | "capabilities">;
+  task: Pick<
+    TaskState,
+    "tid" | "resourceKind" | "parentTid" | "actionRefusals"
+  >;
   missing?: boolean;
   onInterrupt?: () => void;
 }) {
@@ -50,7 +53,7 @@ export function ResourceTaskNotice({
               />
             </>
           )}
-          {!task.capabilities?.send && !task.capabilities?.draft && (
+          {!admits(task, "send") && !admits(task, "draft") && (
             <>{owner !== undefined ? ", " : " · "}read-only</>
           )}
         </span>

@@ -541,7 +541,7 @@ version (unittest) private void testBrowserProjectAdmission(bool failAdmission)
 	import cydo.foundation.json : JSONFragment;
 	import cydo.foundation.client : TestClient;
 	import cydo.foundation.testing : drainNextTicks, TestDir;
-	import cydo.protocol : TaskCapabilities;
+	import cydo.protocol : TaskActionRefusals;
 	import cydo.runtime.config : AgentConfig, WorkspaceConfig;
 	import cydo.server.runtime_state : RuntimeStateHost;
 	import cydo.domain.storage.persistence : Durability;
@@ -575,7 +575,7 @@ version (unittest) private void testBrowserProjectAdmission(bool failAdmission)
 		taskList: new TaskList(TaskListHost(
 			configuredWorkspaces: () => state.config.workspaces,
 			getTask: tid => tid in tasks,
-			capabilities: (ref TaskData, Agent*, Agent*, bool*) => TaskCapabilities.init,
+			actionRefusals: (ref TaskData, Agent*, Agent*, bool*) => TaskActionRefusals.init,
 		)),
 		taskSettings: new TaskSettings(TaskSettingsHost(runtimeState: state)),
 		persistence: () => &persistence,

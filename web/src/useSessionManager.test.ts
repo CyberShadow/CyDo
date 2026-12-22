@@ -2,7 +2,7 @@ import {
   type TaskSnapshotFixture,
   taskStateFromFixture,
 } from "./test-support/taskSnapshots";
-import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "./testFixtures/taskActionRefusals";
 import { describe, expect, it, vi } from "vitest";
 import { makeTaskState } from "./types";
 
@@ -17,7 +17,7 @@ import {
 
 describe("taskStateFromFixture draft merge", () => {
   const entry = (draft?: string) => ({
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
     tid: 11,
     child_count: 0,
     browse_only: false,
@@ -52,7 +52,7 @@ describe("taskStateFromFixture draft merge", () => {
 
 describe("taskStateFromFixture usage agent", () => {
   const entry = {
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
     tid: 11,
     child_count: 0,
     browse_only: false,
@@ -205,7 +205,7 @@ describe("draft projection validation", () => {
 
 describe("taskStateFromFixture creator", () => {
   const entry: TaskSnapshotFixture = {
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
     tid: 11,
     alive: false,
     resumable: false,

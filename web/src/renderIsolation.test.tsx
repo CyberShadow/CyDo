@@ -12,7 +12,7 @@ import {
 import { fixtureEventStream } from "./testing/isolatedEventFixtures";
 /** @vitest-environment jsdom */
 
-import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "./testFixtures/taskActionRefusals";
 import { options, type VNode } from "preact";
 import { act } from "preact/test-utils";
 import { assert, beforeEach, expect, it, onTestFinished, vi } from "vitest";
@@ -222,7 +222,7 @@ function taskEntry(
   overrides: Partial<TaskSnapshotFixture> = {},
 ): TaskSnapshotFixture {
   return {
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
     tid: id,
     title: `Task ${id}`,
     workspace: "source",
@@ -1165,7 +1165,7 @@ it.each([
         const isDestination = id === 44;
         connection.onControlMessage(
           taskUpdateFixture({
-            capabilities: testTaskCapabilities,
+            action_refusals: testTaskActionRefusals,
             tid: id,
             title: `Task ${id}`,
             workspace: isDestination ? "source" : "",
@@ -2481,7 +2481,7 @@ async function mountPaneCapApp({ editable = false, taskCount = 5 } = {}) {
         connection.onControlMessage({
           type: "history_operations",
           tid: id,
-          history_operations: { fork: {}, undo: {}, edit_message: true },
+          history_operations: { fork: {}, undo: {} },
         });
       }
     });
@@ -3138,7 +3138,7 @@ it("restores raw editing on the unchanged row after a same-socket resume", async
       tid,
       mcp_status: null,
       status_file: null,
-      history_operations: { fork: {}, undo: {}, edit_raw_event: true },
+      history_operations: { fork: {}, undo: {} },
       agent_dialog: null,
       ask_user_question: null,
       permission_prompt: null,

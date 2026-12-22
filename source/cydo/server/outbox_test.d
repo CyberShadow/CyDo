@@ -41,18 +41,25 @@ private final class Fixture
 		store = Persistence(path, Durability.fast);
 		reader = Persistence(path, Durability.fast);
 		task = TaskData(store.createTask(), "", "");
-		outbox = new Outbox(OutboxHost(&store, &recordUpdate,
-			(int tid, string subject, string reason, bool publish, string raw) {
+		outbox = new Outbox(OutboxHost(
+			persistence: &store,
+			broadcast: &recordUpdate,
+			diagnostic: (int tid, string subject, string reason, bool publish, string raw) {
 				assert(publish);
 				assert(tid == task.tid);
 				assert(subject == "Message returned to the composer");
 				diagnostics ~= reason;
 				diagnosticRaw = raw;
-			}, (int tid) => &task, (void delegate()) {},
+			},
+			lookup: (int tid) => &task,
+			nextTick: (void delegate()) {},
+			publishTask: (int tid) { assert(tid == task.tid); },
 			appendTaskEvent: (int tid, TranslatedEvent event) {
 				assert(tid == task.tid);
 				events ~= event;
-			}));
+			},
+		));
+
 	}
 
 	void addImage(DraftImage image)

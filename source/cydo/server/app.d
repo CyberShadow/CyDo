@@ -88,7 +88,7 @@ import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
 import cydo.workflow.sessions.condition_waits : ConditionWaits, ConditionWaitsHost;
 import cydo.workflow.sessions.task_runner : nativeUndoDeliveryBlock;
-import cydo.workflow.sessions.task_runner : TaskAction, TaskAdmission, UserGate, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, MemoryKillNotice, maxMemoryKillResumes, NativeHistorySourceOperation, TaskSessionLaunch, TaskSessionRunner,
+import cydo.workflow.sessions.task_runner : TaskAction, TaskAdmission, UserGate, importableTaskCommandRefusal, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, MemoryKillNotice, maxMemoryKillResumes, NativeHistorySourceOperation, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost;
 import cydo.server.sandbox_files : SandboxFiles;
 import cydo.web.transport : ContentRoutes, DraftImageUploadReady, GitRoutes,
@@ -103,7 +103,7 @@ import cydo.protocol : WsRequestType, WsMessage, RequestHistory, ErrorMessage, F
 import cydo.protocol : CatalogBase, CydoMeta, KillScope, McpStatusSnapshot, ProjectInfo, RawHistorySource, TaskReloadReason, TaskStateMessage, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
-	HistoryBoundary, SessionRateLimitEvent, TaskCapabilities, TaskResourceKind,
+	HistoryBoundary, SessionRateLimitEvent, TaskActionRefusals, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent,
 	extractContentText, translatedEventAs;
@@ -252,7 +252,6 @@ class App : CatalogObserver
 			sessionForTask: (tid, liveModel) => taskSessionRunner.snapshotSession(tid, liveModel),
 			taskCanKill: (int tid, out string killScope, bool permitsStop) =>
 				taskSessionRunner.taskCanKill(tid, killScope, permitsStop),
-			pauseUnavailable: td => taskSessionRunner.pauseUnavailable(td, runtimeState.pauseUnavailableReason),
 			imageInputUnavailable: (ref TaskData td, AgentSession liveSession) => taskSessionRunner.imageInputRefusal(td, liveSession),
 			dependents: tid => taskResources.tids(tid),
 			prepareTask: (int tid) {
@@ -262,7 +261,7 @@ class App : CatalogObserver
 				taskTypeCatalog.getTaskTypesForProject(owner.projectPath);
 			},
 			tryEffectiveCwd: td => taskPathResolver.tryEffectiveCwd(td, &taskTypeCatalog.loadedEntryPointsForProject),
-			capabilities: &currentTaskCapabilities,
+			actionRefusals: &currentTaskRefusals,
 			usageAgent: tid => taskSessionRunner.usageAgentForTask(tid),
 			usageModel: tid => taskSessionRunner.usageModelForTask(tid),
 			draftImageSequence: () => draftImageSequence(),
@@ -889,6 +888,7 @@ class App : CatalogObserver
 			(ws, json, error) => clientHub.finishTaskWrite(ws, json, error, asynchronous: true)));
 		taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 			projectRepo: path => projectRepos.lookup(path),
+			actionRefusals: (ref TaskData task) => currentTaskRefusals(task),
 			attachExtensionDialogs: &workflowTools.attachExtensionDialogs,
 			pauseAvailabilityChanged: &schedulePauseAvailability,
 			nativeTitleObserved: (int tid, string title) => derivedTextJobs.adoptNativeTitle(tid, title),
@@ -1438,7 +1438,7 @@ class App : CatalogObserver
 				&& !taskSessionRunner.taskCanKill(json.tid, killScope, userAdmission(*task).killDecision()))
 			{
 				auto reason = task.status == TaskStatus.importable
-					? "Import this session before using task commands" : "This task does not support kill";
+					? importableTaskCommandRefusal : "This task does not support kill";
 				return clientHub.reply(ws, Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
 			}
 		}
@@ -1475,10 +1475,7 @@ class App : CatalogObserver
 				}
 			}
 			else if (task.status == TaskStatus.importable)
-			{
-				clientHub.reply(ws, Data(toJson(ErrorMessage("error", "Import this session before using task commands", json.tid)).representation));
-				return;
-			}
+				return clientHub.reply(ws, Data(toJson(ErrorMessage("error", importableTaskCommandRefusal, json.tid)).representation));
 		}
 		version (unittest)
 			if (interceptTaskCommand !is null
@@ -1514,10 +1511,7 @@ class App : CatalogObserver
 			case WsRequestType.send_now:          sessionSteering.sendQueuedNow(ws, json); break;
 			case WsRequestType.background_tool_call: handleBackgroundToolCallMsg(ws, json); break;
 			case WsRequestType.compact_task:
-				if (task !is null && effectivelyPaused(*task))
-					clientHub.reply(ws, Data(toJson(ErrorMessage("error", "Task is paused", json.tid)).representation));
-				else
-					sessionSteering.compactTask(ws, json);
+				sessionSteering.compactTask(ws, json, task !is null && effectivelyPaused(*task));
 				break;
 			case WsRequestType.close_stdin:       sessionSteering.closeStdin(json, ws); break;
 			case WsRequestType.kill:              sessionSteering.killTask(ws, json); break;
@@ -3285,15 +3279,17 @@ class App : CatalogObserver
 		return taskSessionRunner.sessionForTask(tid);
 	}
 
-	package(cydo.server) TaskCapabilities currentTaskCapabilities(ref TaskData task, Agent* resolved = null, Agent* runtime = null, bool* killAllowed = null)
+	package(cydo.server) TaskActionRefusals currentTaskRefusals(ref TaskData task, Agent* resolved = null, Agent* runtime = null, bool* killAllowed = null)
 	{
 		auto admission = userAdmission(task);
 		if (resolved !is null) *resolved = admission.displayAgent;
 		if (runtime !is null) *runtime = admission.runtimeAgent;
 		if (killAllowed !is null) *killAllowed = admission.killDecision();
-		auto capabilities = admission.capabilities;
-		capabilities.actions_paused = effectivelyPaused(task);
-		return capabilities;
+		auto refusals = admission.refusals(&refusalText, task.resource.isVirtual);
+		if (auto reason = task.status == TaskStatus.importable ? importableTaskCommandRefusal
+			: taskSessionRunner.pauseUnavailable(&task, runtimeState.pauseUnavailableReason))
+			refusals.pause = Nullable!string(reason);
+		return refusals;
 	}
 
 	private UserGate sendGate(ref TaskData task)

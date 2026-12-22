@@ -1,7 +1,7 @@
 module cydo.web.session_delivery_test;
 
 version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTest;
-version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner;
+version (unittest) import cydo.workflow.sessions.task_runner : TaskAction, makeTestTaskSessionRunner;
 
 version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
 
@@ -30,7 +30,7 @@ import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.process : ExecFailure;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.protocol : CydoMeta, TaskStateMessage;
-import cydo.protocol : TaskCapabilities, TaskReloadReason, TaskResourceKind, TaskStatus;
+import cydo.protocol : TaskActionRefusals, TaskReloadReason, TaskResourceKind, TaskStatus;
 import cydo.protocol : ContentBlock, ProcessExitEvent, TaskDiagnosticSeverity, TranslatedEvent, markdownLiteral, translatedEventAs;
 import cydo.runtime.config : AgentDriver, CydoConfig;
 import cydo.agent.contract : TaskHistoryResolution;
@@ -1941,7 +1941,7 @@ version (unittest) private void checkCodexChildRouteTeardown(CodexChildTeardown 
 		assert(runner.attachResourceRoute(ownerTask.tid, task.tid));
 		assert(!runner.attachResourceRoute(ownerTask.tid, task.tid));
 		assert(f.server.hasThreadRouteForTest(task.resource.id));
-		assert(runner.admitTask(*task).capabilities.manage);
+		assert(runner.admitTask(*task).decide(TaskAction.manage).admitted);
 	}
 	assert(snapshots == [child.tid, grandchild.tid]);
 	snapshots = null;
@@ -1983,7 +1983,7 @@ version (unittest) private void checkCodexChildRouteTeardown(CodexChildTeardown 
 	foreach (id; ["owner", "child", "grandchild"])
 		assert(!f.server.hasThreadRouteForTest(id));
 	foreach (task; [&child, &grandchild])
-		assert(!runner.admitTask(*task).capabilities.manage);
+		assert(!runner.admitTask(*task).decide(TaskAction.manage).admitted);
 	assert(snapshots.canFind(child.tid) && snapshots.canFind(grandchild.tid));
 	if (path == CodexChildTeardown.exit)
 		assert(f.connection.sentMessages.length == 0);

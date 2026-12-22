@@ -113,11 +113,11 @@ harnessTest(
     for (const tid of [childTid, grandchildTid]) {
       await client.waitForTurnIdle(tid, (task) => task.status === "completed");
       const task = client.tasks.get(tid)!;
-      assert.ok(task.capabilities);
+      assert.ok(task.actionRefusals);
       for (const action of ["send", "draft", "stop", "resume"] as const) {
         assert.equal(
-          task.capabilities[action],
-          false,
+          typeof task.actionRefusals[action],
+          "string",
           `task ${tid}: ${action}`
         );
       }
@@ -160,7 +160,7 @@ harnessTest(
     const childTid = await subagentTid(client, ownerTid);
     await client.waitFor("child running and interruptible", () => {
       const task = client.tasks.get(childTid);
-      return task?.isProcessing && task.capabilities?.interrupt;
+      return task?.isProcessing && task.actionRefusals?.interrupt === null;
     });
     await expectCommandResult(client, childTid, output);
     assert.equal(client.tasks.get(childTid)?.isProcessing, true);
@@ -168,7 +168,7 @@ harnessTest(
     await client.reloadHistory(childTid);
     await expectCommandResult(client, childTid, output);
     assert.equal(client.tasks.get(childTid)?.isProcessing, true);
-    assert.equal(client.tasks.get(childTid)?.capabilities?.interrupt, true);
+    assert.equal(client.tasks.get(childTid)?.actionRefusals?.interrupt, null);
 
     client.interrupt(childTid);
     await client.waitForTurnIdle(

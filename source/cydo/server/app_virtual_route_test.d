@@ -1,22 +1,26 @@
 module cydo.server.app_virtual_route_test;
 
 import std.conv : to;
+
 import cydo.protocol : TaskReloadReason;
 
 version (unittest):
 
-import ae.net.asockets : DisconnectType;
+import ae.net.asockets : DisconnectType, socketManager;
 import cydo.foundation.client : Client;
 import ae.utils.promise : Promise, resolve;
 import ae.sys.data : Data;
 import configy.attributes : SetInfo;
 import core.lifetime : move;
 import cydo.agent.contract : ActionState, ActionSupport, Agent, DriverHistory, HistoryAccess, ResourceLiveState, SessionConfig, TaskResource;
+import cydo.agent.drivers.agy : AgyLifecycleFixture, AgySession;
+import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexAgent;
 import cydo.agent.resolver : TaskAgentState;
-import cydo.agent.session : AgentSubmissionReceipt, NativeHistoryMutationSession, EndMode, EndingCause, MessageSource,
+import cydo.agent.session : AgentSubmissionReceipt, NativeHistoryMutationSession, InputState, NativeRunView, EndMode, EndingCause, MessageSource,
 	LiveTurnSession, PermissionPromptSession, SessionSubmissionCancelled, SubmissionHistoryCancelled, ToolPermissionRequest;
 import cydo.agent.drivers.copilot : CopilotAgent;
+import cydo.agent.drivers.copilot_subagents : CopilotSubagentRunFixture;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallDecision, ToolCallRuling;
 import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.domain.tasks.model : HistoryLeaseKind, HistoryReplayDelivery, PendingPermission, ProcessState, TaskData, TaskProcessQueue,
@@ -25,10 +29,10 @@ import cydo.foundation.json : OwnedJSONFragment, JSONFragment, jsonParse, toJson
 import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.protocol : ContentBlock, DraftUpdatedMessage, ErrorMessage, TaskWriteResultMessage,
 	HistoryOperations, ItemStartedEvent, PermissionAllow, PermissionDeny, PermissionPromptClearedMessage, PermissionPromptMessage, PoolStrategy, RequestHistory, SequencedUserReceipt,
-	TaskCapabilities, TaskDiagnosticEvent,
+	TaskActionRefusals, TaskDiagnosticEvent,
 	TaskEventSeqEnvelope, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskReloadMessage, TaskResourceKind,
 	TaskStateMessage, TaskStatus, TranslatedEvent, UserMessageConsumedEvent, WsMessage, WsRequestType;
-import cydo.runtime.config : AgentDriver, AgentPoolConfig, PoolSpec;
+import cydo.runtime.config : AgentDriver, AgentPoolConfig, ModelSpec, PoolSpec;
 import cydo.runtime.launch.types : NativeHistoryProfile;
 import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionSession, TestCatalogPublication, TestPublicationProbe, assertTaskWriteResult;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
@@ -55,9 +59,19 @@ private final class RouteTestAgent : CopilotAgent
 
 private final class RouteTestOwner : GatedSubmissionSession
 {
+	import cydo.agent.session : NativeRunHost;
+
 	private void delegate(EndingCause, string) ending;
+	NativeRunHost nativeRuns;
 
 	override @property void onEnding(void delegate(EndingCause, string) callback) { ending = callback; }
+	override @property NativeRunHost resourceRunHost() { return nativeRuns; }
+
+	void closeInputAndPublish()
+	{
+		closed_ = true;
+		publishedStateChanged();
+	}
 
 	void loseInput()
 	{
@@ -178,7 +192,7 @@ private final class NativeHistoryTestRoute : FakeRouteSession, NativeHistoryMuta
 	@property void onNativeUndoScopeChanged(void delegate()) {}
 }
 
-private enum OwnerKind { interactive, codex, unallocatedPool }
+private enum OwnerKind { interactive, codex, claude, agy, unallocatedPool }
 
 private final class VirtualRouteHistoryFixture
 {
@@ -187,6 +201,8 @@ private final class VirtualRouteHistoryFixture
 
 	GatedSubmissionFixture base;
 	RouteTestOwner ownerSession;
+	ClaudeCodeSession claudeOwner;
+	AgyLifecycleFixture agyOwner;
 	FakeRouteSession route;
 	int[] historyOperationUpdates;
 	size_t firstCatalogFrame;
@@ -195,8 +211,16 @@ private final class VirtualRouteHistoryFixture
 	Promise!DriverHistory[] reads;
 	size_t before;
 
-	this(string root, OwnerKind ownerKind = OwnerKind.interactive, string ownerPermissionPolicy = null, bool nativeHistory = false)
+	this(string root, OwnerKind ownerKind = OwnerKind.interactive, string ownerPermissionPolicy = null,
+		bool nativeHistory = false, CopilotSubagentRunFixture copilotRuns = null)
 	{
+		if (ownerKind == OwnerKind.agy)
+		{
+			agyOwner = new AgyLifecycleFixture(root, exitOnRetire: false);
+			agyOwner.start("owner");
+			drainNextTicks();
+			agyOwner.reply();
+		}
 		base = new GatedSubmissionFixture(":memory:", root,
 			(int id, HistoryAccess access) {
 				assert(id == task.tid);
@@ -209,21 +233,29 @@ private final class VirtualRouteHistoryFixture
 		firstCatalogFrame = base.socket.sent.length;
 		const owner = base.tid;
 		const codex = ownerKind == OwnerKind.codex;
-		Agent agent = codex ? cast(Agent) new CodexAgent : new RouteTestAgent;
+		const claude = ownerKind == OwnerKind.claude;
+		Agent agent = agyOwner !is null ? cast(Agent) agyOwner.agent
+			: claude ? cast(Agent) new ClaudeCodeAgent
+			: codex ? cast(Agent) new CodexAgent
+			: copilotRuns !is null ? cast(Agent) new CopilotAgent : new RouteTestAgent;
 		auto config = &app.runtimeState.testConfig.agents["test"];
 		config.driver = typeof(config.driver)(agent.driver, true);
 		app.tasks[owner].agentName = "test";
 		app.runtimeState.testAgentsByName["test"] = agent;
 		app.tasks[owner].agentSessionId = "owner";
 
-		auto resource = TaskResource(codex ? TaskResourceKind.codex_thread : TaskResourceKind.copilot_subagent,
+		auto resource = TaskResource(claude ? TaskResourceKind.claude_subagent
+			: agyOwner !is null ? TaskResourceKind.agy_subagent
+			: codex ? TaskResourceKind.codex_thread : TaskResourceKind.copilot_subagent,
 			"child");
-		const tid = app.persistence.allocateResourceTask(owner, owner, resource.kind, resource.id,
-			"native-subagent", "Child", "completed", 0, 0);
+		const toolUseId = (claude || agyOwner !is null) ? "launch-tool" : null;
+		auto tid = app.persistence.allocateResourceTask(owner, owner, resource.kind, resource.id,
+			"native-subagent", "Child", "completed", 0, 0, toolUseId);
 		auto child = TaskData(tid, "", app.tasks[owner].projectPath);
 		child.parentTid = owner;
 		child.status = TaskStatus.completed;
 		child.resource = resource;
+		child.resourceToolUseId = toolUseId;
 		import cydo.agent.session : NativeRunOutcome, NativeRunView;
 		child.resourceNativeRun = NativeRunView(outcome: NativeRunOutcome.completed);
 		child.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state)));
@@ -265,6 +297,7 @@ private final class VirtualRouteHistoryFixture
 			shuttingDown: () => false,
 			catalogChanged: &app.taskList.catalogChanged,
 			resourceTids: &app.taskResources.tids,
+			applyNativeRun: &app.taskResources.applyNativeRun,
 			pauseAvailabilityChanged: &app.schedulePauseAvailability,
 			openToolCalls: (int) {},
 			closeToolCalls: (int) {},
@@ -281,31 +314,50 @@ private final class VirtualRouteHistoryFixture
 				AgentPoolConfig(null, PoolSpec(["test"], PoolStrategy.round_robin));
 			return;
 		}
-		ownerSession = new RouteTestOwner;
 		SessionConfig sessionConfig;
 		sessionConfig.permissions.policy = ownerPermissionPolicy;
-		app.taskSessionRunner.installResourceTestOwner(owner, ownerSession, agent,
-			NativeHistoryProfile(agent.driver, codex ? null : root), sessionConfig);
-		route = nativeHistory ? new NativeHistoryTestRoute(ownerSession) : new FakeRouteSession(ownerSession);
-		app.taskSessionRunner.registerResourceSession(owner, tid, route);
-		if (!codex)
-			assert(pipeline.resolveResource(tid).requireAccess().isDriverServed);
+		if (claude)
+		{
+			claudeOwner = new ClaudeCodeSession("claude", "owner",
+				wrapperPrefix: ["sh", "-c", "cat >/dev/null"]);
+			__traits(getMember, claudeOwner, "controlInitialized") = true;
+			__traits(getMember, claudeOwner, "modelSwitch_") = new Promise!ModelSpec;
+			app.taskSessionRunner.bindResourceTestOwner(owner, claudeOwner, agent,
+				NativeHistoryProfile(agent.driver, root));
+		}
+		else if (agyOwner !is null)
+		{
+			app.taskSessionRunner.bindResourceTestOwner(owner, agyOwner.session, agent,
+				agyOwner.launch.nativeHistoryProfile);
+		}
+		else
+		{
+			ownerSession = new RouteTestOwner;
+			if (copilotRuns !is null)
+				ownerSession.nativeRuns = copilotRuns.host;
+			app.taskSessionRunner.installResourceTestOwner(owner, ownerSession, agent,
+				NativeHistoryProfile(agent.driver, codex ? null : root), sessionConfig);
+			route = nativeHistory ? new NativeHistoryTestRoute(ownerSession) : new FakeRouteSession(ownerSession);
+			app.taskSessionRunner.registerResourceSession(owner, tid, route);
+			if (!codex)
+				assert(pipeline.resolveResource(tid).requireAccess().isDriverServed);
+		}
 		syncSubscriptionGeneration();
 		before = base.socket.sent.length;
 	}
 
-	@property TaskCapabilities[] childSnapshots()
+	@property TaskActionRefusals[] childSnapshots()
 	{
 		base.app.taskList.publisher.flush();
-		TaskCapabilities[] capabilities;
+		TaskActionRefusals[] refusals;
 		foreach (frame; base.socket.sent[firstCatalogFrame .. $])
 			if (jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
 			{
 				auto row = jsonParse!TestCatalogPublication(frame).task;
 				if (row.tid == task.tid)
-					capabilities ~= row.capabilities;
+					refusals ~= row.action_refusals.get;
 			}
-		return capabilities;
+		return refusals;
 	}
 
 	void syncSubscriptionGeneration()
@@ -696,6 +748,7 @@ unittest
 		const historyBeforeDeletion = f.historyFrames;
 		assert(historyBeforeDeletion.length == (echo ? 2 : 0));
 		f.route.detach();
+		assert(f.base.app.taskResources.testIndex[f.base.tid].remove(f.task.resource));
 		assert(f.base.app.tasks.remove(tid));
 		f.pipeline.taskDeleted(tid);
 		if (!echo)
@@ -941,16 +994,16 @@ unittest
 	void assertOwnerPublication(size_t from, bool leased)
 	{
 		foreach_reverse (frame; f.base.socket.sent[from .. $])
-			if (jsonParse!TestPublicationProbe(frame).type == "task_updated")
+			if (jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
 			{
-				auto update = jsonParse!TaskUpdatedMessage(frame);
+				auto update = jsonParse!TestCatalogPublication(frame);
 				if (update.task.tid == owner)
 				{
-					assert((update.details.pause_unavailable == "Fork or undo is in progress") == leased);
+					assert((update.task.action_refusals.get.pause == "Fork or undo is in progress") == leased);
 					return;
 				}
 			}
-		assert(false, "The virtual history lease must mark the owner's catalog details");
+		assert(false, "The virtual history lease must mark the owner's catalog row");
 	}
 
 	auto start = f.base.socket.sent.length;
@@ -978,8 +1031,8 @@ unittest
 		f.pipeline.whenHistoryLoaded(f.task.tid, () {});
 		f.reads[0].fulfill(DriverHistory.init);
 		drainNextTicks();
-		assert(f.childSnapshots.length == 1 && f.childSnapshots[0].send
-			&& f.childSnapshots[0].draft && f.childSnapshots[0].respond);
+		assert(f.childSnapshots.length == 1 && f.childSnapshots[0].send.isNull
+			&& f.childSnapshots[0].draft.isNull && f.childSnapshots[0].respond.isNull);
 
 		final switch (transition)
 		{
@@ -1015,9 +1068,9 @@ unittest
 				&& decision.refusal.get.state == ActionState.routeInputClosed);
 		}
 		assert(f.childSnapshots.length == 2);
-		assert(f.childSnapshots[1] == admission.capabilities);
+		assert(f.childSnapshots[1] == app.currentTaskRefusals(*f.task));
 		auto published = f.childSnapshots[1];
-		assert(!published.send && !published.draft && !published.respond);
+		assert(!published.send.isNull && !published.draft.isNull && !published.respond.isNull);
 
 		const start = f.base.socket.sent.length;
 		f.submit();
@@ -1038,8 +1091,8 @@ unittest
 	scope (exit) f.close();
 	auto app = f.base.app;
 	auto runner = app.taskSessionRunner;
-	assert(f.childSnapshots.length == 1 && f.childSnapshots[0].send
-		&& f.childSnapshots[0].draft && f.childSnapshots[0].respond);
+	assert(f.childSnapshots.length == 1 && f.childSnapshots[0].send.isNull
+		&& f.childSnapshots[0].draft.isNull && f.childSnapshots[0].respond.isNull);
 
 	app.tasks[f.base.tid].observeTurn();
 	runner.requestTaskEnd(f.base.tid);
@@ -1048,8 +1101,8 @@ unittest
 	assert(f.route.inputClosed);
 
 	foreach (caps; f.childSnapshots[1 .. $])
-		assert(!caps.send && !caps.draft && !caps.respond);
-	assert(f.childSnapshots[$ - 1] == runner.admitTask(*f.task).capabilities);
+		assert(!caps.send.isNull && !caps.draft.isNull && !caps.respond.isNull);
+	assert(f.childSnapshots[$ - 1] == app.currentTaskRefusals(*f.task));
 }
 
 @("A route reports native turns into the child's current history generation")
@@ -1114,8 +1167,9 @@ unittest
 	auto app = f.base.app;
 	assert(app.taskAgent(f.base.tid).name.state == TaskAgentState.unallocatedPool);
 
-	auto caps = app.taskSessionRunner.admitTask(*f.task).capabilities;
-	assert(!caps.send && !caps.draft && !caps.configure);
+	auto admission = app.taskSessionRunner.admitTask(*f.task);
+	foreach (action; [TaskAction.send, TaskAction.draft, TaskAction.configure])
+		assert(!admission.decide(action).admitted);
 }
 
 @("An interactive virtual route cannot approve a retry")
@@ -1126,15 +1180,13 @@ unittest
 	scope (exit) f.close();
 	auto admission = f.base.app.taskSessionRunner.admitTask(*f.task);
 	assert(admission.decide(TaskAction.respond).admitted);
-	assert(!admission.capabilities.approve_retry);
 	auto retry = admission.decide(TaskAction.approve_retry);
 	assert(!retry.admitted && retry.refusal.get.kind == TaskRefusal.Kind.unsupported);
 }
 
-@("A paused owner blocks virtual interrupt and fork with the same reason as user admission")
+@("A paused owner blocks virtual Interrupt and Fork with their published refusals")
 unittest
 {
-	import cydo.server.session_steering : refusalText;
 	import cydo.protocol : ErrorMessage;
 
 	auto scratch = TestDir("vr");
@@ -1147,11 +1199,14 @@ unittest
 
 	f.ownerSession.frozenForTest = true;
 	owner.paused = true;
+	app.taskList.catalogChanged(tid);
 	app.taskList.publisher.flush();
-	foreach (command, action; ["interrupt": TaskAction.interrupt, "fork_task": TaskAction.fork])
+	auto snapshot = jsonParse!TestCatalogPublication(f.base.socket.sent[$ - 1]).task;
+	assert(snapshot.tid == tid);
+	foreach (command, refusal; ["interrupt": snapshot.action_refusals.get.interrupt,
+		"fork_task": snapshot.action_refusals.get.fork])
 	{
-		auto decision = app.userAdmission(*f.task).decide(action);
-		auto reason = refusalText(decision.refusal.get, action, true);
+		auto reason = refusal.get;
 		assert(reason == "The owning task is paused" && !f.task.paused);
 
 		auto before = f.base.socket.sent.length;
@@ -1160,6 +1215,136 @@ unittest
 		auto error = jsonParse!ErrorMessage(f.base.socket.sent[before]);
 		assert(error.type == "error" && error.tid == tid && error.message == reason, command);
 	}
+}
+
+@("Closing a live Claude owner's input republishes its child's Interrupt refusal")
+unittest
+{
+	import cydo.agent.contract : ResourceRunState;
+	import cydo.domain.tasks.model : ResourceRunTail;
+	import cydo.protocol : ErrorMessage;
+
+	auto scratch = TestDir("vr");
+	auto f = new VirtualRouteHistoryFixture(scratch.path, OwnerKind.claude);
+	scope (exit)
+	{
+		f.close();
+		__traits(getMember, f.claudeOwner, "process").closeInput();
+		socketManager.loop();
+	}
+	auto app = f.base.app;
+	auto tid = f.task.tid;
+	f.task.mutateResourceTail((ref ResourceRunTail tail) { tail.observe("run", ResourceRunState.running); });
+	assert(app.currentTaskRefusals(*f.task).interrupt.isNull);
+	assert(f.claudeOwner.publishedInputState == InputState.busy && !f.claudeOwner.inputClosed);
+	__traits(getMember, f.claudeOwner, "process").closeInput();
+	assert(f.claudeOwner.publishedInputState == InputState.busy && f.claudeOwner.inputClosed);
+	app.taskList.publisher.flush();
+	auto snapshot = jsonParse!TestCatalogPublication(f.base.socket.sent[$ - 1]).task;
+	assert(snapshot.tid == tid && snapshot.action_refusals.get.interrupt == "The owning session cannot accept input now");
+	app.handleWsMessage(f.base.socket.client, toJson(WsMessage(type: WsRequestType.interrupt, tid: tid)));
+	auto error = jsonParse!ErrorMessage(f.base.socket.sent[$ - 1]);
+	assert(error.tid == tid && error.message == snapshot.action_refusals.get.interrupt.get);
+}
+
+private void assertChildControlRefusal(VirtualRouteHistoryFixture fixture, WsRequestType command, string reason)
+{
+	auto ws = fixture.base.socket;
+	const before = ws.sent.length;
+	fixture.base.app.handleWsMessage(ws.client, toJson(WsMessage(type: command, tid: fixture.task.tid)));
+	drainNextTicks();
+	auto errors = ws.sent[before .. $]
+		.filter!(frame => jsonParse!TestPublicationProbe(frame).type == "error").array;
+	assert(errors.length == 1);
+	auto error = jsonParse!ErrorMessage(errors[0]);
+	assert(error.tid == fixture.task.tid && error.message == reason, error.message);
+}
+
+@("Closing a live Copilot owner's input republishes the child's control refusals")
+unittest
+{
+	foreach (running; [false, true])
+	{
+		auto scratch = TestDir("vr-copilot-owner-input");
+		auto nativeRuns = new CopilotSubagentRunFixture;
+		auto f = new VirtualRouteHistoryFixture(scratch.path, copilotRuns: nativeRuns);
+		scope (exit) f.close();
+		nativeRuns.report(running ? "running" : "idle");
+		drainNextTicks();
+		auto before = f.childSnapshots;
+		assert(before.length && before[$ - 1].send.isNull && before[$ - 1].draft.isNull);
+		assert(running ? before[$ - 1].interrupt.isNull : before[$ - 1].stop.isNull);
+
+		f.ownerSession.closeInputAndPublish();
+		assert(f.ownerSession.alive);
+		auto after = f.childSnapshots;
+		assert(after.length == before.length + 1);
+		auto refusal = after[$ - 1];
+		enum reason = "The owning session is not running";
+		assert(refusal.send == reason && refusal.draft == reason);
+		assert(refusal.stop == reason && refusal.interrupt == reason);
+		assertChildControlRefusal(f, running ? WsRequestType.interrupt : WsRequestType.close_stdin, reason);
+		assert(nativeRuns.cancels == 0);
+	}
+}
+
+@("A second Copilot child End uses the published refusal while cancellation is held")
+unittest
+{
+	auto scratch = TestDir("vr-copilot-end-pending");
+	auto nativeRuns = new CopilotSubagentRunFixture;
+	auto f = new VirtualRouteHistoryFixture(scratch.path, copilotRuns: nativeRuns);
+	scope (exit) f.close();
+	nativeRuns.report("idle");
+	drainNextTicks();
+	auto before = f.childSnapshots;
+	assert(before.length && before[$ - 1].stop.isNull);
+
+	auto ws = f.base.socket;
+	f.base.app.handleWsMessage(ws.client, toJson(WsMessage(type: WsRequestType.close_stdin, tid: f.task.tid)));
+	drainNextTicks();
+	assert(nativeRuns.cancels == 1);
+	auto pending = f.childSnapshots;
+	assert(pending.length == before.length + 1 && pending[$ - 1].stop == "This task is already ending");
+	assertChildControlRefusal(f, WsRequestType.close_stdin, pending[$ - 1].stop.get);
+	assert(nativeRuns.cancels == 1);
+
+	nativeRuns.declineCancellation();
+	drainNextTicks();
+	assert(f.childSnapshots[$ - 1].stop.isNull);
+}
+
+@("A retiring Antigravity worker republishes Interrupt refusal before its child settles")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.protocol : ErrorMessage;
+
+	auto scratch = TestDir("vr-agy");
+	auto f = new VirtualRouteHistoryFixture(scratch.path, OwnerKind.agy);
+	scope (exit)
+	{
+		f.close();
+		f.agyOwner.confirmExit(0);
+		drainNextTicksAndDueTimers();
+		assert(!f.task.isRunning(false));
+		f.agyOwner.assertLeaseFree();
+	}
+
+	auto app = f.base.app;
+	auto tid = f.task.tid;
+	auto owner = cast(AgySession) f.agyOwner.session;
+	__traits(getMember, owner, "subagentRuns_").start(f.task.resource.id);
+	assert(owner.alive && !owner.inputClosed && f.task.isRunning(false));
+	assert(app.currentTaskRefusals(*f.task).interrupt.isNull);
+	f.agyOwner.confirmExit(0);
+	assert(!owner.alive && owner.inputClosed && f.task.isRunning(false));
+	app.taskList.publisher.flush();
+	auto snapshot = jsonParse!TestCatalogPublication(f.base.socket.sent[$ - 1]).task;
+	assert(snapshot.tid == tid && snapshot.action_refusals.get.interrupt == "The owning session cannot accept input now");
+	app.handleWsMessage(f.base.socket.client, toJson(WsMessage(type: WsRequestType.interrupt, tid: tid)));
+	auto error = jsonParse!ErrorMessage(f.base.socket.sent[$ - 1]);
+	assert(error.tid == tid && error.message == snapshot.action_refusals.get.interrupt.get);
 }
 
 @("A Codex child retains fork admission during its owner's first End")
@@ -1396,7 +1581,7 @@ unittest
 				original.detach();
 				f.route = new FakeRouteSession(f.ownerSession);
 				runner.registerResourceSession(owner.tid, f.task.tid, f.route);
-				assert(runner.admitTask(*f.task).capabilities.send);
+				assert(runner.admitTask(*f.task).decide(TaskAction.send).admitted);
 				break;
 			case Transition.ownerEnding:
 				f.ownerSession.loseInput();
@@ -1704,7 +1889,7 @@ unittest
 	assert(f.returns.length == 1);
 	assert(f.returns[0].reason == "Session ended before the message was delivered");
 	assert(f.task.sending.isNull && f.task.draft == f.prompt);
-	assert(!f.childSnapshots[$ - 1].send && !f.childSnapshots[$ - 1].respond);
+	assert(!f.childSnapshots[$ - 1].send.isNull && !f.childSnapshots[$ - 1].respond.isNull);
 }
 
 @("Inline virtual route acceptance and echo follow an announced history reload prefix")
@@ -1792,7 +1977,7 @@ unittest
 	auto agent = cast(RouteTestAgent) app.runtimeState.testAgentsByName["test"];
 	agent.writesWithoutRoute = true;
 	f.route.closeInput();
-	assert(app.currentTaskCapabilities(*f.task).send);
+	assert(app.currentTaskRefusals(*f.task).send.isNull);
 
 	f.submit();
 
@@ -1919,6 +2104,7 @@ unittest
 
 	f.route.accept(0, AgentSubmissionReceipt.appServerAccepted);
 	assert(f.historyFrames.length == 0);
+	assert(f.base.app.taskResources.testIndex[f.base.tid].remove(f.task.resource));
 	f.base.app.deleteWorkflowTask(tid);
 	assert(f.base.app.lookupTask(tid) is null);
 	drainNextTicks();
@@ -2310,7 +2496,7 @@ unittest
 	CatalogPublicationModel model;
 	foreach (row; app.taskList.buildCurrentTaskListRows(app.tasks.keys, socket))
 		model.rows[row.tid] = row;
-	assert(!model.rows[tid].capabilities.respond);
+	assert(!model.rows[tid].action_refusals.get.respond.isNull);
 
 	void reconcile(string mutation, bool canRespond)
 	{
@@ -2319,7 +2505,7 @@ unittest
 			model.replay(frame);
 		socket.sent = null;
 		model.assertMatches(app.taskList.buildCurrentTaskListRows(app.tasks.keys, socket), mutation);
-		assert(model.rows[tid].capabilities.respond == canRespond, mutation);
+		assert(model.rows[tid].action_refusals.get.respond.isNull == canRespond, mutation);
 	}
 
 	assert(runner.attachResourceRoute(owner, tid));

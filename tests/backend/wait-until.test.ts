@@ -407,10 +407,9 @@ harnessTest(
     assert.ok(target, "Completed user turn remains in sleeping task history");
     const [seq] = target;
 
-    await client.archiveTask(
-      tid,
-      `Cannot archive: task ${tid} is still running`,
-    );
+    const archiveRefusal = history.actionRefusals?.archive;
+    assert.equal(archiveRefusal, `Cannot archive: task ${tid} is still running`);
+    await client.archiveTask(tid, archiveRefusal);
     const undo = client.expectServerError(tid, [
       "Wake or end the wait before undoing",
       "This agent does not support undo",

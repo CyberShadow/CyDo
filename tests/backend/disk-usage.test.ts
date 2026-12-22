@@ -1,3 +1,4 @@
+import { admits } from "../../web/src/taskProjections";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -25,7 +26,7 @@ harnessTest(
       'reply with "Disk check ready"',
     );
     await client.waitForTurnIdle(tid);
-    assert.equal(client.tasks.get(tid)?.capabilities?.disk_cleanup, true);
+    assert(admits(client.tasks.get(tid), "disk_cleanup"));
     const taskDir = taskDirPath(tid, tasksRootForWorkDir(backend.workDir));
     const initial = await measure(client, tid);
     assert.equal(initial.task_dir, taskDir);
@@ -54,11 +55,11 @@ harnessTest(
               frame.type === "task_updated") &&
             frame.task.tid === tid &&
             frame.task.isProcessing &&
-            frame.task.capabilities?.disk_cleanup === false,
+            frame.task.action_refusals?.disk_cleanup === "Task is busy",
         ),
       "the catalog must publish cleanup as unavailable during a work turn",
     );
-    assert.equal(idle.capabilities?.disk_cleanup, true);
+    assert(admits(idle, "disk_cleanup"));
     assert.deepEqual(commandResults(client, tid, command), ["300000"]);
     const live = await measure(client, tid);
     assert.equal(live.task_dir, taskDir);

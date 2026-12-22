@@ -80,7 +80,7 @@ unittest
 	auto agent = new ClaudeCodeAgent();
 	auto resolution = TaskHistoryResolution.access(
 		HistoryAccess(agent, NativeHistoryProfile(agent.driver, tempDir()), "session", path));
-	auto operations = HistoryOperations(edit_message: true);
+	auto operations = HistoryOperations(codex_undo_state: "idle");
 	auto endFrame = toJson(TaskHistoryEndMessage("task_history_end", tid));
 
 	auto ws = new TestWebSocket();

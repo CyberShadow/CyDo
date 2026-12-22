@@ -17,7 +17,7 @@ import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
 import core.time : MonoTime, seconds;
-import std.algorithm : sort, uniq;
+import std.algorithm : any, canFind, sort, uniq;
 import std.array : appender, join;
 import std.exception : collectException, enforce;
 import std.file : FileException, exists, isFile, thisExePath;
@@ -102,7 +102,7 @@ import cydo.protocol : CydoMeta, AskUserDraftUpdatedMessage, AskUserQuestionDraf
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
-	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
+	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskActionRefusals, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
@@ -308,7 +308,7 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 		task.agentName = "claude";
 		task.agentSessionId = "saved-session";
 	}
-	assert(app.currentTaskCapabilities(app.tasks[1]).fork);
+	assert(app.currentTaskRefusals(app.tasks[1]).fork.isNull);
 	assertReload(fullConfig ~ "ui: { sidebar: { sort: activity } }\n", []);
 }
 
@@ -1025,6 +1025,14 @@ unittest // Sending the first message to a pending task requires a project snaps
 	auto tid = app.persistence.createTask("local", fixture.project, "claude", "start");
 	app.persistence.setTaskType(tid, "worker");
 	app.persistence.writeDraft(tid, "Start work");
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		tryGetTask: (int lookupTid, out ArchiveTaskSnapshot snapshot) {
+			snapshot.tid = lookupTid;
+			return lookupTid == tid;
+		},
+	), new TreeTurns);
+	app.taskTypeCatalog.reloadProject(fixture.project);
+	app.seedCatalog();
 	app.tasks[tid] = TaskData(tid, "local", fixture.project);
 	app.tasks[tid].history.reset(Watermark.none());
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
@@ -1044,22 +1052,26 @@ unittest // Sending the first message to a pending task requires a project snaps
 		},
 		ProcessState.Dead,
 	));
-	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
-		tryGetTask: (int lookupTid, out ArchiveTaskSnapshot snapshot) {
-			snapshot.tid = lookupTid;
-			return lookupTid == tid;
-		},
-	), new TreeTurns);
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
 	app.clientHub.subscribe(socket.client, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
 	enum nonce = "00000000-0000-4000-8000-00000000003c";
+	app.taskList.catalogChanged(tid);
+	app.taskList.publisher.flush();
+	auto blocked = jsonParse!TestCatalogPublication(socket.sent[$ - 1]).task.action_refusals.get.send.get;
+	assert(blocked.canFind("Task types for this project failed to load"));
 	auto seal = testSealDraft(app, tid, "Start work", nonce);
 	app.handleWsMessage(socket.client, toJson(seal));
-	assertTaskWriteResult(socket.sent[$ - 1], seal, app.taskTypeLoadRefusal(fixture.project));
+	assertTaskWriteResult(socket.sent[$ - 1], seal, blocked);
 	assert(app.tasks[tid].outbox.length == 0);
+	write(fixture.overridePath, "task_types: {}\n");
+	const before = socket.sent.length;
+	app.onProjectConfigChanged(fixture.project);
+	app.taskList.publisher.flush();
+	assert(socket.sent[before .. $].any!(payload => jsonParse!TestPublicationProbe(payload).isCatalogUpdate
+		&& jsonParse!TestCatalogPublication(payload).task.action_refusals.get.send.isNull));
 	auto rows = app.persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid);
 	assert(rows[0].status == TaskStatus.pending && rows[0].description.length == 0);

@@ -6,7 +6,7 @@ import {
 import { reduceTaskEvent } from "./taskFrames";
 import { deliverFixtureEvent } from "./testing/isolatedEventFixtures";
 import { diskUsageView } from "./testFixtures/diskUsage";
-import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "./testFixtures/taskActionRefusals";
 import {
   deliverTaskList,
   taskDetailsFixture,
@@ -755,7 +755,7 @@ async function acknowledgeComposerSave(connection: MockSocket) {
 
 function activeSnapshot(tid: number) {
   return {
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
     tid,
     child_count: 0,
     browse_only: false,
@@ -772,7 +772,7 @@ function activeSnapshot(tid: number) {
 
 function persistedSnapshot(tid: number, draft = "persisted draft B") {
   return {
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
     tid,
     child_count: 0,
     browse_only: false,
@@ -2968,10 +2968,11 @@ describe("submission acknowledgement routing", () => {
         taskUpdateFixture({
           ...snapshot,
           paused: true,
-          capabilities: {
-            ...snapshot.capabilities,
-            actions_paused: true,
-            send: false,
+          action_refusals: {
+            ...snapshot.action_refusals,
+            send: "Task is paused",
+            archive: "Task is paused",
+            overrides: "Task is paused",
           },
         }),
       );
@@ -7400,10 +7401,11 @@ describe("submission acknowledgement routing", () => {
           taskUpdateFixture({
             ...task,
             paused: true,
-            capabilities: {
-              ...task.capabilities,
-              actions_paused: true,
-              send: false,
+            action_refusals: {
+              ...task.action_refusals,
+              send: "Task is paused",
+              archive: "Task is paused",
+              overrides: "Task is paused",
             },
           }),
         );
@@ -8140,11 +8142,11 @@ describe("submission acknowledgement routing", () => {
         type: "task_write_result",
         tid: 71,
         correlation_id: writeId,
-        error: "This task does not support set_draft_selection",
+        error: "This agent does not support task settings",
       });
     });
     expect((await renderManager()).draftView).toMatchObject({
-      errors: [{ message: "This task does not support set_draft_selection" }],
+      errors: [{ message: "This agent does not support task settings" }],
     });
   });
 
@@ -10253,11 +10255,12 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(
         taskUpdateFixture({
           ...task,
-          capabilities: {
-            ...task.capabilities,
-            draft: false,
-            configure: false,
-            send: false,
+          action_refusals: {
+            ...task.action_refusals,
+            draft: "Draft editing is unavailable",
+            configure: "Task settings are unavailable",
+            overrides: "Task settings are unavailable",
+            send: "Sending is unavailable",
           },
         }),
       ),
@@ -10305,7 +10308,10 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(
         taskUpdateFixture({
           ...task,
-          capabilities: { ...task.capabilities, draft: false },
+          action_refusals: {
+            ...task.action_refusals,
+            draft: "Draft editing is unavailable",
+          },
         }),
       ),
     );

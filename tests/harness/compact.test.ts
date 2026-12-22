@@ -1312,7 +1312,10 @@ harnessTest(
 // The Copilot proxy keeps native compaction pending during Undo confirmation.
 harnessTest(
   "refuses scoped undo during Copilot compaction",
-  { only: ["copilot"], because: "Uses the Copilot proxy summary response gate" },
+  {
+    only: ["copilot"],
+    because: "Uses the Copilot proxy summary response gate",
+  },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
     const view = await messageListView(client, tid);
@@ -1328,6 +1331,7 @@ harnessTest(
     const gate = "compact-scoped-undo";
     const cursor = client.frames.length;
     client.compactTask(tid, `copilot-response-gate=${gate}`);
+    let heldCursor: number;
     try {
       await copilotResponseGate(gate, "GET");
       await waitForCompactReady(client, tid, false);
@@ -1335,24 +1339,28 @@ harnessTest(
         "Copilot is processing the compaction",
         () => client.tasks.get(tid)?.isProcessing,
       );
-      const operations = client.tasks.get(tid)!.historyOperations!;
-
-      const refusal = client.expectServerError(
-        tid,
-        "Copilot history cannot be changed during compaction",
+      const reason = "Copilot history cannot be changed during compaction";
+      await client.waitFor(
+        "Fork and Undo are refused during compaction",
+        () => {
+          const task = client.tasks.get(tid);
+          const refusals = task?.actionRefusals;
+          const operations = task?.historyOperations;
+          return (
+            refusals?.fork === reason &&
+            refusals.undo === reason &&
+            operations?.fork.user === "copilot_native" &&
+            operations.undo.user === "copilot_native"
+          );
+        },
       );
+
+      const refusal = client.expectServerError(tid, reason);
       client.undoTask(tid, preview.anchor, false, true, false, preview.scope);
       await refusal;
-      assert.ok(
-        Object.values(operations.undo).every((mode) => mode === "none"),
-        "Undo should be unavailable during compaction",
-      );
-      assert.ok(
-        Object.values(operations.fork).every((mode) => mode === "none"),
-        "Fork should be unavailable during compaction",
-      );
       const task = client.tasks.get(tid)!;
       assert.ok(task.alive && task.isProcessing && !task.ending);
+      heldCursor = client.frames.length;
     } finally {
       await copilotResponseGate(gate, "POST");
     }
@@ -1360,6 +1368,28 @@ harnessTest(
     await expect(view.locator(boundary)).toHaveCount(1);
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
+    const frames = client.frames.slice(heldCursor);
+    const resultIndex = frames.findIndex(
+      (frame) =>
+        "event" in frame &&
+        frame.tid === tid &&
+        frame.event.type === "turn/result",
+    );
+    assert.ok(resultIndex >= 0, "Copilot published the compaction result");
+    assert.ok(
+      frames
+        .slice(0, resultIndex)
+        .some(
+          (frame) =>
+            "type" in frame &&
+            (frame.type === "task_updated" ||
+              frame.type === "task_catalog_updated") &&
+            frame.task.tid === tid &&
+            frame.task.action_refusals?.fork == null &&
+            frame.task.action_refusals?.undo == null,
+        ),
+      "The catalog admits Fork and Undo before the compaction result",
+    );
     await expect(assistantText(view, target)).toBeVisible();
     assert.ok(
       !taskFrames(client, tid, cursor).some(
@@ -1455,8 +1485,11 @@ harnessTest(
         client.undoTask(tid, anchor, false, false, true, preview.scope);
         await waitForCompactReady(client, tid, false);
         const peerStart = peer.frames.length;
-        const reason =
-          "Native undo is in progress";
+        const reason = "Native undo is in progress";
+        await client.waitFor("native undo delivery refusal", () => {
+          const refusals = client.tasks.get(tid)?.actionRefusals;
+          return refusals?.approve_retry === reason && refusals.send === reason;
+        });
 
         const error = client.expectServerError(tid, reason);
         client["send"]({

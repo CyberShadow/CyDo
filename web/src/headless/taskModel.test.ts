@@ -18,7 +18,7 @@ import {
 } from "../generated/protocol";
 import type { TaskState } from "../types";
 import { TaskModel } from "./taskModel";
-import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "../testFixtures/taskActionRefusals";
 
 function userMessage(text: string): ItemStartedEvent {
   return {
@@ -140,7 +140,7 @@ describe("TaskModel", () => {
         resumable: true,
         agent_bound: true,
         isProcessing: false,
-        capabilities: testTaskCapabilities,
+        action_refusals: testTaskActionRefusals,
         driver: "claude",
         title: "Child task",
       }),
@@ -371,7 +371,7 @@ it("loads a task list and merges a later snapshot into the same task", () => {
     resumable: true,
     agent_bound: true,
     isProcessing: false,
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
   };
   model.applyControl(tasksListFixture([entry], true));
   expect(model.tasks.get(1)).toMatchObject({
@@ -694,7 +694,7 @@ it("loads draft image metadata from the headless task list", () => {
           tid: 1,
           child_count: 0,
           draft_images: { images, seq: 1 },
-          capabilities: testTaskCapabilities,
+          action_refusals: testTaskActionRefusals,
         },
       ],
       true,

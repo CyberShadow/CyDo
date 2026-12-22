@@ -100,7 +100,7 @@ export type {
   PermissionPromptDraft,
   PermissionPromptTimeoutCancelledMessage,
   DiskUsageView,
-  TaskCapabilities,
+  TaskActionRefusals,
   TaskResourceKind,
   HeicConversionStatus,
   ServerStatusMessage,

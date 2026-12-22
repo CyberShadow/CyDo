@@ -99,7 +99,7 @@ import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
-	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
+	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
@@ -1464,7 +1464,7 @@ unittest
 		assert(task.history.length == historyLength && task.history.generation == generation);
 	}
 
-	assert(app.currentTaskCapabilities(*task).send_now);
+	assert(app.currentTaskRefusals(*task).send_now.isNull);
 	app.taskList.publisher.flush();
 	foreach (outcome; [SendNowOutcome.delivering, SendNowOutcome.stopped, SendNowOutcome.nothing_waiting])
 	{
@@ -1496,8 +1496,8 @@ unittest
 
 	session.frozenForTest = true;
 	task.paused = true;
-	const paused = app.currentTaskCapabilities(*task);
-	assert(paused.actions_paused && !paused.send_now);
+	const paused = app.currentTaskRefusals(*task);
+	assert(paused.send_now.get == "Task is paused");
 	app.taskList.publisher.flush();
 	before = fixture.socket.sent.length;
 	submit(itemId);
@@ -1528,7 +1528,7 @@ unittest
 	auto tid = fixture.tid;
 	auto task = tid in app.tasks;
 	task.agentName = "test";
-	assert(app.taskAlive(tid) && !app.currentTaskCapabilities(*task).send_now);
+	assert(app.taskAlive(tid) && !app.currentTaskRefusals(*task).send_now.isNull);
 	app.taskList.publisher.flush();
 
 	auto before = fixture.socket.sent.length;

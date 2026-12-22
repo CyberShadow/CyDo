@@ -494,7 +494,7 @@ harnessTest(
     client.resumeTask(owner);
     await client.waitFor(
       "child attaches to the reopened owner",
-      () => client.tasks.get(tid)?.capabilities?.send,
+      () => client.tasks.get(tid)?.actionRefusals?.send === null,
     );
     const read = client.reloadHistory(tid);
     // Observe both outcomes immediately, including rejection before End settles.

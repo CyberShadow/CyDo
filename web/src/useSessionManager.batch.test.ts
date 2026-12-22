@@ -13,7 +13,7 @@ import { loadingView } from "./historyReplayReset";
 import { deliverFixtureEvent } from "./testing/isolatedEventFixtures";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import { OverlayProvider } from "./overlay";
-import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import { testTaskActionRefusals } from "./testFixtures/taskActionRefusals";
 import { h, render } from "preact";
 import renderToString from "preact-render-to-string";
 import { SessionView } from "./components/SessionView";
@@ -196,7 +196,7 @@ function listedTask(
   draft?: string,
 ): TaskSnapshotFixture {
   return {
-    capabilities: testTaskCapabilities,
+    action_refusals: testTaskActionRefusals,
     tid,
     driver,
     runtime_driver: driver,
@@ -693,7 +693,7 @@ describe("task event batches", () => {
       flush(() => {
         connection.onControlMessage(
           taskUpdateFixture({
-            capabilities: testTaskCapabilities,
+            action_refusals: testTaskActionRefusals,
             tid,
             child_count: 0,
             browse_only: false,
@@ -1521,7 +1521,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage(
         taskUpdateFixture({
-          capabilities: testTaskCapabilities,
+          action_refusals: testTaskActionRefusals,
           tid: survivorTid,
           child_count: 0,
           browse_only: false,
@@ -2649,7 +2649,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage(
         taskUpdateFixture({
-          capabilities: testTaskCapabilities,
+          action_refusals: testTaskActionRefusals,
           tid,
           child_count: 0,
           alive: true,
@@ -2676,7 +2676,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage(
         taskUpdateFixture({
-          capabilities: testTaskCapabilities,
+          action_refusals: testTaskActionRefusals,
           tid,
           child_count: 0,
           alive: false,
@@ -2970,7 +2970,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage(
         taskUpdateFixture({
-          capabilities: testTaskCapabilities,
+          action_refusals: testTaskActionRefusals,
           tid,
           child_count: 0,
           browse_only: false,
@@ -3069,7 +3069,7 @@ describe("task event batches", () => {
     await flush(() => {
       connection.onControlMessage(
         taskUpdateFixture({
-          capabilities: testTaskCapabilities,
+          action_refusals: testTaskActionRefusals,
           tid,
           child_count: 0,
           browse_only: false,

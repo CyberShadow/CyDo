@@ -105,7 +105,7 @@ import cydo.protocol : ErrorOperation, AskUserDraftUpdatedMessage, AskUserQuesti
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
-	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
+	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskActionRefusals, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
@@ -1270,7 +1270,7 @@ unittest // A native session cannot switch to a pool. A draft can, without selec
 	auto snapshot = jsonParse!TestCatalogPublication(fixture.base.socket.sent[0]).task;
 	assert(snapshot.agent_name == "pool" && snapshot.driver is null);
 	assert(snapshot.usage_agent is null && snapshot.usage_model is null);
-	assert(snapshot.capabilities.send && snapshot.capabilities.draft && snapshot.capabilities.configure);
+	assert(snapshot.action_refusals.get.send.isNull && snapshot.action_refusals.get.draft.isNull && snapshot.action_refusals.get.configure.isNull);
 	assert(fixture.task.overrides == TaskOverrides.init);
 	auto row = fixture.app.persistence.loadTasks()[0];
 	assert(row.agentName == "pool" && jsonParse!TaskOverrides(row.overrides) == TaskOverrides.init);
@@ -2431,7 +2431,7 @@ unittest
 	app.tasks[tid] = move(child);
 	auto task = &app.tasks[tid];
 	assert(app.taskSessionRunner.attachResourceRoute(owner, tid));
-	assert(app.currentTaskCapabilities(*task).fork);
+	assert(app.currentTaskRefusals(*task).fork.isNull);
 	assert(app.historyOperationsPublisher.nativeSessionState(tid) == NativeSessionState.liveReady);
 
 	auto source = HistoryAccess.driverServed(f.agent, profile, "owner",
@@ -2505,7 +2505,7 @@ unittest
 	assert(historyReady is null && fixture.socket.sent.length == before && task.historyOperations == 1);
 	assert(historyResolutions == 1);
 	app.runtimeState.testConfig.agents["test"].sandbox.env["CODEX_HOME"] = root ~ "-reconfigured";
-	assert(!app.currentTaskCapabilities(*task).fork);
+	assert(!app.currentTaskRefusals(*task).fork.isNull);
 	probe.fulfill(LaunchGitProbes.init);
 	drainNextTicks();
 	assert(historyReady !is null);
@@ -2600,13 +2600,13 @@ unittest
 	auto task = &app.tasks[tid];
 	assert(task.isRunning(false) && !task.history.resourceTail.holds);
 
-	auto caps = app.currentTaskCapabilities(*task);
-	assert(!caps.fork && caps.interrupt);
+	auto caps = app.currentTaskRefusals(*task);
+	assert(!caps.fork.isNull && caps.interrupt.isNull);
 	app.tasks[owner].paused = true;
-	caps = app.currentTaskCapabilities(*task);
-	assert(caps.actions_paused && !caps.interrupt && !task.paused);
+	caps = app.currentTaskRefusals(*task);
+	assert(!caps.interrupt.isNull && !task.paused);
 	app.tasks[owner].paused = false;
-	assert(app.currentTaskCapabilities(*task).interrupt);
+	assert(app.currentTaskRefusals(*task).interrupt.isNull);
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
@@ -2624,12 +2624,12 @@ unittest
 		~ `"turn":{"id":"unseen","status":"completed"}}}`);
 	drainNextTicks();
 	assert(!task.isRunning(false));
-	assert(app.currentTaskCapabilities(*task).fork);
+	assert(app.currentTaskRefusals(*task).fork.isNull);
 	app.tasks[owner].paused = true;
-	caps = app.currentTaskCapabilities(*task);
-	assert(caps.actions_paused && !caps.fork && !task.paused);
+	caps = app.currentTaskRefusals(*task);
+	assert(!caps.fork.isNull && !task.paused);
 	app.tasks[owner].paused = false;
-	assert(app.currentTaskCapabilities(*task).fork);
+	assert(app.currentTaskRefusals(*task).fork.isNull);
 
 	app.archiveManager.handleSetArchived(null, tid, true);
 	drainNextTicks();
@@ -2674,9 +2674,9 @@ unittest
 	startCodexResourceTurnForTest(session.children[grandchild.id], "run");
 	auto task = &app.tasks[tid];
 	assert(task.isRunning(false));
-	auto entry = buildCatalogRow(*task, 0, false, task.projectPath, false, app.currentTaskCapabilities(*task));
+	auto entry = buildCatalogRow(*task, 0, false, task.projectPath, false, Nullable!TaskActionRefusals(app.currentTaskRefusals(*task)));
 	assert(entry.status == "active" && entry.isProcessing);
-	assert(entry.capabilities.manage && !entry.capabilities.send && !entry.capabilities.stop);
+	assert(entry.action_refusals.get.manage.isNull && !entry.action_refusals.get.send.isNull && !entry.action_refusals.get.stop.isNull);
 	auto row = app.persistence.loadTasks().find!(row => row.tid == tid)[0];
 	assert(row.status == "completed" && task.status == TaskStatus.completed);
 }
@@ -2969,8 +2969,8 @@ unittest
 	app.runtimeState.testConfig.sandbox.env["HOME"] = scratch.path;
 	auto access = app.resolveTaskHistory(tid).requireAccess();
 	assert(access.profile.root == scratch.path);
-	auto cap = app.currentTaskCapabilities(*task);
-	assert(cap.fork && cap.undo);
+	auto cap = app.currentTaskRefusals(*task);
+	assert(cap.fork.isNull && cap.undo.isNull);
 
 	int child;
 	app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
@@ -2995,8 +2995,8 @@ unittest
 	auto workspaces = app.runtimeState.testConfig.workspaces;
 	app.runtimeState.testConfig.workspaces = [];
 	app.taskList.catalogChanged(tid);
-	cap = app.currentTaskCapabilities(*task);
-	assert(!cap.fork && !cap.undo);
+	cap = app.currentTaskRefusals(*task);
+	assert(!cap.fork.isNull && !cap.undo.isNull);
 	foreach (command; ["fork_task", "undo_task"])
 	{
 		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: to!WsRequestType(command), tid: tid,
@@ -3215,6 +3215,8 @@ unittest
 			case AgentDriver.codex: return app.runtimeState.registeredAgent("test");
 			case AgentDriver.copilot: return new CopilotAgent;
 			case AgentDriver.agy:
+				import cydo.agent.drivers.agy : AgyAgent;
+				return new AgyAgent;
 			case AgentDriver.opencode:
 			case AgentDriver.pi: assert(false);
 			}
@@ -3236,12 +3238,17 @@ unittest
 		auto bound = selectDriver(driver);
 		AgentSession session;
 		void delegate(int) confirmedExit;
+		void delegate() closeAgy;
 		scope (exit)
+		{
+			if (closeAgy !is null)
+				closeAgy();
 			if (confirmedExit !is null)
 			{
 				confirmedExit(0);
 				drainNextTicksAndDueTimers();
 			}
+		}
 		if (mapped && driver == AgentDriver.codex)
 		{
 			auto codex = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
@@ -3250,6 +3257,41 @@ unittest
 				startCodexResourceTurnForTest(codex, "busy");
 			assert(codex.threadIdle == (mapping != Mapping.busy), cell);
 			session = codex;
+		}
+		else if (mapped && driver == AgentDriver.copilot)
+		{
+			import cydo.agent.drivers.copilot : TestCopilotEchoOrder;
+			auto copilot = new TestCopilotEchoOrder(false);
+			copilot.connection.respond(copilot.request, copilot.success());
+			drainNextTicksAndDueTimers();
+			copilot.echo();
+			drainNextTicksAndDueTimers();
+			assert(!copilot.session.nativeHistoryBoundaryIdle, cell);
+			session = copilot.session;
+			confirmedExit = &copilot.confirmedExit;
+		}
+		else if (mapped && driver == AgentDriver.agy)
+		{
+			import cydo.agent.drivers.agy : AgyLifecycleFixture, AgySession;
+
+			auto agy = new AgyLifecycleFixture(scratch.path);
+			agy.start(task.agentSessionId);
+			drainNextTicksAndDueTimers();
+			agy.reply(drain: &drainNextTicksAndDueTimers);
+			if (mapping == Mapping.busy)
+			{
+				agy.session.sendMessage([ContentBlock("text", "busy")]).ignoreResult();
+				drainNextTicksAndDueTimers();
+			}
+			assert((cast(AgySession) agy.session).nativeHistoryIdle == (mapping != Mapping.busy), cell);
+			session = agy.session;
+			closeAgy = {
+				if (mapping == Mapping.busy)
+					agy.reply(`{"stopReason":"end_turn"}`, drain: &drainNextTicksAndDueTimers);
+				session.end(EndMode.finishTurn);
+				agy.finish(&drainNextTicksAndDueTimers);
+				agy.assertWritesComplete();
+			};
 		}
 		else if (mapped)
 			session = fixture.session;
@@ -3319,18 +3361,24 @@ unittest
 			LoadedHistory loaded;
 			task.history.completeDriverLoad(task.history.beginDriverLoad(), move(loaded), mode);
 		}
+		if ((mapping == Mapping.busy || mapping == Mapping.ending) && driver != AgentDriver.claude)
+		{
+			const matrix = selectHistoryOperations(driver, runner.nativeHistoryState(*task), mode);
+			assert(matrix.fork == matrix.fork.init, cell);
+		}
 		auto admission = runner.admitTask(*task);
 		auto userAdmission = app.userAdmission(*task);
 		Agent displayed;
-		auto caps = app.currentTaskCapabilities(*task, &displayed);
+		auto caps = app.currentTaskRefusals(*task, &displayed);
 		assert(displayed is (available ? configured : null), cell);
 		if (driver == AgentDriver.claude && mapping == Mapping.idle && change == Alias.available)
 		{
-			assert(caps.send_now && caps.mcp_status && caps.mcp_reconnect && caps.mcp_toggle);
+			assert(caps.send_now.isNull && caps.mcp_status.isNull && caps.mcp_reconnect.isNull && caps.mcp_toggle.isNull);
 			task.paused = true;
-			const paused = app.currentTaskCapabilities(*task);
-			assert(paused.actions_paused && !paused.send_now && !paused.mcp_status
-				&& !paused.mcp_reconnect && !paused.mcp_toggle);
+			const paused = app.currentTaskRefusals(*task);
+			assert(paused.send_now.get == "Task is paused"
+				&& paused.mcp_status.get == "Task is paused"
+				&& paused.mcp_reconnect.get == "Task is paused" && paused.mcp_toggle.get == "Task is paused");
 			task.paused = false;
 		}
 		static foreach (name; __traits(allMembers, TaskAction))
@@ -3344,7 +3392,8 @@ unittest
 				&& (effectiveDriver == AgentDriver.claude || effectiveDriver == AgentDriver.copilot
 					|| (effectiveDriver == AgentDriver.codex && action == A.mcp_status));
 			auto supported = effective is null ? fallback.canFind(action)
-				: common.canFind(action) || mcpSupported || sendNowSupported
+				: common.canFind(action) && (effectiveDriver != AgentDriver.agy || action != A.background_tool_call)
+					|| mcpSupported || sendNowSupported
 					|| (effectiveDriver == AgentDriver.claude && claudeExtra.canFind(action));
 			Nullable!K refusal;
 			string reason;
@@ -3376,7 +3425,8 @@ unittest
 				refusal = K.destination;
 				reason = "Edit failed: " ~ destinationFailure;
 			}
-			else if (driver == AgentDriver.codex && (mapping == Mapping.busy || mapping == Mapping.ending) && action == A.fork)
+			else if ((driver == AgentDriver.codex || driver == AgentDriver.copilot || driver == AgentDriver.agy)
+				&& (mapping == Mapping.busy || mapping == Mapping.ending) && action == A.fork)
 			{
 				refusal = K.destination;
 				reason = "Wait for the session to become idle before forking";
@@ -3420,12 +3470,49 @@ unittest
 				assert(user.refusal.get.kind == K.session, context);
 			else
 				assert(user.refusal == decision.refusal, context);
-			static if (__traits(hasMember, TaskCapabilities, name))
-				assert(__traits(getMember, caps, name) == user.admitted, context);
+			static if (__traits(hasMember, TaskActionRefusals, name))
+			{
+				auto published = __traits(getMember, caps, name);
+				assert(published.isNull == user.admitted, context);
+				if (!user.admitted)
+					assert(published.get == refusalText(user.refusal.get, action, false), context);
+			}
 		}}
 		auto undo = userAdmission.decide(A.undo);
-		assert(caps.file_revert == undo.fileRevert, cell);
-		assert(caps.file_revert == (undo.admitted && effectiveDriver == AgentDriver.claude), cell);
+		assert(undo.fileRevert == (undo.admitted && caps.file_revert.isNull), cell);
+
+		if (driver == AgentDriver.agy && mapping == Mapping.unmapped)
+		{
+			import cydo.domain.tasks.model : HistoryLeaseKind;
+
+			auto sessionId = task.agentSessionId;
+			task.agentSessionId = null;
+			auto missing = app.currentTaskRefusals(*task);
+			assert(missing.fork.get == "Task has no agent session ID"
+				&& missing.undo.get == missing.fork.get, cell);
+			task.agentSessionId = sessionId;
+
+			auto releasePreview = runner.beginHistoryOperation(tid, HistoryLeaseKind.preview);
+			assert(app.admitTaskAction(tid, A.undo, OwnHistoryLease.preview).admitted, cell);
+			assert(app.currentTaskRefusals(*task).undo.isNull, cell);
+			releasePreview();
+
+			auto releaseMutation = runner.beginHistoryOperation(tid, HistoryLeaseKind.mutation);
+			assert(app.currentTaskRefusals(*task).undo.get == "Fork or undo is in progress", cell);
+			assert(app.admitTaskAction(tid, A.undo, OwnHistoryLease.mutation).admitted, cell);
+			releaseMutation();
+
+			task.beginNativeUndoBackup((int) {});
+			auto backingUp = app.currentTaskRefusals(*task);
+			assert(backingUp.fork.get == "An undo is already in progress"
+				&& backingUp.undo.get == "Native undo is already in progress", cell);
+			task.releaseNativeUndoBackup((int) {});
+			task.beginConfirmedNativeUndo((int) {});
+			auto inFlight = app.currentTaskRefusals(*task);
+			assert(inFlight.fork == backingUp.fork && inFlight.undo == backingUp.undo, cell);
+			task.completeVerifiedNativeUndoCleanup((int) {});
+			assert(app.currentTaskRefusals(*task) == caps, cell);
+		}
 
 		HistoryAccess access;
 		if (auto serving = HistoryAccess.driverServingHistory(effective))
@@ -3583,8 +3670,12 @@ unittest
 	verify(AgentDriver.claude, Mapping.idle, Alias.workspaceRemoved);
 	verify(AgentDriver.claude, Mapping.ending, Alias.workspaceRemoved);
 	verify(AgentDriver.codex, Mapping.unmapped, Alias.available, true);
+	verify(AgentDriver.copilot, Mapping.busy, Alias.available);
 	verify(AgentDriver.copilot, Mapping.unmapped, Alias.available);
 	verify(AgentDriver.copilot, Mapping.unmapped, Alias.workspaceRemoved);
+	verify(AgentDriver.agy, Mapping.idle, Alias.available);
+	verify(AgentDriver.agy, Mapping.busy, Alias.available);
+	verify(AgentDriver.agy, Mapping.unmapped, Alias.available);
 }
 
 @("A newly discovered Claude virtual task publishes pre-init native asks")
