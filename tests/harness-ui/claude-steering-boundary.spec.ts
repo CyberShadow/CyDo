@@ -1,4 +1,5 @@
 import { readCompleteJsonLines } from "../../web/src/test-support/appendLogs";
+import { blockedCommand } from "../lib/blocked-command";
 import { liveEventPatches } from "../lib/history-wire";
 import {
   test,
@@ -215,22 +216,33 @@ test(
       )
       .toBe(1);
 
-    await sendMessage(page, "run command sleep 5");
-    await expect(
-      page.locator(".tool-call", { hasText: "sleep 5" }),
-    ).toBeVisible({
-      timeout: responseTimeout(agentType),
-    });
-    const busyFrameStart = frames.length;
-    await steerMessage(page, prompt);
-    await expect
-      .poll(() =>
-        lines(historyPath).some(
-          (line) =>
-            line.includes('"operation":"enqueue"') && line.includes(marker),
-        ),
-      )
-      .toBe(true);
+    const gate = blockedCommand(
+      "/tmp/cydo-test-workspace",
+      "steering-boundary",
+      "sleep 5",
+    );
+    let busyFrameStart: number;
+    try {
+      await sendMessage(page, gate.prompt);
+      await expect(
+        page.locator(".tool-call", { hasText: "sleep 5" }),
+      ).toBeVisible({
+        timeout: responseTimeout(agentType),
+      });
+      await expect.poll(() => existsSync(gate.started)).toBe(true);
+      busyFrameStart = frames.length;
+      await steerMessage(page, prompt);
+      await expect
+        .poll(() =>
+          lines(historyPath).some(
+            (line) =>
+              line.includes('"operation":"enqueue"') && line.includes(marker),
+          ),
+        )
+        .toBe(true);
+    } finally {
+      gate.release();
+    }
 
     await expect
       .poll(() =>

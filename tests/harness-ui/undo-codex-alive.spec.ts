@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from "fs";
 import { basename, dirname, join, relative } from "path";
+import { blockedCommand } from "../lib/blocked-command";
 import { writeTestConfig } from "../lib/config";
 import {
   test,
@@ -20,6 +21,7 @@ import {
   expectReturnedPrompts,
   sendMessage,
   steerMessage,
+  acceptedSteer,
   assistantText,
   killSession,
   responseTimeout,
@@ -718,18 +720,25 @@ test(
 test(
   "codex offers no undo at a steered message",
   { tag: "@codex-only" },
-  async ({ page }) => {
+  async ({ page, backend }) => {
+    const gate = blockedCommand(backend.wsDir, "steered-turn", "sleep 5");
     await enterSession(page);
 
     await sendMessage(page, 'Please reply with "steer-first"');
     await expect(assistantText(page, "steer-first")).toBeVisible();
 
-    await sendMessage(page, "run command sleep 5");
-    await expect(
-      page.locator(".tool-call", { hasText: "sleep 5" }).first(),
-    ).toBeVisible();
+    try {
+      await sendMessage(page, gate.prompt);
+      await expect(
+        page.locator(".tool-call", { hasText: "sleep 5" }).first(),
+      ).toBeVisible();
+      await expect.poll(() => existsSync(gate.started)).toBe(true);
 
-    await steerMessage(page, 'Also please reply with "steer-marker"');
+      await steerMessage(page, 'Also please reply with "steer-marker"');
+      await expect(acceptedSteer(page, "steer-marker")).toBeVisible();
+    } finally {
+      gate.release();
+    }
 
     await expect(
       page.locator(
@@ -752,7 +761,7 @@ test(
           ),
         })
         .last();
-    const opener = userMessage("run command sleep 5");
+    const opener = userMessage(gate.prompt);
     await opener.hover();
     await expect(opener.locator(".undo-btn")).toBeVisible();
     const steered = userMessage('Also please reply with "steer-marker"');
@@ -760,7 +769,7 @@ test(
     await expect(steered.locator(".undo-btn")).toHaveCount(0);
     await expect(steered.locator(".fork-btn")).toHaveCount(0);
 
-    const sleepProbe = Buffer.from("run command sleep 5").toString("base64");
+    const sleepProbe = Buffer.from(gate.prompt).toString("base64");
     await sendMessage(page, `check context contains ${sleepProbe}`);
     const probes = assistantText(page, /context-check-(?:passed|failed)/);
     await expect(probes).toHaveText(["context-check-passed"]);
@@ -1129,13 +1138,20 @@ codexProfileTest(
 test(
   "bootstrap turn steer has no history actions after reload",
   { tag: "@codex-only" },
-  async ({ page }) => {
+  async ({ page, backend }) => {
+    const gate = blockedCommand(backend.wsDir, "bootstrap-steer", "sleep 5");
     await enterSession(page);
-    await sendMessage(page, "run command sleep 5");
-    await expect(
-      page.locator(".tool-call", { hasText: "sleep 5" }).first(),
-    ).toBeVisible();
-    await steerMessage(page, 'Also please reply with "FIRST_STEER"');
+    try {
+      await sendMessage(page, gate.prompt);
+      await expect(
+        page.locator(".tool-call", { hasText: "sleep 5" }).first(),
+      ).toBeVisible();
+      await expect.poll(() => existsSync(gate.started)).toBe(true);
+      await steerMessage(page, 'Also please reply with "FIRST_STEER"');
+      await expect(acceptedSteer(page, "FIRST_STEER")).toBeVisible();
+    } finally {
+      gate.release();
+    }
     const steer = page
       .locator(".message-wrapper:visible", {
         has: page.locator(".user-message:visible:not(.pending)", {

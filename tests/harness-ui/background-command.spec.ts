@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { blockedCommand } from "../lib/blocked-command";
 import {
   test,
   expect,
@@ -24,30 +25,33 @@ import {
 test("background command spinner disappears after command completes", { tag: "@codex-only" }, async ({
   page,
   agentType,
+  backend,
 }) => {
+  const gate = blockedCommand(backend.wsDir, "background-spinner");
+  const spinner = page.locator(".tool-icon-spinner");
 
   await enterSession(page);
+  try {
+    // Codex yields after 500ms while the command is held, the mock LLM responds
+    // with "Done.", and the turn completes.
+    await sendMessage(page, `run background command ${gate.command}`);
 
-  // "run background command sleep 3" triggers exec_command with yield_time_ms: 500.
-  // Codex starts `sleep 3`, yields after 500ms, mock LLM responds with "Done.",
-  // turn completes. ~2.5s later, `sleep 3` finishes and item/completed arrives.
-  await sendMessage(page, "run background command sleep 3");
+    const timeout = responseTimeout(agentType);
 
-  const timeout = responseTimeout(agentType);
+    // Wait for the tool call to appear (commandExecution rendered as tool block).
+    await expect(page.locator(".tool-call")).toBeVisible({ timeout });
 
-  // Wait for the tool call to appear (commandExecution rendered as tool block).
-  await expect(page.locator(".tool-call")).toBeVisible({ timeout });
+    // Wait for the turn to end — the LLM's "Done." text response appears after
+    // processing the yielded tool output.
+    await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
+    await expect(page.locator(".btn-stop:visible")).toHaveCount(0, { timeout });
+    await expect(spinner).toHaveCount(1);
+  } finally {
+    gate.release();
+  }
 
-  // Wait for the turn to end — the LLM's "Done." text response appears after
-  // processing the yielded tool output.
-  await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
-
-  // Wait for the command to finish (sleep 3 = ~3s from start, plus buffer).
-  // If the command is still running after the assistant reply, the spinner
-  // must clear once the late item/completed arrives. If it already finished
-  // before this assertion, the spinner is already absent and this still
-  // confirms the regression stays fixed.
-  await expect(page.locator(".tool-icon-spinner")).not.toBeVisible();
+  // The spinner must clear once the late item/completed arrives.
+  await expect(spinner).not.toBeVisible();
 });
 
 // Regression test: multiple concurrent background commands.
@@ -103,30 +107,38 @@ test("multiple background command spinners all disappear after completion", { ta
 test("late command output appears after turn completes", { tag: "@codex-only" }, async ({
   page,
   agentType,
+  backend,
 }) => {
+  const gate = blockedCommand(backend.wsDir, "late-output");
+  const lateOutput = page.locator(".tool-result", {
+    hasText: "late-output-marker",
+  });
 
   await enterSession(page);
+  try {
+    // yield_time_ms=1 causes near-immediate yield. The command echoes a marker
+    // string once released. The turn completes before the echo runs, so the
+    // output arrives as a late output_delta on a sealed message.
+    await sendMessage(
+      page,
+      `run quick-yield command ${gate.command} && echo late-output-marker`,
+    );
 
-  // yield_time_ms=1 causes near-immediate yield. The shell command sleeps
-  // briefly then echoes a marker string. The turn completes before the echo
-  // runs, so the output arrives as a late output_delta on a sealed message.
-  await sendMessage(
-    page,
-    "run quick-yield command sleep 2 && echo late-output-marker",
-  );
+    const timeout = responseTimeout(agentType);
 
-  const timeout = responseTimeout(agentType);
-
-  // Wait for the tool call to appear and the turn to complete.
-  await expect(page.locator(".tool-call")).toBeVisible({ timeout });
-  await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
+    // Wait for the tool call to appear and the turn to complete.
+    await expect(page.locator(".tool-call")).toBeVisible({ timeout });
+    await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
+    await expect(page.locator(".btn-stop:visible")).toHaveCount(0, { timeout });
+    await expect(lateOutput).toHaveCount(0);
+  } finally {
+    gate.release();
+  }
 
   // The late output should appear in the tool call's output area.
   // This verifies that output_delta events are applied to the sealed content
   // block and rendered by the UI.
-  await expect(
-    page.locator(".tool-result", { hasText: "late-output-marker" }),
-  ).toBeVisible();
+  await expect(lateOutput).toBeVisible();
 });
 
 // Codex only: exercises live background exec sessions and their output

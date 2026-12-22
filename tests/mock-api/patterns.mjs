@@ -32,6 +32,10 @@ export function holdHistoryResume(stream, writeDelta, finish) {
 export const waitForBackgroundCommandsRelease =
   "while [ ! -f /tmp/cydo-test-workspace/background-commands.release ]; do sleep 0.1; done";
 
+// The restart interrupts this command, so no test writes the release file.
+const partialRestartBatchCommand =
+  "run command with timeout 600000 : 'sleep 20' && until test -f /tmp/cydo-test-workspace/partial-restart-batch.release; do sleep 0.1; done && echo second-child-done";
+
 // Match a user text against known patterns and return a structured intent.
 // Returns one of:
 //   { type: "text", text: string }
@@ -718,7 +722,7 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
           },
           {
             task_type: "research",
-            prompt: "run command sleep 20 && echo second-child-done",
+            prompt: partialRestartBatchCommand,
             description: "Slow child",
           },
         ],

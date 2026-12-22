@@ -1,5 +1,6 @@
 import { expect } from "../../web/src/headless/locator";
 import { messageListView } from "../../web/src/headless/render";
+import { blockedCommand } from "../lib/blocked-command";
 import { harnessTest } from "../lib/harness";
 import { endTask } from "../lib/session-lifecycle";
 import {
@@ -15,18 +16,31 @@ harnessTest(
     except: ["codex", "pi", "agy", "opencode"],
     because: "Requires queue-operation history for the mid-turn steer.",
   },
-  async ({ client, agentType }) => {
+  async ({ client, agentType, backend }) => {
+    const gate = blockedCommand(backend.wsDir, "undo-steering", "sleep 5");
     // master undo-steering.spec.ts:15
     // master undo-steering.spec.ts:19
-    const tid = await client.createTask(agentType, "run command sleep 5");
+    const tid = await client.createTask(agentType, gate.prompt);
     const view = await messageListView(client, tid);
-    // master undo-steering.spec.ts:20
-    await expect(
-      view.locator(".tool-call", { hasText: "sleep 5" }),
-    ).toBeVisible();
+    try {
+      // master undo-steering.spec.ts:20
+      await expect(
+        view.locator(".tool-call", { hasText: "sleep 5" }),
+      ).toBeVisible();
+      await gate.waitForStart(client);
 
-    // master undo-steering.spec.ts:26
-    client.sendMessage(tid, 'reply with "steered-reply"');
+      // master undo-steering.spec.ts:26
+      client.sendMessage(tid, 'reply with "steered-reply"');
+      // Claude acknowledges the steer. CyDo queues Copilot's until the turn ends.
+      const accepted = agentType === "copilot" ? 4 : 2;
+      await expect(
+        view.locator(`.message.user-message.ack-${accepted}`, {
+          hasText: "steered-reply",
+        }),
+      ).toBeVisible();
+    } finally {
+      gate.release();
+    }
     // master undo-steering.spec.ts:31
     await expect(
       view.locator(".message.user-message:not(.pending)", {

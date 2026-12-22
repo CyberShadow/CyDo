@@ -89,6 +89,16 @@ async function submitMessage(
   await sendBtn.click();
 }
 
+/** The user row of a steer the agent has accepted, whether or not it has read it yet. */
+export function acceptedSteer(scope: Page | Locator, text: string) {
+  return scope
+    .locator(
+      ".user-message.ack-2:visible, .user-message:visible:not(.pending)",
+      { hasText: text },
+    )
+    .last();
+}
+
 /** Open the message's undo menu and wait for the preview to populate its items. */
 export async function openUndoMenu(message: Locator): Promise<Locator> {
   await message.hover();

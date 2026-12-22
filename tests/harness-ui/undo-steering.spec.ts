@@ -1,9 +1,12 @@
+import { existsSync } from "node:fs";
+import { blockedCommand } from "../lib/blocked-command";
 import {
   test,
   expect,
   enterSession,
   sendMessage,
   steerMessage,
+  acceptedSteer,
   killSession,
   openUndoMenu,
   chooseUndo,
@@ -11,20 +14,27 @@ import {
 
 // Claude only: undo must remove Claude's JSONL queue-operation records
 // from steering history (1e61bd05).
-test("undo removes preceding queue-operation lines from steering message", { tag: "@claude-only" }, async ({ page, agentType }) => {
+test("undo removes preceding queue-operation lines from steering message", { tag: "@claude-only" }, async ({ page, agentType, backend }) => {
+  const gate = blockedCommand(backend.wsDir, "undo-steering", "sleep 5");
 
   await enterSession(page);
 
-  // 1. Send a message that triggers a long-running command (sleep 5).
-  //    This keeps the agent busy so we can send a steering message.
-  await sendMessage(page, "run command sleep 5");
-  await expect(
-    page.locator(".tool-call", { hasText: "sleep 5" }),
-  ).toBeVisible();
+  try {
+    // 1. Send a message that triggers a command held until the steer is accepted.
+    //    This keeps the agent busy so we can send a steering message.
+    await sendMessage(page, gate.prompt);
+    await expect(
+      page.locator(".tool-call", { hasText: "sleep 5" }),
+    ).toBeVisible();
+    await expect.poll(() => existsSync(gate.started)).toBe(true);
 
-  // 2. While the agent is busy, send a steering message.
-  //    This creates queue-operation enqueue/dequeue in the JSONL.
-  await steerMessage(page, 'reply with "steered-reply"');
+    // 2. While the agent is busy, send a steering message.
+    //    This creates queue-operation enqueue/dequeue in the JSONL.
+    await steerMessage(page, 'reply with "steered-reply"');
+    await expect(acceptedSteer(page, "steered-reply")).toBeVisible();
+  } finally {
+    gate.release();
+  }
 
   // 3. Wait for the steering message to be confirmed (non-pending user echo visible).
   //    This happens after queue-operation dequeue — the tool finished and Claude

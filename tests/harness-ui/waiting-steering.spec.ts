@@ -20,7 +20,7 @@ test(
     try {
       await expectWaitingAfterSteering(
         { page, agentType },
-        `call task research run command until test -f '${releasePath}'; do sleep 0.1; done`,
+        `call task research run command with timeout 600000 until test -f '${releasePath}'; do sleep 0.1; done`,
         1,
         null,
         () => () => writeFileSync(releasePath, ""),

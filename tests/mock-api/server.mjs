@@ -884,40 +884,6 @@ function oaiStreamShellCallResponse(res, command) {
   oaiStreamFunctionCallResponse(res, "exec_command", { cmd: command });
 }
 
-function oaiStreamShellCallResponseDelayed(res, command, delayMs) {
-  const respId = nextRespId();
-  const callId = nextCallId();
-  oaiSseEvent(res, "response.created", {
-    type: "response.created",
-    response: { id: respId },
-  });
-  oaiSseEvent(res, "response.output_item.done", {
-    type: "response.output_item.done",
-    item: {
-      type: "function_call",
-      call_id: callId,
-      name: "exec_command",
-      arguments: JSON.stringify({ cmd: command }),
-    },
-  });
-  setTimeout(() => {
-    oaiSseEvent(res, "response.completed", {
-      type: "response.completed",
-      response: {
-        id: respId,
-        usage: {
-          input_tokens: 10,
-          input_tokens_details: null,
-          output_tokens: 20,
-          output_tokens_details: null,
-          total_tokens: 30,
-        },
-      },
-    });
-    res.end();
-  }, delayMs);
-}
-
 function oaiStreamFunctionCallResponse(
   res,
   name,
@@ -1686,7 +1652,8 @@ function handleResponses(req, res) {
           tasks: [
             {
               task_type: "research",
-              prompt: "run command sleep 20 && echo waiting-child-done",
+              prompt:
+                "run command with timeout 600000 until test -f /tmp/cydo-test-workspace/waiting-background-resume-child.release; do sleep 0.1; done && echo waiting-child-done",
               description: "Slow child",
             },
           ],
@@ -1791,14 +1758,7 @@ function handleResponses(req, res) {
         yield_time_ms: intent.timeout,
       });
     } else if (intent.type === "shell") {
-      if (!intent.waitForExit && intent.command.match(/sleep\s+\d+/)) {
-        // Simulate blocking execution: send output_item.done immediately but
-        // delay response.completed by 5s so turnInProgress stays true while
-        // the test sends a second message.
-        oaiStreamShellCallResponseDelayed(res, intent.command, 5000);
-      } else {
-        oaiStreamShellCallResponse(res, intent.command);
-      }
+      oaiStreamShellCallResponse(res, intent.command);
     } else if (intent.type === "multi_tool_call") {
       // For the OpenAI/Codex protocol, only send the first tool call.
       // Codex doesn't support MCP + shell calls in parallel, and the

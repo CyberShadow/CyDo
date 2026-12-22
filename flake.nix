@@ -483,6 +483,16 @@
         "harness/opencode-driver.test.ts" = [ "opencode-admission-relay.mjs" ];
         "harness-ui/copilot-rotated-history.spec.ts" = [ "lib/copilotRotatedSession.ts" ];
         "harness-ui/outbox.spec.ts" = [ "lib/blocked-command.ts" "lib/outbox-requests.ts" ];
+        "harness-ui/undo-codex-alive.spec.ts" = [ "lib/blocked-command.ts" ];
+        "harness-ui/undo-steering.spec.ts" = [ "lib/blocked-command.ts" ];
+        "harness-ui/claude-steering-boundary.spec.ts" = [ "lib/blocked-command.ts" ];
+        "harness-ui/claude-unsend.spec.ts" = [ "lib/blocked-command.ts" ];
+        "harness-ui/undo-repeat-draft.spec.ts" = [ "lib/blocked-command.ts" ];
+        "harness-ui/continuation.spec.ts" = [ "lib/blocked-command.ts" ];
+        "harness-ui/session-ending.spec.ts" = [ "lib/blocked-command.ts" ];
+        "harness-ui/background-command.spec.ts" = [ "lib/blocked-command.ts" ];
+        "harness-ui/claude-user-message-replay.spec.ts" = [ "lib/blocked-command.ts" ];
+        "harness-ui/codex-waiting-timeout-resume.spec.ts" = [ "lib/blocked-command.ts" ];
         "ui/optimistic-message.spec.ts" = [ "lib/outbox-requests.ts" ];
         "harness-ui/resume.spec.ts" = [ "codex-steer-relay.mjs" "lib/outbox-requests.ts" ];
         "harness-ui/heic-photo.spec.ts" = [ "data/colors.heic" ];

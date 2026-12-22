@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { taskView } from "../../web/src/headless/render";
+import { blockedCommand } from "../lib/blocked-command";
 import { harnessTest } from "../lib/harness";
 import { endTask } from "../lib/session-lifecycle";
 
@@ -10,9 +11,10 @@ harnessTest(
     only: ["copilot"],
     because: "Checks Copilot's native abort and run closure.",
   },
-  async ({ client, agentType }) => {
-    const command = "sleep 30 && echo copilot-tool-replay";
-    const tid = await client.createTask(agentType, `run command ${command}`);
+  async ({ client, agentType, backend }) => {
+    const gate = blockedCommand(backend.wsDir, "copilot-tool-replay");
+    const { command } = gate;
+    const tid = await client.createTask(agentType, gate.prompt);
     const tool = (await taskView(client, tid)).locator(".tool-call", {
       hasText: command,
     });
@@ -23,6 +25,7 @@ harnessTest(
       "Bash starts running",
       async () => (await running.count()) === 1
     );
+    await gate.waitForStart(client);
     const started = await client.waitForOne("Bash item start", () =>
       client.frames.flatMap((frame) =>
         "event" in frame &&

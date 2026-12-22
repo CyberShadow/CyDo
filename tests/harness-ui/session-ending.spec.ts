@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TaskMessage } from "../../web/src/protocol";
 import { readBackendLog } from "../lib/backend";
+import { blockedCommand } from "../lib/blocked-command";
 import {
   activeStatusBand,
   test,
@@ -183,7 +184,9 @@ test("End stays held while an idle task waits for a subtask result", async ({
 // Copilot excluded: Copilot did not support the background-command fixture
 // when introduced (26ce19f2).
 // Pi does not support background commands.
-test("background command output re-enters processing state", { tag: ["@no-copilot", "@no-pi"] }, async ({
+// Codex and Antigravity excluded: neither agent re-enters processing when the
+// background command exits.
+test("background command output re-enters processing state", { tag: ["@no-copilot", "@no-pi", "@no-codex", "@no-agy"] }, async ({
   page,
   agentType,
   backend,
@@ -213,48 +216,25 @@ test("background command output re-enters processing state", { tag: ["@no-copilo
   await enterSession(page);
 
   const timeout = responseTimeout(agentType);
-  if (agentType === "opencode") {
-    // CyDo submits a reminder while the shell is running. Observe that turn
+  const gate = blockedCommand(backend.wsDir, "session-ending-background");
+  try {
+    // The turn completes while the command keeps running in the background.
+    await sendMessage(
+      page,
+      `run command with timeout 1000 ${gate.command}; printf 'bg-done\\n'`,
+    );
+    // CyDo submits a reminder while the command is running. Observe that turn
     // ending with the command held, then measure the native completion wake.
-    const release = join(backend.wsDir, "session-ending-background.release");
-    try {
-      await sendMessage(
-        page,
-        `run command with timeout 1000 while [ ! -f '${release}' ]; do sleep 0.05; done; printf 'bg-done\\n'`,
-      );
-      await expect(assistantText(page, "Done.")).toHaveCount(2, { timeout });
-      await expect.poll(() => processingTransitions.slice(-3)).toEqual([false, true, false]);
-      const beforeRelease = processingTransitions.length;
-      writeFileSync(release, "");
+    await expect(assistantText(page, "Done.")).toHaveCount(2, { timeout });
+    await expect.poll(() => processingTransitions.slice(-3)).toEqual([false, true, false]);
+    const beforeRelease = processingTransitions.length;
+    gate.release();
+    if (agentType === "opencode")
       await expect(assistantText(page, "Background command finished: bg-done")).toBeVisible({ timeout });
-      await expect.poll(() => processingTransitions.slice(beforeRelease)).toEqual([true, false]);
-    } finally {
-      writeFileSync(release, "");
-    }
-    return;
+    await expect.poll(() => processingTransitions.slice(beforeRelease)).toEqual([true, false]);
+  } finally {
+    gate.release();
   }
-
-  // Use a background command with quick yield - the turn completes fast,
-  // then the command continues running in the background.
-  const cmd =
-    agentType === "codex"
-      ? "run background command sleep 3"
-      : "run command with timeout 1000 sleep 5";
-  await sendMessage(page, cmd);
-
-  // Wait for the turn to complete — "Done." text appears
-  await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
-
-  // After the first turn ends (isProcessing goes false), the background command
-  // eventually completes and triggers a new turn — isProcessing goes true again.
-  // Assert that the transitions array contains a false→true re-entry after the
-  // initial true→false turn-end, i.e. at least one true after a false.
-  await expect(async () => {
-    const falseIdx = processingTransitions.indexOf(false);
-    expect(falseIdx).toBeGreaterThanOrEqual(0); // turn completed
-    const reentry = processingTransitions.slice(falseIdx + 1).includes(true);
-    expect(reentry).toBe(true); // re-entered processing
-  }).toPass();
 });
 
 // Copilot keeps its SDK route alive while the current turn finishes.
@@ -263,14 +243,16 @@ test("Kill stays enabled while Copilot is ending", { tag: "@copilot-only" }, asy
   agentType,
   backend,
 }) => {
-  await enterSession(page);
-  await sendMessage(page, "run command sleep 5");
-  await expect(page.locator(".tool-call")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-
+  const gate = blockedCommand(backend.wsDir, "copilot-ending");
   const stopped: number[] = [];
+  await enterSession(page);
   try {
+    await sendMessage(page, gate.prompt);
+    await expect(page.locator(".tool-call")).toBeVisible({
+      timeout: responseTimeout(agentType),
+    });
+    await expect.poll(() => existsSync(gate.started)).toBe(true);
+
     // Hold the real SDK process so it cannot consume EOF before the UI assertion.
     stopCopilotChildren(backend.pid, stopped);
     expect(stopped.length).toBeGreaterThan(0);
@@ -282,6 +264,7 @@ test("Kill stays enabled while Copilot is ending", { tag: "@copilot-only" }, asy
     await expect(kill).toBeVisible();
     await expect(kill).toBeEnabled();
   } finally {
+    gate.release();
     resumeCopilotChildren(stopped);
   }
   await expect(page.locator(".btn-banner-archive")).toBeVisible();

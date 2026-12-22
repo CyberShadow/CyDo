@@ -3,6 +3,8 @@ import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 
 const fifoPath = "/tmp/cydo-test-workspace/waiting-background-resume.fifo";
+const childRelease =
+  "/tmp/cydo-test-workspace/waiting-background-resume-child.release";
 
 type ParentEvent =
   | { kind: "status"; status: string; isProcessing: boolean }
@@ -29,6 +31,7 @@ test(
   { tag: "@codex-only" },
   async ({ page }) => {
     rmSync(fifoPath, { force: true });
+    rmSync(childRelease, { force: true });
     try {
       const events: ParentEvent[] = [];
       page.on("websocket", (ws) => {
@@ -124,6 +127,7 @@ test(
       await expect(
         page.locator('.sidebar-item[data-tid="1"] .task-type-icon.waiting'),
       ).toBeVisible();
+      writeFileSync(childRelease, "");
 
       await expect
         .poll(
@@ -196,6 +200,7 @@ test(
       ).toBeVisible();
     } finally {
       rmSync(fifoPath, { force: true });
+      rmSync(childRelease, { force: true });
     }
   },
 );

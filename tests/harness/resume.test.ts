@@ -845,9 +845,10 @@ harnessTest(
       "Codex loses the interrupted Task tool call and Copilot merges assistant messages",
   },
   async ({ client, agentType, backend }) => {
+    const command = blockedCommand(backend.wsDir, "batch-restart", "sleep 20");
     const parent = await client.createTask(
       agentType,
-      "call 2 tasks research run command sleep 20",
+      `call 2 tasks research ${command.prompt}`,
     );
     // master resume.spec.ts:633
     await expect(
@@ -1224,9 +1225,10 @@ harnessTest(
       "Only the Anthropic mock finds the original prompt canary on the resume turn",
   },
   async ({ client, agentType, backend }) => {
+    const command = blockedCommand(backend.wsDir, "respawn-restart", "sleep 20");
     const parent = await client.createTask(
       agentType,
-      "RESPAWN-AFTER-RESUME call 2 tasks research run command sleep 20",
+      `RESPAWN-AFTER-RESUME call 2 tasks research ${command.prompt}`,
     );
     // master resume.spec.ts:987
     await expect(

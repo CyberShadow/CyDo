@@ -1,4 +1,5 @@
 import { test, expect, enterSession, sendMessage } from "./fixtures";
+import { blockedCommand } from "../lib/blocked-command";
 import type { AgnosticEvent, TaskEventEnvelope, TaskCatalogRow, TaskUpdatedMessage } from "../../web/src/protocol";
 
 type Event =
@@ -31,7 +32,9 @@ test.use({
 test(
   "direct Task timeout reactivates its waiting parent on assistant work",
   { tag: "@codex-only" },
-  async ({ page }) => {
+  async ({ page, backend }) => {
+    // The child outlasts the parent's MCP timeout and its resumed work.
+    const gate = blockedCommand(backend.wsDir, "waiting-child");
     const events: Event[] = [];
     page.on("websocket", (ws) => {
       ws.on("framereceived", (frame) => {
@@ -56,40 +59,41 @@ test(
 
     await enterSession(page);
     const start = events.length;
-    await sendMessage(
-      page,
-      "call task research run command sleep 20 && echo waiting-child-done",
-    );
+    try {
+      await sendMessage(page, `call task research ${gate.prompt}`);
 
-    await expect
-      .poll(
-        () =>
-          events
-            .slice(start)
-            .some(
+      await expect
+        .poll(
+          () =>
+            events
+              .slice(start)
+              .some(
+                (event) => event.kind === "status" && event.status === "waiting",
+              ),
+        )
+        .toBe(true);
+
+      await expect
+        .poll(
+          () => {
+            const observed = events.slice(start);
+            const waitingIndex = observed.findIndex(
               (event) => event.kind === "status" && event.status === "waiting",
-            ),
-      )
-      .toBe(true);
-
-    await expect
-      .poll(
-        () => {
-          const observed = events.slice(start);
-          const waitingIndex = observed.findIndex(
-            (event) => event.kind === "status" && event.status === "waiting",
-          );
-          return observed
-            .slice(waitingIndex + 1)
-            .filter(
-              (event) =>
-                event.kind === "status" &&
-                event.status === "active" &&
-                event.isProcessing,
-            ).length;
-        },
-      )
-      .toBe(1);
+            );
+            return observed
+              .slice(waitingIndex + 1)
+              .filter(
+                (event) =>
+                  event.kind === "status" &&
+                  event.status === "active" &&
+                  event.isProcessing,
+              ).length;
+          },
+        )
+        .toBe(1);
+    } finally {
+      gate.release();
+    }
 
     const observed = events.slice(start);
     const waitingIndex = observed.findIndex(

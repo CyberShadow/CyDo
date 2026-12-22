@@ -101,7 +101,7 @@ test -f "${release}"
 
       // Keep the replacement turn open until the registration assertions finish.
       const command = `while [ ! -f '${replacementRelease}' ]; do sleep 0.1; done`;
-      client.sendMessage(tid, `run command ${command}`);
+      client.sendMessage(tid, `run command with timeout 600000 ${command}`);
       const [replacementTool] = await client.waitFor(
         "replacement shell command is running",
         () =>

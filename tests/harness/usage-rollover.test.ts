@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
+import { blockedCommand } from "../lib/blocked-command";
 import { writeTestConfig } from "../lib/config";
 import { harnessTest } from "../lib/harness";
 import {
@@ -155,25 +156,31 @@ agents: {${agentType}: {driver: ${agentType}}}
     }
 
     // Keep the first turn open so a turn-end poll cannot satisfy the test.
-    const tid = await client.createTask(agentType, "run command sleep 5");
-    const first = await client.waitFor(
-      "startup poll or first turn result",
-      () =>
-        client.frames.find(
-          (frame) =>
-            ("type" in frame &&
-              frame.type === "agent_usage" &&
-              frame.rows.some(
-                (window) =>
-                  window.id === rowId &&
-                  window.models === undefined &&
-                  window.measure.utilization === 37,
-              )) ||
-            ("event" in frame &&
-              frame.tid === tid &&
-              frame.event.type === "turn/result"),
-        ),
-    );
+    const gate = blockedCommand(backend.wsDir, "startup-usage-poll");
+    const tid = await client.createTask(agentType, gate.prompt);
+    let first;
+    try {
+      first = await client.waitFor(
+        "startup poll or first turn result",
+        () =>
+          client.frames.find(
+            (frame) =>
+              ("type" in frame &&
+                frame.type === "agent_usage" &&
+                frame.rows.some(
+                  (window) =>
+                    window.id === rowId &&
+                    window.models === undefined &&
+                    window.measure.utilization === 37,
+                )) ||
+              ("event" in frame &&
+                frame.tid === tid &&
+                frame.event.type === "turn/result"),
+          ),
+      );
+    } finally {
+      gate.release();
+    }
     assert.ok(
       "type" in first && first.type === "agent_usage",
       "Expected polled usage before the first turn result",

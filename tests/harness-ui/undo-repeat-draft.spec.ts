@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { blockedCommand } from "../lib/blocked-command";
 import {
   test,
   expect,
@@ -55,7 +57,8 @@ test(
 test(
   "Claude exit recovers a queued repeat of an earlier confirmed prompt",
   { tag: "@claude-only" },
-  async ({ page, agentType }) => {
+  async ({ page, agentType, backend }) => {
+    const gate = blockedCommand(backend.wsDir, "repeat-exit", "sleep 15");
     const timeout = responseTimeout(agentType);
     const prompt = 'Please reply with "repeat-exit-probe"';
     const confirmed = page.locator(".user-message:not(.pending)", {
@@ -75,17 +78,22 @@ test(
     await expect(page.locator(".btn-stop:visible")).toHaveCount(0, { timeout });
     await expect(confirmed).toHaveCount(1);
 
-    await sendMessage(page, "run command sleep 15");
-    await expect(
-      page.locator(".tool-call", { hasText: "sleep 15" }),
-    ).toBeVisible({ timeout });
-    await steerMessage(page, prompt);
-    await expect(
-      page.locator(".user-message.ack-2", { hasText: prompt }),
-    ).toBeVisible({ timeout });
-    await killSession(page, agentType);
+    try {
+      await sendMessage(page, gate.prompt);
+      await expect(
+        page.locator(".tool-call", { hasText: "sleep 15" }),
+      ).toBeVisible({ timeout });
+      await expect.poll(() => existsSync(gate.started)).toBe(true);
+      await steerMessage(page, prompt);
+      await expect(
+        page.locator(".user-message.ack-2", { hasText: prompt }),
+      ).toBeVisible({ timeout });
+      await killSession(page, agentType);
 
-    await expect(composer).toHaveValue(prompt, { timeout });
-    await expect(confirmed).toHaveCount(1);
+      await expect(composer).toHaveValue(prompt, { timeout });
+      await expect(confirmed).toHaveCount(1);
+    } finally {
+      gate.release();
+    }
   },
 );

@@ -365,7 +365,7 @@ harnessTest(
         const frames = () => storedFrames(taskWireFrames(client, tid, cursor));
         client.sendMessage(
           tid,
-          `run command while [ ! -f ${foregroundRelease} ]; do sleep 0.1; done`,
+          `run command with timeout 600000 while [ ! -f ${foregroundRelease} ]; do sleep 0.1; done`,
         );
         const tool = await client.waitFor("foreground tool published", () =>
           frames().find(

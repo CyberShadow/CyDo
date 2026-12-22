@@ -1,5 +1,7 @@
+import { existsSync } from "node:fs";
 import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import type { TaskCreatedMessage, TaskCatalogRow, TaskReloadMessage } from "../../web/src/protocol";
+import { blockedCommand } from "../lib/blocked-command";
 import { assertPiContinuationHistory, lookupTaskSession } from "../lib/history";
 import {
   test,
@@ -226,26 +228,32 @@ function assertRepairedContinuationHistory(
 test(
   "unsent steer is either recovered into input box or shown in history after kill",
   { tag: "@no-agy" },
-  async ({ page, agentType }) => {
+  async ({ page, agentType, backend }) => {
+    const gate = blockedCommand(backend.wsDir, "unsent-steer", "sleep 20");
     await enterSession(page);
 
-    await sendMessage(page, "run command sleep 20");
+    try {
+      await sendMessage(page, gate.prompt);
 
-    await expect(
-      page.locator(".tool-call", { hasText: "sleep 20" }),
-    ).toBeVisible();
-
-    await steerMessage(page, "this should be recovered");
-    if (agentType === "opencode") {
       await expect(
-        page.locator(".user-message:not(.pending)", {
-          hasText: "this should be recovered",
-        }),
+        page.locator(".tool-call", { hasText: "sleep 20" }),
       ).toBeVisible();
-    }
+      await expect.poll(() => existsSync(gate.started)).toBe(true);
 
-    await killResumableTask(page, currentTaskTid(page));
-    await expect(page.locator(".btn-banner-resume")).toBeVisible();
+      await steerMessage(page, "this should be recovered");
+      if (agentType === "opencode") {
+        await expect(
+          page.locator(".user-message:not(.pending)", {
+            hasText: "this should be recovered",
+          }),
+        ).toBeVisible();
+      }
+
+      await killResumableTask(page, currentTaskTid(page));
+      await expect(page.locator(".btn-banner-resume")).toBeVisible();
+    } finally {
+      gate.release();
+    }
 
     await page.locator(".btn-banner-resume").click();
     await expect(page.locator(".btn-banner-stop")).toBeVisible();

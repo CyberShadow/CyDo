@@ -13,8 +13,10 @@ export function blockedCommand(
   // Mapped restart cases still display the original command in the tool row.
   const labelCommand = commandLabel ? `: '${commandLabel}' && ` : "";
   // The tool timeout is a backstop. The command exits when released or killed.
+  const command = `${labelCommand}touch '${started}' && until test -f '${release}'; do sleep 0.1; done`;
   return {
-    prompt: `run command with timeout 600000 ${labelCommand}touch '${started}' && until test -f '${release}'; do sleep 0.1; done`,
+    command,
+    prompt: `run command with timeout 600000 ${command}`,
     started,
     releasePath: release,
     waitForStart: (client: HarnessClient) =>
