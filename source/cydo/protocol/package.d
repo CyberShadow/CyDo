@@ -1483,6 +1483,8 @@ For streams, blocks started are capped by abandoned_blocks.from_block_index.
 Zero publishes no live boundary.`)
 	@JSONOptional int api_block_count = -1;
 	@JSONOptional HistoryBoundary history_boundary;
+	@WireSemantics("Marks the stop that ends an Antigravity root turn, whether or not a fork boundary is offered. Undo previews count this stop.")
+	@JSONOptional bool ends_root_turn;
 	@JSONOptional JSONFragment extras;
 }
 

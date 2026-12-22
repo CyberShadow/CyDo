@@ -83,6 +83,47 @@ private string unknownAgyCompoundTool(string child)
 	return "Antigravity produced a compound tool id for unknown subagent " ~ child;
 }
 
+private final class AgyCutTracker
+{
+	private string step_;
+	private bool disabled_;
+	private string systemKeyword_;
+
+	this(string systemKeyword)
+	{
+		systemKeyword_ = systemKeyword;
+	}
+
+	void record(string step)
+	{
+		if (!disabled_ && step.length > 0)
+			step_ = step;
+	}
+
+	void clear() { step_ = null; }
+
+	void disable()
+	{
+		clear();
+		disabled_ = true;
+	}
+
+	HistoryBoundary takeUserBoundary(string text, bool steering = false)
+	{
+		scope (exit) clear();
+		if (step_.length > 0 && !steering && !isSystemFramed(systemKeyword_, text))
+			return HistoryBoundary("before:" ~ step_, HistoryBoundaryKind.user);
+		return HistoryBoundary.init;
+	}
+
+	HistoryBoundary turnBoundary() const
+	{
+		if (step_.length > 0)
+			return HistoryBoundary("through:" ~ step_, HistoryBoundaryKind.agent_turn);
+		return HistoryBoundary.init;
+	}
+}
+
 /// Translates ACP `session/update` notifications into CyDo `TranslatedEvent`s
 /// for both live turns and `session/load` replay.
 ///
@@ -125,12 +166,14 @@ package(cydo.agent) final class AgyUpdateTranslator
 	private bool replayMode_;
 	private bool replayHasAssistantOutput_;
 	private string turnResultText_;
+	private AgyCutTracker cuts_;
 
-	this(bool replayMode = false, string initialModel = null, string initialEffort = null)
+	this(bool replayMode = false, string initialModel = null, string initialEffort = null, AgyCutTracker cuts = null)
 	{
 		replayMode_ = replayMode;
 		model_ = initialModel;
 		effort_ = initialEffort;
+		cuts_ = cuts;
 	}
 
 	@property string model() const { return model_; }
@@ -196,7 +239,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 		return [TranslatedEvent(toJson(ev), rawJson, AbsTime.init, 0)];
 	}
 
-	private TranslatedEvent[] closeRow(string rawJson = null, UsageInfo usage = UsageInfo.init)
+	private TranslatedEvent[] closeRow(string rawJson = null, UsageInfo usage = UsageInfo.init,
+		HistoryBoundary historyBoundary = HistoryBoundary.init, bool endsRootTurn = false)
 	{
 		auto out_ = closeActiveStreamItem();
 		if (rowOpen_)
@@ -204,6 +248,9 @@ package(cydo.agent) final class AgyUpdateTranslator
 			TurnStopEvent stopEv;
 			stopEv.model = model_;
 			stopEv.usage = usage;
+			stopEv.history_boundary = historyBoundary;
+			stopEv.ends_root_turn = endsRootTurn;
+			stopEv.uuid = historyBoundary.anchor;
 			out_ ~= TranslatedEvent(toJson(stopEv), rawJson, AbsTime.init, 0);
 		}
 		rowOpen_ = false;
@@ -218,6 +265,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 		auto item = upd.contentItem();
 		if (item.text.length == 0)
 			return null;
+		if (cuts_ !is null)
+			cuts_.record(upd.messageId);
 		TranslatedEvent[] out_;
 		const bool boundary = upd.messageId.length > 0
 			? (rowOpen_ && rowStep_ != upd.messageId)
@@ -294,7 +343,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 	/// Leaves openTools_ intact because terminal updates can arrive in a later turn.
 	TranslatedEvent[] flushOpenItems(UsageInfo usage = UsageInfo.init, string stopRaw = null)
 	{
-		auto out_ = closeRow(stopRaw, usage);
+		auto out_ = closeRow(stopRaw, usage, cuts_ is null ? HistoryBoundary.init : cuts_.turnBoundary(),
+			endsRootTurn: cuts_ !is null);
 		if (replayMode_ && replayHasAssistantOutput_)
 		{
 			replayHasAssistantOutput_ = false;
@@ -328,6 +378,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 	TranslatedEvent[] userMessage(const ref AcpSessionUpdate upd, string rawJson)
 	{
 		auto item = upd.contentItem();
+		auto historyBoundary = cuts_ is null ? HistoryBoundary.init : cuts_.takeUserBoundary(item.text);
 		if (item.type == "text" && item.text.length > 0)
 		{
 			ItemStartedEvent ev;
@@ -336,6 +387,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 			ev.text = item.text;
 			ev.content = [ContentBlock("text", item.text)];
 			ev.is_replay = replayMode_;
+			ev.history_boundary = historyBoundary;
+			ev.uuid = historyBoundary.anchor;
 			return [TranslatedEvent(toJson(ev), rawJson, AbsTime.init, 0)];
 		}
 		if (item.type == "image" && item.data.length > 0)
@@ -346,6 +399,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 			ev.content = [ContentBlock("image", null, null, null, JSONFragment.init,
 				item.data, item.mimeType)];
 			ev.is_replay = replayMode_;
+			ev.history_boundary = historyBoundary;
+			ev.uuid = historyBoundary.anchor;
 			return [TranslatedEvent(toJson(ev), rawJson, AbsTime.init, 0)];
 		}
 		return null;
@@ -369,7 +424,10 @@ package(cydo.agent) final class AgyUpdateTranslator
 		switch (upd.sessionUpdate)
 		{
 		case "user_message_chunk":
-			return flushOpenItems() ~ userMessage(upd, rawJson);
+		{
+			auto prior = flushOpenItems();
+			return prior ~ userMessage(upd, rawJson);
+		}
 
 		case "agent_message_chunk":
 			return translateStreamChunk("text", "text_delta", upd, rawJson, true);
@@ -405,6 +463,9 @@ package(cydo.agent) final class AgyUpdateTranslator
 				decomposeToolName(upd.name, name, toolServer, toolSource, "_");
 				inputFrag = rawInput;
 			}
+
+			if (cuts_ !is null && upd.name == "invoke_subagent")
+				cuts_.disable();
 
 			ItemStartedEvent ev;
 			ev.item_id = callId;
@@ -999,6 +1060,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	{
 		QueuedPrompt prompt;
 		AcpSentRequest sent;
+		bool steered;
 	}
 
 	private PromptRequest owner_, steer_;
@@ -1013,6 +1075,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private ProcessLaunch launch_;
 	private string workDir_;
 	private SessionConfig config_;
+	private AgyCutTracker cuts_;
 	private AgyUpdateTranslator translator_;
 	private ModelSpec freshDefault_;
 	private AgyUpdateTranslator replayTranslator_;
@@ -1049,7 +1112,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private ToolCallRuling delegate(ToolPermissionRequest) preToolUseHandler_;
 	private void delegate()[string] pendingPermissions_;
 
-	private this(int tid, string resumeSessionId, ProcessLaunch launch, SessionConfig config,
+	private this(int tid, string resumeSessionId, ProcessLaunch launch, SessionConfig config, string systemKeyword,
 		AcpProcess delegate(AcpWorkerHandler) spawnWorker)
 	{
 		tid_ = tid;
@@ -1057,10 +1120,11 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		launch_ = launch;
 		workDir_ = launch.workDir;
 		config_ = config;
-		translator_ = new AgyUpdateTranslator(false, config.model, config.effort);
+		cuts_ = new AgyCutTracker(systemKeyword);
+		translator_ = new AgyUpdateTranslator(false, config.model, config.effort, cuts_);
 		output_ = new SessionOutput;
 		// agy 1.5.31 native replay emits a single failed tool_call with full output, so no cancel-pair tracking is needed.
-		replayTranslator_ = new AgyUpdateTranslator(replayMode: true);
+		replayTranslator_ = new AgyUpdateTranslator(replayMode: true, cuts: cuts_);
 		onNextTick(socketManager, { async({ startSession(spawnWorker); }).ignoreResult(); });
 	}
 
@@ -1556,6 +1620,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		userEv.content = cast(ContentBlock[]) prompt.content;
 		userEv.correlation_id = prompt.correlationId;
 		userEv.is_steering = steering;
+		userEv.history_boundary = cuts_.takeUserBoundary(userEv.text, steering);
+		userEv.uuid = userEv.history_boundary.anchor;
 		auto echo = TranslatedEvent(toJson(userEv), raw, AbsTime.init, 0);
 		if (resumeSessionId_.length == 0)
 		{
@@ -1610,6 +1676,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		{
 		case AgyPromptVerdict.handoff:
 			owner_ = steer_;
+			owner_.steered = true;
 			steer_ = null;
 			publishPromptEcho(owner_, reply.raw);
 			break;
@@ -1626,6 +1693,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		}
 		if (outcome.settled)
 		{
+			if (owner_.steered && (failure !is null || decoded.get.stopReason == "cancelled"))
+				cuts_.clear();
 			owner_ = null;
 			turnFailure_ = null;
 			completePrompt(failure, decoded, rawResponse, reply.kind == AcpReply.Kind.lost);
@@ -2471,12 +2540,13 @@ private final class AgyHistoryLoadHandler : AgyPassiveSessionHandler
 	private string profileRoot;
 	private string ownerRoot;
 
-	this(string profileRoot, string ownerRoot)
+	this(string profileRoot, string ownerRoot, string systemKeyword)
 	{
 		this.profileRoot = profileRoot;
 		this.ownerRoot = ownerRoot;
 		// agy 1.5.31 native replay emits a single failed tool_call with full output, so no cancel-pair tracking is needed.
-		translator = new AgyUpdateTranslator(replayMode: true);
+		translator = new AgyUpdateTranslator(replayMode: true,
+			cuts: ownerRoot.length > 0 ? new AgyCutTracker(systemKeyword) : null);
 	}
 
 	override void handleSessionUpdate(const ref AcpSessionUpdate update, string raw)
@@ -2635,7 +2705,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
-		return new AgySession(tid, resumeSessionId, launch, config, (AcpWorkerHandler handler) {
+		return new AgySession(tid, resumeSessionId, launch, config, systemKeyword_, (AcpWorkerHandler handler) {
 			version (unittest)
 				if (spawnWorkerForTest_ !is null)
 					return spawnWorkerForTest_(handler);
@@ -2971,7 +3041,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 					return DriverHistory(missingResource: true);
 				opening = readAgyOpeningPrompt(profileRoot, target.id, parent);
 			}
-			auto sink = new AgyHistoryLoadHandler(profileRoot, isChild ? null : sessionId);
+			auto sink = new AgyHistoryLoadHandler(profileRoot, isChild ? null : sessionId, systemKeyword_);
 			sink.releaseWorker = release;
 			version (unittest)
 				if (spawnWorkerForTest_ !is null)
@@ -4615,6 +4685,343 @@ version (unittest) private void assertAgyEcho(TranslatedEvent event, string text
 	auto row = translatedEventAs!ItemStartedEvent(event.translated);
 	assert(row.text == text && row.correlation_id == text && row.is_steering == steering);
 	assert(event.raw == raw);
+}
+
+version (unittest)
+{
+	// ACP 1.5.31 update shapes from the fork probes (planner tasks 71442 and 71420).
+	// Live and session/load carry the same messageId on assistant chunks.
+	private string agyBoundaryChunk(string kind, string text, string step = null)
+	{
+		auto id = step.length ? `,"messageId":` ~ toJson(step) : "";
+		return format(`{"sessionUpdate":"%s_message_chunk","content":{"type":"text","text":%s}%s}`,
+			kind, toJson(text), id);
+	}
+
+	private void agyBoundaryUpdate(FakeAcpConnection peer, string sessionId, string update)
+	{
+		peer.feed(format(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%s,"update":%s}}`,
+			toJson(sessionId), update));
+		socketManager.loop();
+	}
+
+	private string[] agyBoundaryRows(TranslatedEvent[] events)
+	{
+		string[] rows;
+		foreach (event; events)
+		{
+			auto head = translatedEventHead(event.translated);
+			if (head.type == "item/started")
+			{
+				auto row = translatedEventAs!ItemStartedEvent(event.translated);
+				if (row.item_type != "user_message")
+					continue;
+				assert(row.uuid == row.history_boundary.anchor);
+				if (row.uuid.length)
+					assert(row.history_boundary.kind == HistoryBoundaryKind.user);
+				rows ~= "user " ~ row.uuid;
+			}
+			else if (head.type == "turn/stop")
+			{
+				auto row = translatedEventAs!TurnStopEvent(event.translated);
+				assert(row.uuid == row.history_boundary.anchor);
+				if (row.uuid.length)
+					assert(row.history_boundary.kind == HistoryBoundaryKind.agent_turn);
+				rows ~= (row.ends_root_turn ? "root stop " : "stop ") ~ row.uuid;
+			}
+		}
+		return rows;
+	}
+
+	private DriverHistory agyBoundaryHistory(AgyLifecycleFixture f, bool cold, string[] updates = null)
+	{
+		DriverHistory history;
+		bool resolved;
+		f.read(() => cold ? null : f.session).then((DriverHistory h) {
+			history = h;
+			resolved = true;
+		}, (Exception e) { assert(false, e.msg); }).ignoreResult();
+		socketManager.loop();
+		if (cold)
+		{
+			assert(f.methods(f.historyConn) == ["session/load"]);
+			foreach (update; updates)
+				agyBoundaryUpdate(f.historyConn, "R", update);
+			f.reply("{}", f.historyConn);
+		}
+		assert(resolved);
+		return history;
+	}
+
+	private final class AgyBoundaryFixture
+	{
+		AgyLifecycleFixture f;
+		string[] replay;
+
+		this(AgyLifecycleFixture fixture)
+		{
+			f = fixture;
+			bindAgy(f);
+		}
+
+		void prompt(string text)
+		{
+			sendAgy(f, text).ignoreResult();
+			socketManager.loop();
+			replay ~= agyBoundaryChunk("user", text);
+		}
+
+		void update(string live, string cold = null)
+		{
+			agyBoundaryUpdate(f.conn, "X", live);
+			replay ~= cold is null ? live : cold;
+		}
+
+		void assistant(string text, string step)
+		{
+			update(agyBoundaryChunk("agent", text, step));
+		}
+
+		void cancel()
+		{
+			f.session.interrupt();
+			assert(f.methods[$ - 1] == "session/cancel");
+			f.reply(agyCancelled);
+		}
+
+		void check(string[] live, string[] cold = null)
+		{
+			assert(agyBoundaryRows(f.events) == live, toJson(agyBoundaryRows(f.events)));
+			auto fresh = agyBoundaryHistory(f, false);
+			assert(agyBoundaryRows(fresh.events) == live, toJson(agyBoundaryRows(fresh.events)));
+			f.session.end(EndMode.finishTurn);
+			f.finish();
+			auto loaded = agyBoundaryHistory(f, true, replay);
+			assert(agyBoundaryRows(loaded.events) == (cold is null ? live : cold),
+				toJson(agyBoundaryRows(loaded.events)));
+		}
+	}
+}
+
+@("Antigravity boundaries agree on ordinary turns and mark only the terminal pass")
+unittest
+{
+	auto dir = TestDir("agy-boundary-passes");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	auto stream = new AgyBoundaryFixture(f);
+	stream.prompt(`reply with "A"`);
+	stream.assistant("A", "step-1");
+	f.reply(agyEndTurn);
+	stream.prompt(`reply with "B"`);
+	stream.assistant("B", "step-3");
+	f.reply(agyEndTurn);
+	stream.prompt("probe multiple passes");
+	stream.update(`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"FIRST-THOUGHT"},"messageId":"step-5"}`);
+	enum tool = `"toolCallId":"call_mock_00001","name":"call_mcp_tool","rawInput":{"Arguments":{},"ServerName":"probe","ToolName":"block"}`;
+	enum completed = tool ~ `,"status":"completed","rawOutput":"probe tool result marker"}`;
+	stream.update(`{"sessionUpdate":"tool_call",` ~ tool ~ `,"status":"in_progress"}`,
+		`{"sessionUpdate":"tool_call",` ~ completed);
+	agyBoundaryUpdate(f.conn, "X", `{"sessionUpdate":"tool_call_update",` ~ completed);
+	stream.assistant("Done.", "step-7");
+	f.reply(agyEndTurn);
+	stream.check(["user ", "root stop through:step-1", "user before:step-1", "root stop through:step-3",
+		"user before:step-3", "stop ", "root stop through:step-7"]);
+}
+
+@("Antigravity thought output defines a boundary before a tool")
+unittest
+{
+	auto dir = TestDir("agy-boundary-thought");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	auto stream = new AgyBoundaryFixture(f);
+	stream.prompt("probe thought then tool");
+	stream.update(`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"PARTIAL-THOUGHT "},"messageId":"step-1"}`);
+	stream.update(`{"sessionUpdate":"tool_call","toolCallId":"command","name":"run_command","status":"completed","rawOutput":{"output":"done","exit_code":0}}`);
+	f.reply(agyEndTurn);
+	stream.prompt("next");
+	f.reply(agyEndTurn);
+	stream.check(["user ", "root stop through:step-1", "user before:step-1"]);
+}
+
+@("Antigravity retains the last output step on cancellation and clears it on a prompt without output")
+unittest
+{
+	foreach (tool; [false, true])
+	{
+		auto dir = TestDir("agy-boundary-cancel");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		auto stream = new AgyBoundaryFixture(f);
+		stream.prompt(tool ? "probe text then tool" : "probe partial text");
+		stream.assistant(tool ? "BEFORE-TOOL" : "PARTIAL ", "step-1");
+		if (tool)
+		{
+			// Live has a call plus a failed update. Cold replay carries one failed call.
+			enum result = `"status":"failed","rawOutput":{"output":"Command was terminated by signal or canceled.\n\nCommand output:\nstarted\n","exit_code":-1}`;
+			stream.update(`{"sessionUpdate":"tool_call","toolCallId":"call_mock_00001","name":"run_command","status":"in_progress"}`,
+				`{"sessionUpdate":"tool_call","toolCallId":"call_mock_00001","name":"run_command",` ~ result ~ "}");
+			f.session.interrupt();
+			assert(f.methods[$ - 1] == "session/cancel");
+			agyBoundaryUpdate(f.conn, "X", `{"sessionUpdate":"tool_call_update","toolCallId":"call_mock_00001",` ~ result ~ "}");
+			f.reply(agyCancelled);
+		}
+		else
+			stream.cancel();
+		stream.prompt("cancel before output");
+		stream.cancel();
+		stream.prompt(`reply with "NEXT"`);
+		stream.assistant("NEXT", "step-4");
+		f.reply(agyEndTurn);
+		stream.check(["user ", "root stop through:step-1", "user before:step-1", "user ", "root stop through:step-4"]);
+	}
+}
+
+@("Antigravity stops offering boundaries after the first subagent launch")
+unittest
+{
+	auto dir = TestDir("agy-boundary-subagent");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	auto stream = new AgyBoundaryFixture(f);
+	stream.prompt("setup");
+	stream.assistant("ready", "step-1");
+	f.reply(agyEndTurn);
+	stream.prompt("spawn a child");
+	enum tool = `"toolCallId":"call_mock_00001","name":"invoke_subagent","rawInput":{"Prompt":"reply with \"ONLY-CHILD\"","Role":"agy child","TypeName":"self","Workspace":"inherit"}`;
+	stream.update(`{"sessionUpdate":"tool_call",` ~ tool ~ `,"status":"in_progress"}`,
+		`{"sessionUpdate":"tool_call",` ~ tool ~ `,"status":"completed"}`);
+	agyBoundaryUpdate(f.conn, "X", `{"sessionUpdate":"tool_call_update",` ~ tool ~ `,"status":"completed"}`);
+	stream.assistant("child started", "step-3");
+	f.reply(agyEndTurn);
+	stream.prompt("next");
+	stream.assistant("done", "step-5");
+	f.reply(agyEndTurn);
+	stream.check(["user ", "root stop through:step-1", "user before:step-1", "stop ", "root stop ",
+		"user ", "root stop "]);
+}
+
+@("Antigravity marks a tool-only root turn without a fork boundary")
+unittest
+{
+	auto dir = TestDir("agy-boundary-tool-only");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	auto stream = new AgyBoundaryFixture(f);
+	stream.prompt("run a tool");
+	stream.update(`{"sessionUpdate":"tool_call","toolCallId":"command","name":"run_command","status":"completed","rawOutput":{"output":"done","exit_code":0}}`);
+	f.reply(agyEndTurn);
+	stream.check(["user ", "root stop "]);
+}
+
+@("Antigravity preserves boundaries for MCP tools named invoke_subagent")
+unittest
+{
+	foreach (tool; [
+		`"name":"call_mcp_tool","rawInput":{"ServerName":"probe","ToolName":"invoke_subagent","Arguments":{}}`,
+		`"name":"mcp_probe_invoke_subagent","rawInput":{}`])
+	{
+		auto dir = TestDir("agy-boundary-mcp-subagent-name");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		auto stream = new AgyBoundaryFixture(f);
+		stream.prompt("call an MCP tool");
+		enum call = `"toolCallId":"call_mock_00001",`;
+		auto completed = call ~ tool ~ `,"status":"completed","rawOutput":"done"`;
+		stream.update(`{"sessionUpdate":"tool_call",` ~ call ~ tool ~ `,"status":"in_progress"}`,
+			`{"sessionUpdate":"tool_call",` ~ completed ~ "}");
+		agyBoundaryUpdate(f.conn, "X", `{"sessionUpdate":"tool_call_update",` ~ completed ~ "}");
+		stream.assistant("done", "step-1");
+		f.reply(agyEndTurn);
+		stream.prompt("next");
+		stream.assistant("ready", "step-3");
+		f.reply(agyEndTurn);
+		stream.check(["user ", "stop ", "root stop through:step-1", "user before:step-1",
+			"root stop through:step-3"]);
+	}
+}
+
+@("Antigravity system-framed prompts consume the prior cut without exposing it")
+unittest
+{
+	auto dir = TestDir("agy-boundary-system");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	auto stream = new AgyBoundaryFixture(f);
+	stream.prompt("setup");
+	stream.assistant("ready", "step-1");
+	f.reply(agyEndTurn);
+	stream.prompt("[SYSTEM: Task prompt: a -> b]\n\nreply with \"ONE\"\n\n  two \n\n[/SYSTEM]");
+	f.reply(agyEndTurn);
+	stream.prompt("next");
+	f.reply(agyEndTurn);
+	stream.check(["user ", "root stop through:step-1", "user ", "user "]);
+}
+
+@("Antigravity adds a boundary to a steer only on cold replay")
+unittest
+{
+	auto dir = TestDir("agy-boundary-steer");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	auto stream = new AgyBoundaryFixture(f);
+	stream.prompt("probe partial text");
+	stream.assistant("PARTIAL ", "step-1");
+	sendAgy(f, `reply with "STEER"`).ignoreResult();
+	socketManager.loop();
+	assert(f.promptIds == [2L, 3]);
+	f.replyTo(2, agyEndTurn);
+	stream.replay ~= agyBoundaryChunk("user", `reply with "STEER"`);
+	stream.assistant("STEER", "step-3");
+	f.replyTo(3, agyEndTurn);
+	stream.check(["user ", "stop ", "user ", "root stop through:step-3"],
+		["user ", "root stop through:step-1", "user before:step-1", "root stop through:step-3"]);
+}
+
+@("Antigravity discards late output cuts when a steered turn is cancelled")
+unittest
+{
+	auto dir = TestDir("agy-boundary-steer-cancel");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	auto stream = new AgyBoundaryFixture(f);
+	stream.prompt("probe partial text");
+	stream.assistant("PARTIAL ", "step-1");
+	sendAgy(f, `reply with "STEER"`).ignoreResult();
+	socketManager.loop();
+	assert(f.promptIds == [2L, 3]);
+	f.replyTo(2, agyEndTurn);
+	stream.replay ~= agyBoundaryChunk("user", `reply with "STEER"`);
+	// Exercise the race where an old-pass chunk arrives after the handoff.
+	agyBoundaryUpdate(f.conn, "X", agyBoundaryChunk("agent", "REST", "step-1"));
+	stream.cancel();
+	stream.prompt("after cancellation");
+	f.reply(agyEndTurn);
+	stream.check(["user ", "stop ", "user ", "root stop ", "user "],
+		["user ", "root stop through:step-1", "user before:step-1", "user "]);
+}
+
+@("Antigravity resumes boundary tracking from the last loaded output step")
+unittest
+{
+	auto dir = TestDir("agy-boundary-resume");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	f.start("R");
+	socketManager.loop();
+	assert(f.methods == ["session/load"]);
+	agyBoundaryUpdate(f.conn, "R", agyBoundaryChunk("user", `reply with "A"`));
+	agyBoundaryUpdate(f.conn, "R", agyBoundaryChunk("agent", "A", "step-1"));
+	f.reply();
+	auto loaded = agyBoundaryHistory(f, false);
+	assert(agyBoundaryRows(loaded.events) == ["user ", "root stop through:step-1"]);
+	sendAgy(f, "next").ignoreResult();
+	socketManager.loop();
+	assert(agyBoundaryRows(f.events) == ["user before:step-1"]);
+	f.reply(agyEndTurn);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
 }
 
 @("Antigravity waits for the owner update before writing a queued steer")
@@ -7637,14 +8044,16 @@ unittest
 		assert(params.sessionId == target.id && params.mcpServers.length == 0);
 		assert(toJson(request.params["mcpServers"]) == "[]");
 
-		auto replay = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` ~ target.id ~
-			`","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old child reply"}}}}`;
-		f.historyConn.feed(replay);
+		agyBoundaryUpdate(f.historyConn, target.id, agyBoundaryChunk("user", "old child prompt"));
+		agyBoundaryUpdate(f.historyConn, target.id, agyBoundaryChunk("agent", "old child reply", "step-1"));
+		agyBoundaryUpdate(f.historyConn, target.id, agyBoundaryChunk("user", "next child prompt"));
+		agyBoundaryUpdate(f.historyConn, target.id, agyBoundaryChunk("agent", "next child reply", "step-3"));
 		f.reply("{}", f.historyConn);
 		assert(!history.missingResource);
 		assert(history.events.length > 1 && translatedEventHead(history.events[0].translated).type == "item/started");
 		assert(translatedEventAs!ItemStartedEvent(history.events[0].translated).text == (stale ? "WIRE_CHILD A" : "WIRE_GRAND"));
 		assert(history.events[1 .. $].canFind!(e => e.translated.canFind("old child reply")));
+		assert(agyBoundaryRows(history.events) == ["user ", "user ", "stop ", "user ", "stop "]);
 		f.assertLeaseFree();
 	}
 }
