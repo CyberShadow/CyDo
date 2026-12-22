@@ -12,7 +12,7 @@ import std.exception : enforce;
 import std.file : exists;
 import std.path : buildPath;
 import std.logger : warningf;
-import cydo.foundation.process : executeDetached;
+import cydo.foundation.host_process : executeDetached;
 import std.range : retro;
 import std.string : splitLines, strip;
 

@@ -17,6 +17,7 @@ import cydo.agent.drivers.copilot : CopilotAgent;
 import cydo.agent.drivers.opencode : OpencodeAgent;
 import cydo.agent.drivers.pi : PiAgent;
 import cydo.agent.process : AgentProcess;
+import cydo.foundation.host_process : executeDetached, pipeDetached, spawnDetached;
 import cydo.foundation.platform.process : ProcessSpec, resolveSpawnExecutable;
 import cydo.foundation.testing : ScopedEnv, TestDir;
 import cydo.runtime.launch.invocation : lowerInvocation, SetupPhase,
@@ -32,6 +33,17 @@ static assert(!__traits(compiles, new ProcessLaunch(ResolvedSandbox.init, Resolv
 static assert(!__traits(compiles, new SpawnInvocation(ProcessSpec.init)));
 static assert(!__traits(compiles, (ProcessLaunch launch) => launch.core));
 static assert(__traits(compiles, (ProcessLaunch launch) => SpawnInvocation.forTask(launch, null)));
+
+// The bare detached helpers accept neither a launch nor an invocation.
+static assert(__traits(compiles, executeDetached(["true"])));
+static assert(__traits(compiles, pipeDetached(["true"])));
+static assert(__traits(compiles, (ProcessSpec spec) => spawnDetached(spec)));
+static assert(!__traits(compiles, (ProcessLaunch launch) => executeDetached(launch)));
+static assert(!__traits(compiles, (ProcessLaunch launch) => pipeDetached(launch)));
+static assert(!__traits(compiles, (ProcessLaunch launch) => spawnDetached(launch)));
+static assert(!__traits(compiles, (SpawnInvocation invocation) => executeDetached(invocation)));
+static assert(!__traits(compiles, (SpawnInvocation invocation) => pipeDetached(invocation)));
+static assert(!__traits(compiles, (SpawnInvocation invocation) => spawnDetached(invocation)));
 
 @("A task invocation without a launch asserts")
 unittest

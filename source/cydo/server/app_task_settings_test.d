@@ -3,6 +3,7 @@ module cydo.server.app_task_settings_test;
 version (unittest):
 
 version (unittest) import cydo.runtime.launch.types : LinuxLaunchRecipe, testLaunch, testLaunchVariant;
+version (unittest) import cydo.workflow.sessions.yield_probes : makeYieldProbeJob;
 import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
 
 import cydo.foundation.testing.websocket : TestWebSocket;
@@ -580,7 +581,7 @@ unittest // A read-only task can yield after its workspace is removed.
 	auto inherited = app.taskTypeCatalog.getTaskTypesForProject(root).byName("reader");
 	assert(inherited && inherited.read_only);
 	auto input = app.taskSessionRunner.yieldProbeInput(tid);
-	auto job = app.taskSessionRunner.makeYieldProbeJob(input);
+	auto job = makeYieldProbeJob(input);
 	assert(!checkYieldGates(input, job()).found);
 }
 

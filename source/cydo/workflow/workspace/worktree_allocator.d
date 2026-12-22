@@ -15,7 +15,7 @@ import ae.utils.promise : Promise, resolve;
 import ae.utils.promise.await : async, await;
 import ae.utils.promise.concurrency : threadAsync;
 
-import cydo.foundation.process : executeDetached;
+import cydo.foundation.host_process : executeDetached;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
 
 import cydo.domain.task_types.definition : TaskTypeDef, WorktreeMode, computeReachesRequiredWorktree;

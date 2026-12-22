@@ -9,7 +9,7 @@ import std.format : format;
 import std.logger : infof, errorf;
 import std.path : baseName, buildPath, dirName;
 import std.process : Redirect, wait;
-import cydo.foundation.process : executeDetached, pipeDetached;
+import cydo.foundation.host_process : executeDetached, pipeDetached;
 import std.string : strip;
 import cydo.workflow.workspace.worktree_dedup : automaticallyDedupWorktree;
 

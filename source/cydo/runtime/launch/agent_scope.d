@@ -17,7 +17,7 @@ import std.exception : enforce;
 import std.file : readText;
 import std.path : absolutePath;
 import std.process : thisProcessID;
-import cydo.foundation.process : executeDetached;
+import cydo.foundation.host_process : executeDetached;
 import std.string : replace, split, splitLines, strip, toLower;
 import std.typecons : Nullable, Tuple;
 

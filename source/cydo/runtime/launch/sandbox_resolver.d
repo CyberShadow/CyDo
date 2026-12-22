@@ -22,7 +22,7 @@ import std.path : buildNormalizedPath, buildPath, dirName, isAbsolute, pathSplit
 import std.stdio : File;
 import std.typecons : Tuple;
 import cydo.foundation.platform.path : expandAllTildes, existingPathAttributes;
-import cydo.foundation.process : executeDetached;
+import cydo.foundation.host_process : executeDetached;
 import std.string : lastIndexOf, strip;
 
 import cydo.foundation.platform.fs : realPath;

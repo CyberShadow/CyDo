@@ -109,3 +109,7 @@ restrict-selective ae.utils.jsonrpc ae.net.jsonrpc* ae.net.http.responseex: cydo
 
 # Both modules export parsers that borrow from immutable input.
 restrict-symbols ae.utils.jsonrpc ae.net.jsonrpc: parseRequest parseRequests parseResponse parseResponses
+
+# The detached helpers spawn a bare argv, outside any launch. Only process
+# internals and host bookkeeping (Git, Nix, systemd) may import them.
+restrict cydo.foundation.host_process: cydo.agent.process cydo.agent.terminal cydo.agent.null_launch_test cydo.runtime.launch.* cydo.runtime.storage.disk_usage cydo.runtime.storage.nix_roots cydo.workflow.git_view cydo.workflow.sessions.yield_probes cydo.workflow.tasks.subtask_delivery cydo.workflow.workspace.project_repos cydo.workflow.workspace.worktree cydo.workflow.workspace.worktree_allocator

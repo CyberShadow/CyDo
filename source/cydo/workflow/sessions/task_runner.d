@@ -86,11 +86,11 @@ import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity, SharedTmpR
 import cydo.domain.tasks.yield_gate : YieldGate;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.audience : TaskAudience, taskAudience;
-import cydo.workflow.workspace.worktree : linkCheckoutFiles, worktreeHeadStatus;
+import cydo.workflow.sessions.yield_probes : makeYieldProbeJob;
+import cydo.workflow.workspace.worktree : linkCheckoutFiles;
 import cydo.workflow.workspace.worktree_allocator : createWorktreeUnavailableReason;
 import cydo.domain.task_types.definition : DiskCleanupConfig, OutputType, TaskTypeDef, formatCompactSingletonToolSummary, singletonsOfferedTo,
 	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, hasTaskSystemPrompt, copyTaskTypeDefinition, resolveModelClass, waitUntilAllowed, promptTemplateSource;
-import cydo.foundation.process : executeDetached;
 import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline;
 import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 
@@ -4470,61 +4470,6 @@ public:
 		return input;
 	}
 
-	package(cydo) static YieldGitProbes delegate() makeYieldProbeJob(YieldProbeInput input)
-	{
-		return () {
-			import std.string : strip;
-
-			YieldGitProbes probes;
-			probes.outputs = new typeof(probes.outputs[0])[input.outputs.length];
-			foreach (i, output; input.outputs)
-			{
-				if (output == OutputType.report)
-				{
-					probes.reportExists = input.reportPath.length > 0 && exists(input.reportPath);
-					continue;
-				}
-				if (!input.hasWorktree)
-					continue;
-
-				void readStatus()
-				{
-					auto status = executeDetached(["git", "-C", input.worktreePath, "status", "--porcelain"]);
-					probes.outputs[i].dirtyStatus = status.output.strip;
-					probes.outputs[i].statusFailed = status.status != 0;
-				}
-				if (output == OutputType.commit)
-				{
-					readStatus();
-					if (!probes.outputs[i].statusFailed && probes.outputs[i].dirtyStatus.length > 0)
-						continue;
-				}
-				if (input.forkBasePath.length > 0)
-				{
-					auto head = executeDetached(["git", "-C", input.forkBasePath, "rev-parse", "HEAD"]);
-					if (head.status == 0)
-						probes.outputs[i].parentHead = head.output.strip;
-					else
-						warningf("worktreeForkBaseHead: git rev-parse HEAD failed in %s: %s",
-							input.forkBasePath, head.output);
-				}
-				auto head = probes.outputs[i].parentHead;
-				if (head.length > 0)
-				{
-					auto logResult = executeDetached(["git", "-C", input.worktreePath, "log",
-						"--oneline", head ~ "..HEAD"]);
-					probes.outputs[i].hasCommits = logResult.status == 0 && logResult.output.strip.length > 0;
-				}
-				if (output == OutputType.worktree)
-					readStatus();
-			}
-			if (input.hasWorktree && !input.readOnly && !input.nagged.contains(YieldGate.worktreeBranch)
-				&& !evaluateOutputGate(input, probes).found)
-				probes.branch = worktreeHeadStatus(input.worktreePath, input.worktreeTid);
-			return probes;
-		};
-	}
-
 	immutable(SharedTmpBaseline) sharedTmpBaseline(int tid)
 	{
 		return sharedTmpBaselines_[tid].get;
@@ -8394,13 +8339,13 @@ version (unittest) private TaskSessionRunner yieldGateTestRunner(
 version (unittest) private YieldGateFinding checkTestOutputGate(TaskSessionRunner runner, int tid)
 {
 	auto input = runner.yieldProbeInput(tid);
-	return evaluateOutputGate(input, runner.makeYieldProbeJob(input)());
+	return evaluateOutputGate(input, makeYieldProbeJob(input)());
 }
 
 version (unittest) private YieldGateFinding checkTestYieldGates(TaskSessionRunner runner, int tid)
 {
 	auto input = runner.yieldProbeInput(tid);
-	return checkYieldGates(input, runner.makeYieldProbeJob(input)());
+	return checkYieldGates(input, makeYieldProbeJob(input)());
 }
 
 @("Report output gate names the missing report and passes when it exists")
@@ -8437,10 +8382,10 @@ unittest
 	auto fixture = TestDir("yt");
 	auto input = YieldProbeInput(worktreeTid: 1, hasWorktree: true,
 		outputs: [OutputType.report], worktreePath: buildPath(fixture.path, "absent"));
-	auto job = TaskSessionRunner.makeYieldProbeJob(input);
+	auto job = makeYieldProbeJob(input);
 	assert(checkYieldGates(input, job()).detail == "Missing declared outputs: report (expected at )");
 	input.nagged.mark(YieldGate.outputs);
-	assertThrown!Exception(TaskSessionRunner.makeYieldProbeJob(input)());
+	assertThrown!Exception(makeYieldProbeJob(input)());
 }
 
 @("End discards a pending Git result after task or session invalidation")

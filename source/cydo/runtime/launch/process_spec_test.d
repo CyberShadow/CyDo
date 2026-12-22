@@ -4,7 +4,8 @@ version (unittest):
 
 import std.path : buildPath;
 
-import cydo.foundation.platform.process : EnvironmentEntry, spawnDetached;
+import cydo.foundation.platform.process : EnvironmentEntry;
+import cydo.foundation.host_process : spawnDetached;
 import cydo.foundation.testing : ScopedEnv, TestDir;
 import cydo.runtime.config : AgentDriver;
 import cydo.runtime.launch.environment : resolveNativeHistoryProfile;

@@ -14,7 +14,7 @@ import std.conv : to;
 import std.exception : enforce;
 import std.file : FileException;
 import std.path : baseName, buildNormalizedPath, buildPath, isAbsolute;
-import cydo.foundation.process : executeDetachedSeparateStderr;
+import cydo.foundation.host_process : executeDetachedSeparateStderr;
 import std.string : indexOf, lastIndexOf, split, strip;
 import std.traits : EnumMembers;
 

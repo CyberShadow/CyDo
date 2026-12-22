@@ -136,6 +136,17 @@ test("ignores unrelated ae imports", () => {
   assert.deepEqual(checkRestrictedImports("import ae.utils.jsonrpc, ae.net.jsonrpc.codec;").diagnostics, []);
 });
 
+test("applies restrict rules to imports between cydo modules", () => {
+  const rules = `layer base
+  worker: cydo.base*
+restrict cydo.base.spawn: cydo.base.allowed`;
+  const modules = ["spawn", "allowed", "worker"].map((name) =>
+    fixture(`cydo.base.${name}`, name === "spawn" ? "" : "import cydo.base.spawn : run;"));
+  assert.deepEqual(checkLayering(modules, rules, "").diagnostics, [
+    `${workerPath}:2: layering: cydo.base.worker imports cydo.base.spawn, which only cydo.base.allowed may import`,
+  ]);
+});
+
 test("reports an unmatched restrict pattern at its config line", () => {
   const result = checkLayering([
     fixture("cydo.base.worker"),

@@ -2247,7 +2247,7 @@ unittest // Helper jails hide the control socket with and without a runtime bind
 	import cydo.runtime.launch.helper_jail : HelperJail, buildHelperJailCommand;
 	import cydo.runtime.launch.sandbox_materialization : runtimeDir;
 	import std.file : rmdirRecurse, write;
-	import cydo.foundation.process : executeDetached;
+	import cydo.foundation.host_process : executeDetached;
 	import std.socket : AddressFamily, Socket, SocketType, UnixAddress;
 	import std.uuid : randomUUID;
 

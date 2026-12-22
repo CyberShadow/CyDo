@@ -3,7 +3,7 @@ module cydo.workflow.workspace.project_repos;
 import ae.utils.promise : Promise, resolve;
 import ae.utils.promise.concurrency : threadAsync;
 
-import cydo.foundation.process : executeDetached;
+import cydo.foundation.host_process : executeDetached;
 version (unittest) import cydo.foundation.testing : checkedTestGit, initTestRepo, ScopedEnv, TestDir, testGitEnvironment;
 
 import std.format : format;

@@ -21,7 +21,8 @@ public import cydo.foundation.platform.process : EnvironmentEntry, ProcessSpec;
 import cydo.foundation.platform.process : ProcessStream;
 import cydo.foundation.platform.process : describeOsProcess;
 version (Posix) import cydo.foundation.platform.process : closeProcessFd, dupPipe, PreparedProcessStdio, ProcessSignal,
-	prepareProcessStdio, signalAgentTree, spawnDetached;
+	prepareProcessStdio, signalAgentTree;
+version (Posix) import cydo.foundation.host_process : spawnDetached;
 version (linux) import cydo.foundation.platform.process : bufferedPipeBytes,
 	inheritReportPipes;
 import std.typecons : Nullable;

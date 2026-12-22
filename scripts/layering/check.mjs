@@ -594,7 +594,7 @@ export function checkLayering(modules, layersText, allowlistText) {
     }
     for (const { targets, allowed, selectiveOnly } of restrictions) {
       const permitted = !isToolSource(path) && allowed.some((pattern) => matchesPattern(name, pattern));
-      for (const { target, line, selective } of externalImports) {
+      for (const { target, line, selective } of [...externalImports, ...imports]) {
         const matches = targets.filter((pattern) => matchesPattern(target, pattern));
         if (!matches.length) continue;
         for (const match of matches) matchedRestrictions.add(match);

@@ -422,35 +422,7 @@ package(cydo) string describeOsProcess(int pid)
 	return "Windows process";
 }
 
-auto executeDetached(scope const(char[])[] args, const string[string] env = null,
-	Config config = Config.none, size_t maxOutput = size_t.max,
-	scope const(char)[] workDir = null) @trusted
-{
-	import std.typecons : tuple;
-
-	auto launch = captureSpec(args, env, config, workDir, ProcessStream.otherOutput);
-	auto result = capture(launch, maxOutput);
-	return tuple!("status", "output")(result.status, result.output);
-}
-
-auto executeDetached(ref ProcessSpec launch, Config config = Config.none) @trusted
-{
-	import std.typecons : tuple;
-
-	assert(config == Config.none);
-	assert(launch.stdin == ProcessStream.inherit && launch.stdout == ProcessStream.pipe
-		&& launch.stderr == ProcessStream.otherOutput);
-	auto result = capture(launch, size_t.max);
-	return tuple!("status", "output")(result.status, result.output);
-}
-
-auto executeDetachedSeparateStderr(scope const(char[])[] args, const string[string] env = null)
-{
-	auto launch = captureSpec(args, env, Config.none, null, ProcessStream.pipe);
-	return capture(launch, size_t.max);
-}
-
-private ProcessSpec captureSpec(scope const(char[])[] args, const string[string] env,
+package(cydo.foundation) ProcessSpec captureSpec(scope const(char[])[] args, const string[string] env,
 	Config config, scope const(char)[] workDir, ProcessStream stderr)
 {
 	import std.algorithm : map;
@@ -464,7 +436,7 @@ private ProcessSpec captureSpec(scope const(char[])[] args, const string[string]
 		replaceEnvironment: config == Config.newEnv, stdout: ProcessStream.pipe, stderr: stderr);
 }
 
-private auto capture(ref const ProcessSpec launch, size_t maxOutput)
+package(cydo.foundation) auto capture(ref const ProcessSpec launch, size_t maxOutput)
 {
 	import ae.sys.windows.exception : wenforce;
 	import std.algorithm : min;

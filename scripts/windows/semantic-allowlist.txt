@@ -70,6 +70,7 @@ cydo.domain.usage.codex_usage
 cydo.domain.usage.model_keys
 cydo.domain.usage.plan_usage
 cydo.domain.usage.tracker
+cydo.foundation.host_process
 cydo.foundation.json
 cydo.foundation.owned_string_set
 cydo.foundation.platform.directory

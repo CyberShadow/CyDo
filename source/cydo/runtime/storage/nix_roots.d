@@ -34,7 +34,7 @@ import std.algorithm : startsWith;
 import std.exception : errnoEnforce;
 import std.json : JSONType, parseJSON;
 import std.path : buildPath, dirName, isAbsolute;
-import cydo.foundation.platform.process : executeDetachedWithTimeout;
+import cydo.foundation.host_process : executeDetachedWithTimeout;
 import std.string : fromStringz, indexOf, toStringz;
 import std.typecons : Nullable;
 

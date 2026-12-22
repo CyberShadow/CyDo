@@ -8,7 +8,7 @@ import std.exception : enforce;
 import std.path : isAbsolute;
 import std.process : Config, environment, ProcessPipes, Redirect, tryWait, wait;
 version (unittest) import std.process : execute, pipeProcess;
-import cydo.foundation.process : pipeDetached;
+import cydo.foundation.host_process : pipeDetached;
 import std.range : empty;
 import std.string : representation, split, strip, toLower;
 import std.typecons : Nullable;

@@ -67,8 +67,8 @@ import core.sys.posix.sys.types : pid_t;
 import std.exception : errnoEnforce;
 import std.process : Pid, wait, killProcess = kill;
 version (unittest) import std.process : spawnProcess;
-import cydo.foundation.process : F_DUPFD_CLOEXEC, inheritReportPipes, prepareProcessStdio,
-	ProcessSpec, ProcessStream, spawnDetached;
+import cydo.foundation.process : F_DUPFD_CLOEXEC, inheritReportPipes, prepareProcessStdio, ProcessSpec, ProcessStream;
+import cydo.foundation.host_process : spawnDetached;
 import cydo.agent.process : readExecStatus, takeFd;
 import cydo.runtime.launch.invocation : LoweredInvocation, SetupPhase, lowerInvocation;
 import cydo.runtime.launch.types : LaunchLease;

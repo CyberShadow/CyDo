@@ -9,7 +9,8 @@ import core.sys.windows.windows : CloseHandle, CreatePipe, ERROR_BROKEN_PIPE, Ge
 	STD_INPUT_HANDLE, TRUE,
 	PROCESS_TERMINATE, Sleep, SYNCHRONIZE, TerminateProcess, WAIT_OBJECT_0,
 	WAIT_TIMEOUT, WaitForSingleObject;
-import cydo.foundation.process : closeProcessHandle, EnvironmentEntry, executeDetached, executeDetachedSeparateStderr, isExecutableFile,
+import cydo.foundation.host_process : executeDetached, executeDetachedSeparateStderr;
+import cydo.foundation.process : closeProcessHandle, EnvironmentEntry, isExecutableFile,
 	mergeProcessEnvironment, prepareWindowsProcessStdio, processEnvironmentSnapshot, ProcessSpec, ProcessStream,
 	resolveExecutablePath, spawnWindowsProcess,
 	WindowsProcess;
