@@ -1041,6 +1041,7 @@ class CopilotAgent : DriverServedHistoryAgent
 		import std.file : copy, exists, mkdirRecurse, rmdirRecurse;
 		import std.uuid : randomUUID;
 
+		auto pendingLaunch = launch.hold();
 		auto p = new Promise!string;
 		auto session = new OneShotCopilotSession(p);
 
@@ -1083,10 +1084,12 @@ class CopilotAgent : DriverServedHistoryAgent
 			}
 			catch (Exception e)
 			{
+				pendingLaunch.release();
 				removeConfigDir();
 				return session.handleStartupFailure(e);
 			}
 
+			pendingLaunch.release();
 			startOneShotSession(srv, session, sessionId, model, cwd, prompt, configDir);
 		}
 
@@ -1098,7 +1101,10 @@ class CopilotAgent : DriverServedHistoryAgent
 		if (sharedSdkServer_ !is null && !sharedSdkServer_.dead
 			&& sharedSdkServer_.state == SdkProcess.State.initializing)
 		{
-			sharedSdkServer_.onReady(&startOwnProcess, &session.handleStartupFailure);
+			sharedSdkServer_.onReady(&startOwnProcess, (Exception error) {
+				pendingLaunch.release();
+				session.handleStartupFailure(error);
+			});
 		}
 		else
 		{
@@ -5813,6 +5819,8 @@ unittest
 		};
 		ProcessLaunch launch;
 		launch.executablePath = "/dev/null";
+		auto taskLease = launch.ownArtifacts();
+		scope (exit) taskLease.release();
 		auto oneShot = agent.completeOneShot("probe", "default", launch, "");
 		string[] failures;
 		oneShot.then((string) { assert(false, "disconnected SDK became ready"); },
@@ -5997,6 +6005,8 @@ unittest
 	ProcessLaunch launch;
 	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.copilot, root);
 	launch.executablePath = "/dev/null";
+	auto taskLease = launch.ownArtifacts();
+	scope (exit) taskLease.release();
 	auto oneShot = agent.completeOneShot("probe", "default", launch, "");
 	int rejected, ready, failed;
 	string[] waiterErrors;

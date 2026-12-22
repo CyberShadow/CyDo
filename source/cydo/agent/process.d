@@ -27,7 +27,7 @@ import std.typecons : Nullable;
 version (linux) import std.sumtype : SumType, get, has, match;
 
 import cydo.runtime.launch.sandbox_renderer : renderWrapper, resolvedProcessSpec, usesLinuxWrapper;
-import cydo.runtime.launch.types : LinuxLaunchRecipe, MemoryKill, ProcessLaunch;
+import cydo.runtime.launch.types : LaunchLease, LinuxLaunchRecipe, MemoryKill, ProcessLaunch;
 version (linux) import cydo.runtime.launch.scope_holder : ScopeHolder;
 
 version (Posix) import ae.net.asockets : FileConnection;
@@ -51,6 +51,7 @@ import ae.net.jsonrpc.contentlength : ContentLengthAdapter;
 /// A command launched through wrappers and sandbox-init.
 struct SandboxInitLaunch
 {
+	ProcessLaunch processLaunch;
 	private string[] wrapper;
 	private Nullable!LinuxLaunchRecipe recipe;
 	ProcessSpec core;
@@ -112,6 +113,7 @@ InteractiveLaunch interactiveLaunch(ref ProcessLaunch launch, string[] argv,
 				bwrapIndex = launch.recipe.scopeArgs.length;
 			auto wrapped = SandboxInitLaunch(null, core, bwrapIndex, memoryScopeSlice, requireNonInitParent);
 			wrapped.recipe = launch.recipe;
+			wrapped.processLaunch = launch;
 			version (unittest)
 				wrapped.wrapper = launch.testWrapper;
 			if (useChildEnvForLauncher)
@@ -732,8 +734,9 @@ class AgentProcess
 	version (Posix) private Pid pid;
 	version (Windows) private WindowsProcess nativeChild;
 	private AgentRegistration registration;
+	private LaunchLease launchLease;
 	private bool persistenceReader;
-	version (unittest) private static void delegate(SetupPhase) setupFaultForTest;
+	version (unittest) package(cydo) static void delegate(SetupPhase) setupFaultForTest;
 	private AgentProcessRegistry registry;
 	private ConnectionAdapter stdoutLines;
 	private ConnectionAdapter stderrLines;
@@ -873,6 +876,11 @@ class AgentProcess
 				&& launch.core.baselineEnv.length == 0 && launch.core.driverEnv.length == 0
 				&& !launch.core.replaceEnvironment),
 			"SandboxInitLaunch needs a wrapper to apply the core environment and cwd");
+		if (launch.processLaunch.artifacts !is null)
+			launchLease = launch.processLaunch.hold();
+		scope (failure)
+			if (launchLease !is null)
+				launchLease.release();
 		configureStdio(launch.core, noStdin);
 		SetupPhase phase;
 		auto label = logName;
@@ -1351,6 +1359,8 @@ class AgentProcess
 				if (!persistenceReader)
 					registry.completeIfEmpty();
 			}
+			if (launchLease !is null)
+				launchLease.release();
 			if (onExit)
 				onExit(exitStatus);
 		}

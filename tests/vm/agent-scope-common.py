@@ -347,6 +347,10 @@ def scope_members(group, snapshot):
     return {pid: process for pid, process in snapshot.items() if process["cgroup"] == group}
 
 
+def task_mcp_config_pattern(tid):
+    return rf"/cydo-{tid}-[0-9a-fA-F]{{8}}(-[0-9a-fA-F]{{4}}){{3}}-[0-9a-fA-F]{{12}}\.json"
+
+
 def session_agents(snapshot, tid, *, isolate_processes):
     claude = {pid: process for pid, process in snapshot.items() if process["exe"] == "claude"}
     agents = []
@@ -354,7 +358,9 @@ def session_agents(snapshot, tid, *, isolate_processes):
         argv = process["argv"]
         if ("--input-format", "stream-json") not in zip(argv, argv[1:]):
             continue
-        if tid is not None and not any(arg.endswith(f"/cydo-{tid}.json") for arg in argv):
+        if tid is not None and not any(
+            re.search(task_mcp_config_pattern(tid) + r"\Z", arg) for arg in argv
+        ):
             continue
         parent = snapshot.get(process["ppid"])
         if parent is None:

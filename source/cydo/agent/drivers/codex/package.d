@@ -728,7 +728,7 @@ class CodexAgent : DriverServedHistoryAgent
 				return *existing;
 
 		auto codexHome = launch.nativeHistoryProfile.root;
-		auto server = new AppServerProcess(invocation, poolKey);
+		auto server = new AppServerProcess(invocation, poolKey, launch);
 		serverPool[poolKey] = server;
 		AppServerStartupRequest startupRequest;
 		server.onShutdown_ = {
@@ -9139,6 +9139,7 @@ unittest
 unittest
 {
 	import core.sys.posix.signal : SIGKILL;
+	import std.file : exists, write;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers, HangGuard;
 
 	auto agent = new CodexAgent;
@@ -9150,12 +9151,18 @@ unittest
 	auto first = agent.makeSession(owner, 1, SessionConfig.init, RouteOwnerKind.task);
 	auto operation = agent.makeSession(owner, owner.reserveOperationRouteTid(),
 		SessionConfig.init, RouteOwnerKind.forkOperation);
-	auto queuedOwner = agent.getOrCreateServer("queued", launch);
+	auto scratch = TestDir("codex-queued-launch");
+	auto artifact = buildPath(scratch.path, "queued-artifact");
+	write(artifact, "");
+	auto queuedLaunch = launch;
+	auto queuedLease = queuedLaunch.ownArtifacts();
+	queuedLaunch.artifacts.adopt(artifact);
+	auto queuedOwner = agent.getOrCreateServer("queued", queuedLaunch);
 	auto queued = agent.makeSession(queuedOwner, 3, SessionConfig.init, RouteOwnerKind.task);
 	auto queuedOperation = agent.makeSession(queuedOwner, queuedOwner.reserveOperationRouteTid(),
 		SessionConfig.init, RouteOwnerKind.forkOperation);
 	agent.beginSession(owner, first, 1, null, launch, SessionConfig.init);
-	agent.beginSession(queuedOwner, queued, 3, null, launch, SessionConfig.init);
+	agent.beginSession(queuedOwner, queued, 3, null, queuedLaunch, SessionConfig.init);
 	int[] firstExits, operationExits, queuedExits, queuedOperationExits;
 	size_t queuedOperationKills;
 	queuedOperation.onSharedKill = { ++queuedOperationKills; };
@@ -9168,11 +9175,14 @@ unittest
 	operation.onSharedKill = { assert(operation.inputClosed); };
 
 	assert(queued.canKill && queuedOwner.pid == 0 && owner.pid > 0);
+	queuedLease.release();
+	assert(exists(artifact), "Queued owner must hold the launch before spawning");
 	auto effective = queued.kill();
 	assert(effective);
 	drainNextTicksAndDueTimers();
 	assert(queuedExits == [143] && !queued.alive && queued.startupFailure.length == 0);
 	assert(queuedOperationExits == [143] && queuedOperationKills == 1);
+	assert(!exists(artifact), "Cancelling the queued owner must release its launch");
 	assert(queuedOwner.state == AppServerProcess.State.dead && "queued" !in agent.serverPool);
 	assert(first.alive && operation.alive && firstExits.length == 0 && operationExits.length == 0);
 
@@ -10397,6 +10407,97 @@ version (unittest) private JsonRpcResponse oneShotPoolResult(string json)
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+	import std.file : exists, write;
+
+	auto scratch = TestDir("codex-pooled-launch");
+
+	auto env = ScopedEnv(["CODEX_API_KEY": cast(string) null, "OPENAI_API_KEY": null]);
+	foreach (workspace, completionWorkspace; ["w": "w", "": "default", "default": ""])
+	{
+		auto startup = TestCodexStartup.create();
+		AppServerProcess.spawnForTest = &startup.spawn;
+		scope (exit) AppServerProcess.spawnForTest = null;
+		ProcessLaunch launch;
+		launch.nativeHistoryProfile = startup.profile;
+		launch.executablePath = startup.workingExecutable;
+		auto root = scratch.sub(workspace == "" ? "unnamed" : workspace);
+		auto taskArtifact = buildPath(root, "task-artifact");
+		write(taskArtifact, "");
+		auto taskLease = launch.ownArtifacts();
+		launch.artifacts.adopt(taskArtifact);
+		SessionConfig config;
+		config.workspace = workspace;
+		auto task = cast(CodexSession) startup.agent.createSession(1, null, launch, config);
+		auto connection = startup.connection;
+		connection.respond(connection.takeRequest("initialize"), oneShotPoolResult("{}"));
+		drainNextTicks();
+		connection.respond(connection.takeRequest("thread/start"),
+			oneShotPoolResult(`{"thread":{"id":"task-thread"},"model":"test-model"}`));
+		drainNextTicks();
+		assert(task.server.hasThreadRouteForTest("task-thread"));
+
+		// Copy the rendered inputs so only ownership differs between the two launches.
+		auto completionLaunch = launch;
+		completionLaunch.artifacts = null;
+		auto completionArtifact = buildPath(root, "completion-artifact");
+		write(completionArtifact, "");
+		auto completionLease = completionLaunch.ownArtifacts();
+		completionLaunch.artifacts.adopt(completionArtifact);
+
+		string[] replies, errors;
+		startup.agent.completeOneShot("prompt", "small", completionLaunch, completionWorkspace)
+			.then((string reply) { replies ~= reply; },
+				(Exception error) { errors ~= error.msg; }).ignoreResult();
+		drainNextTicks();
+		assert(startup.spawnAttempts == 1);
+		auto oneShot = connection.takeRequest("thread/start");
+		assert(jsonParse!ThreadStartParams(toJson(oneShot.params)).ephemeral);
+		assert(exists(completionArtifact));
+		completionLease.release();
+		assert(!exists(completionArtifact), "The pooled owner must not retain the joining launch");
+
+		int[] taskExits;
+		task.onExit = (int status) { taskExits ~= status; taskLease.release(); };
+		task.end(EndMode.finishTurn);
+		drainNextTicks();
+		auto unsubscribe = connection.takeRequest("thread/unsubscribe");
+		assert(jsonParse!ThreadUnsubscribeParams(toJson(unsubscribe.params)).threadId == "task-thread");
+		connection.respond(unsubscribe, oneShotPoolResult(`{"status":"unsubscribed"}`));
+		connection.receiveThreadClosed("task-thread");
+		drainNextTicks();
+		assert(taskExits == [0] && !task.alive);
+		auto owner = task.server;
+		assert(owner.state == AppServerProcess.State.ready && startup.agent.serverPool.length == 1);
+		assert(exists(taskArtifact), "The one-shot still needs the originating launch");
+
+		connection.respond(oneShot, oneShotPoolResult(`{"thread":{"id":"title"}}`));
+		drainNextTicks();
+		connection.respond(connection.takeRequest!TurnStartParams("turn/start", "prompt"),
+			oneShotPoolResult(`{"turn":{"id":"title-turn"}}`));
+		connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"title",`
+			~ `"turn":{"id":"title-turn","rootTurnId":"title-turn"}}}`);
+		connection.receiveNotification(`{"method":"item/completed","params":{"threadId":"title",`
+			~ `"turnId":"title-turn","item":{"id":"title-answer","type":"agentMessage","text":"Title"}}}`);
+		connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"title",`
+			~ `"turn":{"id":"title-turn","status":"completed"}}}`);
+		drainNextTicks();
+		assert(replies == ["Title"] && errors.length == 0);
+		connection.respond(connection.takeRequest("thread/unsubscribe"),
+			oneShotPoolResult(`{"status":"unsubscribed"}`));
+		assert(owner.state == AppServerProcess.State.retiring && startup.agent.serverPool.length == 0);
+		connection.peerDisconnected("fixture cleanup");
+		drainNextTicksAndDueTimers();
+		assert(exists(taskArtifact), "Retirement and transport loss must wait for confirmed exit");
+		owner.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+		assert(!exists(taskArtifact) && startup.spawnAttempts == 1);
+	}
+}
+
+@("Codex pooled one-shot rejects once without respawn if the owner exits before thread/start replies")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 
 	auto env = ScopedEnv(["CODEX_API_KEY": cast(string) null, "OPENAI_API_KEY": null]);
 	foreach (workspace, completionWorkspace; ["w": "w", "": "default", "default": ""])
@@ -10430,7 +10531,8 @@ unittest
 		connection.peerDisconnected("fixture cleanup");
 		task.server.confirmedExit(0);
 		drainNextTicksAndDueTimers();
-		assert(errors.length == 1 && startup.spawnAttempts == 1);
+		assert(errors.length == 1 && startup.spawnAttempts == 1,
+			"An unanswered pooled one-shot must reject exactly once without respawning");
 	}
 }
 

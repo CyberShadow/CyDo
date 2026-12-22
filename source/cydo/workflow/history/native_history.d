@@ -654,10 +654,10 @@ unittest
 	import cydo.agent.session : EndMode;
 	import ae.net.asockets : socketManager;
 	import configy.attributes : SetInfo;
-	import std.algorithm : canFind, sort;
+	import std.algorithm : canFind, endsWith, sort, startsWith;
 	import std.conv : to;
 	import std.file : exists, mkdirRecurse, rmdirRecurse, write;
-	import std.path : buildPath;
+	import std.path : baseName, buildPath, dirName;
 	import std.process : environment, execute;
 	import cydo.agent.contract : Agent, SessionConfig;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
@@ -835,8 +835,9 @@ unittest
 			write(mcpSocket, "");
 			auto session = golden.agent.createSession(71, "", launch,
 				SessionConfig(mcpSocketPath: mcpSocket));
-			auto mcpPath = buildPath(profileRoot, "mcp-configs", "cydo-71.json");
-			assert(golden.agent.lastMcpConfigPath == mcpPath);
+			auto mcpPath = golden.agent.lastMcpConfigPath;
+			assert(dirName(mcpPath) == buildPath(profileRoot, "mcp-configs"));
+			assert(baseName(mcpPath).startsWith("cydo-71-") && mcpPath.endsWith(".json"));
 			assert(exists(mcpPath));
 			session.end(EndMode.finishTurn);
 			socketManager.loop();

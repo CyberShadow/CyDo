@@ -21,7 +21,7 @@ import cydo.mcp : ToolCallCancellation;
 import cydo.protocol : ConditionCheck, ConditionCheckOutcome, TaskStatus;
 import cydo.runtime.config : CydoConfig;
 import cydo.workflow.sessions.condition_probe : ConditionProbe, ProbeResult;
-import cydo.workflow.sessions.task_runner : OperationLaunch;
+import cydo.runtime.launch.types : LaunchLease, ProcessLaunch;
 
 package(cydo):
 
@@ -42,7 +42,7 @@ struct ConditionWaitsHost
 	void delegate(int, TaskStatus[], TaskStatus, TaskNotificationChange) applyTransition;
 	void delegate(int) catalogChanged;
 	void delegate(int, bool) persistNeedsAttention;
-	Promise!OperationLaunch delegate(int) acquireOperationLaunch;
+	Promise!LaunchLease delegate(int) acquireOperationLaunch;
 	void delegate(int, string) wakeFromConditionWait;
 	string delegate(int, string[string]) renderWakeMessage;
 	void delegate(int, string, string) appendTaskDiagnostic;
@@ -129,7 +129,7 @@ final class ConditionWaits
 		assert(tid !in probes);
 		auto slot = new ProbeSlot(onCancel);
 		probes[tid] = slot;
-		host.acquireOperationLaunch(tid).then((OperationLaunch launch) {
+		host.acquireOperationLaunch(tid).then((LaunchLease launch) {
 			if (probes.get(tid, null) !is slot)
 			{
 				launch.release();
@@ -499,7 +499,7 @@ version (unittest) private final class ConditionWaitFixture
 	long jitterLimit;
 	void delegate() publish;
 
-	this(Promise!OperationLaunch pending = null)
+	this(Promise!LaunchLease pending = null)
 	{
 		persistence = Persistence(":memory:", Durability.fast);
 		tid = persistence.createTask("local", "/project");
@@ -520,7 +520,10 @@ version (unittest) private final class ConditionWaitFixture
 			},
 			acquireOperationLaunch: (int id) {
 				++launches;
-				return pending is null ? resolve(OperationLaunch.init) : pending;
+				if (pending !is null)
+					return pending;
+				ProcessLaunch launch;
+				return resolve(launch.ownArtifacts());
 			},
 			wakeFromConditionWait: (int id, string body) {
 				assert(id == tid && task.status == TaskStatus.sleeping && !task.conditionWait.isNull);
@@ -823,7 +826,7 @@ unittest
 @("A condition check reserves its slot while launch acquisition is pending")
 unittest
 {
-	auto pending = new Promise!OperationLaunch;
+	auto pending = new Promise!LaunchLease;
 	auto f = new ConditionWaitFixture(pending);
 	f.enter("exit 1");
 	scope (exit) f.waits.shutdown();
@@ -835,6 +838,8 @@ unittest
 @("Cancelling a pending condition check releases its late launch once without recording a check")
 unittest
 {
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
 	import std.file : exists, write;
 	import std.logger.core : LogLevel, stdThreadLocalLog;
 	import std.path : buildPath;
@@ -850,7 +855,7 @@ unittest
 
 	foreach (cancel; ["suspend", "forget", "shutdown"])
 	{
-		auto pending = new Promise!OperationLaunch;
+		auto pending = new Promise!LaunchLease;
 		auto f = new ConditionWaitFixture(pending);
 		f.enter("exit 0");
 		auto before = f.persistence.loadConditionWaits()[0];
@@ -865,13 +870,17 @@ unittest
 		}
 
 		write(temp, "");
-		OperationLaunch launch;
-		launch.owned = launch.launch.ownArtifacts();
-		launch.launch.artifacts.adopt(temp);
+		ProcessLaunch processLaunch;
+		auto owner = processLaunch.ownArtifacts();
+		processLaunch.artifacts.adopt(temp);
+		auto launch = processLaunch.hold();
+		owner.release();
+		assert(exists(temp), cancel);
 		pending.fulfill(launch);
 		drainNextTicks();
 		assert(slot.probe is null && f.woke is null, cancel);
 		assert(!exists(temp) && log.messages.length == 0, cancel);
+		assertThrown!AssertError(launch.release());
 		assert(f.persistence.loadConditionWaits()[0] == before, cancel);
 	}
 }
@@ -881,7 +890,7 @@ unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
 
-	auto pending = new Promise!OperationLaunch;
+	auto pending = new Promise!LaunchLease;
 	auto f = new ConditionWaitFixture(pending);
 	f.enter("exit 1");
 	scope (exit) f.waits.shutdown();
@@ -905,14 +914,14 @@ unittest
 	import std.path : buildPath;
 	import cydo.foundation.testing : TestDir;
 
-	auto pending = new Promise!OperationLaunch;
+	auto pending = new Promise!LaunchLease;
 	auto f = new ConditionWaitFixture(pending);
 	auto scratch = TestDir("condition-wait-expired-launch");
 	auto temp = buildPath(scratch.path, "launch-temp");
 	write(temp, "");
-	OperationLaunch launch;
-	launch.owned = launch.launch.ownArtifacts();
-	launch.launch.artifacts.adopt(temp);
+	ProcessLaunch processLaunch;
+	auto launch = processLaunch.ownArtifacts();
+	processLaunch.artifacts.adopt(temp);
 
 	f.enter("exit 0", 1);
 	assert(f.waits.checkNow(f.tid) is null);
@@ -938,7 +947,7 @@ unittest
 	import std.path : buildPath;
 	import cydo.foundation.testing : drainNextTicks, TestDir;
 
-	auto pending = new Promise!OperationLaunch;
+	auto pending = new Promise!LaunchLease;
 	auto f = new ConditionWaitFixture(pending);
 	auto cancellation = new ToolCallCancellation;
 	auto result = f.waits.preflight(f.tid, "exit 0", cancellation);
@@ -954,9 +963,9 @@ unittest
 	auto scratch = TestDir("condition-preflight-late-launch");
 	auto temp = buildPath(scratch.path, "launch-temp");
 	write(temp, "");
-	OperationLaunch launch;
-	launch.owned = launch.launch.ownArtifacts();
-	launch.launch.artifacts.adopt(temp);
+	ProcessLaunch processLaunch;
+	auto launch = processLaunch.ownArtifacts();
+	processLaunch.artifacts.adopt(temp);
 	pending.fulfill(launch);
 	drainNextTicks();
 	assert(slot.probe is null && !exists(temp));

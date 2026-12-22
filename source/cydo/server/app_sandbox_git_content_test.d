@@ -205,8 +205,9 @@ unittest // Live-file lookup reads through the task's existing launch.
 	{
 		auto updatedLaunch = task.copyLaunch();
 		updatedLaunch.nativeHistoryProfile.root = buildPath(tmp, "live-profile");
-		task.installLaunch(updatedLaunch);
+		task.installLaunch(updatedLaunch.ownArtifacts());
 	}
+	scope (exit) task.releaseLaunch();
 	// The runner supplies the test executable as $2. Forward the CLI arguments.
 	{
 		auto updatedLaunch = task.copyLaunch();
@@ -375,8 +376,9 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 	{
 		auto updatedLaunch = task.copyLaunch();
 		updatedLaunch.nativeHistoryProfile.root = buildPath(fixture.root, "profile");
-		task.installLaunch(updatedLaunch);
+		task.installLaunch(updatedLaunch.ownArtifacts());
 	}
+	scope (exit) task.releaseLaunch();
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
 		tryGetTask: (int id, out ArchiveTaskSnapshot snapshot) {
 			assert(id == tid);

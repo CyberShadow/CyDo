@@ -607,8 +607,9 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 	{
 		auto updatedLaunch = task.copyLaunch();
 		updatedLaunch.nativeHistoryProfile.root = buildPath(fixture.root, "profile");
-		task.installLaunch(updatedLaunch);
+		task.installLaunch(updatedLaunch.ownArtifacts());
 	}
+	scope (exit) task.releaseLaunch();
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
 		tryGetTask: (int id, out ArchiveTaskSnapshot snapshot) {
 			assert(id == tid);

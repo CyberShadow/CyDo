@@ -5,7 +5,6 @@ version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 import std.exception : enforce;
 import std.file : SpanMode, dirEntries, exists, isDir, isFile, readText,
 	remove, rmdirRecurse, tempDir, write;
-import std.logger : warningf;
 import std.path : buildPath, dirName, isAbsolute;
 import std.process : environment;
 
@@ -376,34 +375,18 @@ private pure string gitConfigQuote(string value)
 	return "\"" ~ value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") ~ "\"";
 }
 
-private:
-
-/// Write content to a temp file and return its path.
-version (linux)
-string writeTempFile(string dir, string prefix, string content)
+/// Exclusively create a private temporary file and return its path.
+string writeTempFile(string dir, string prefix, string content, string suffix = "")
 {
-	import core.sys.posix.stdlib : mkstemp;
-	import core.sys.posix.unistd : close, writeFd = write;
-	import std.exception : errnoEnforce;
+	import std.uuid : randomUUID;
+	import cydo.foundation.platform.fs : writeNewPrivateFile;
 
-	auto templateName = (buildPath(dir, prefix ~ "XXXXXX") ~ '\0').dup;
-	auto fd = mkstemp(templateName.ptr);
-	errnoEnforce(fd >= 0, "Create sandbox temporary file in " ~ dir);
-
-	auto path = templateName[0 .. $ - 1].idup;
-	scope (failure) remove(path);
-	{
-		scope (failure) close(fd);
-		while (content.length > 0)
-		{
-			auto written = writeFd(fd, content.ptr, content.length);
-			errnoEnforce(written > 0, "Write sandbox temporary file " ~ path);
-			content = content[written .. $];
-		}
-	}
-	errnoEnforce(close(fd) == 0, "Close sandbox temporary file " ~ path);
+	auto path = buildPath(dir, prefix ~ randomUUID().toString() ~ suffix);
+	writeNewPrivateFile(path, content, "temporary file");
 	return path;
 }
+
+private:
 
 version (linux):
 

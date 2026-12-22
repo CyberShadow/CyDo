@@ -27,7 +27,7 @@ def task_pattern(tid):
     return shlex.join([
         "pgrep", "-f",
         (r"^([^ ]*/)?claude .*--input-format stream-json( |$)"
-         rf".*/cydo-{tid}\.json( |$)"),
+         rf".*{task_mcp_config_pattern(tid)}( |$)"),
     ])
 
 

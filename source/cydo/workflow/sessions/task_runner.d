@@ -520,18 +520,6 @@ struct SandboxedCommandResult
 	string stderr;
 }
 
-struct OperationLaunch
-{
-	ProcessLaunch launch;
-	LaunchLease owned;
-
-	void release()
-	{
-		if (owned !is null)
-			owned.release();
-	}
-}
-
 enum maxMemoryKillResumes = 3;
 
 struct MemoryKillNotice
@@ -2853,10 +2841,11 @@ public:
 			: ownerTid(*requireTask(tid, "Virtual history requires an existing task"), host_.getTask);
 		DriverHistoryLaunch ownedLaunch;
 		LaunchLease ownedLease;
+		LaunchLease[] sharedLeases;
 		bool obtaining;
 		auto history = read(owner, () {
-			// A driver may ask again after a live owner exits. Only an
-			// owned launch survives for the duration of the entire read.
+			// A driver may ask again after a live owner exits and need a
+			// fresh launch for the stopped task.
 			assert(!obtaining, "A history read cannot obtain launches concurrently");
 			if (ownedLaunch !is null)
 				return resolve(ownedLaunch);
@@ -2866,8 +2855,12 @@ public:
 				auto td = host_.getTask(owner);
 				enforce(td !is null, "Task not found");
 				if (td.launch.nativeHistoryProfile.root.length)
+				{
+					auto lease = td.copyLaunch().hold();
+					sharedLeases ~= lease;
 					return new DriverHistoryLaunch(owner, DriverHistoryLockPolicy.wait,
-						td.copyLaunch(), sessions_[owner].sessionConfig);
+						lease.launch, sessions_[owner].sessionConfig);
+				}
 
 				auto launch = buildTaskSessionLaunch(owner, TaskAgent(host_.taskAgent(td).name, access.agent),
 					inheritedTaskTypeDef(td), &probes.grant,
@@ -2883,7 +2876,9 @@ public:
 		});
 		void release()
 		{
-			if (ownedLaunch !is null)
+			foreach (lease; sharedLeases)
+				lease.release();
+			if (ownedLease !is null)
 				ownedLease.release();
 		}
 		history.then((T) { release(); }, (Exception) { release(); }).ignoreResult();
@@ -3420,7 +3415,7 @@ public:
 
 	/// Use the live session's launch while one runs, else a launch built from
 	/// the current configuration for this one command.
-	Promise!OperationLaunch acquireOperationLaunch(int tid, lazy string prefixTempDir = tempDir())
+	Promise!LaunchLease acquireOperationLaunch(int tid, lazy string prefixTempDir = tempDir())
 	{
 		try
 		{
@@ -3428,20 +3423,20 @@ public:
 			auto td = requireTask(tid, "Task not found");
 			enforce(td.status != TaskStatus.importable, "The task is importable");
 			if (td.launch.nativeHistoryProfile.root.length)
-				return resolve(OperationLaunch(td.copyLaunch()));
+				return resolve(td.copyLaunch().hold());
 
 			return probeLaunchGitMetadata(tid).then((LaunchGitProbes probes) {
 				auto current = host_.getTask(tid);
 				enforce(current !is null, "Task not found");
 				if (current.launch.nativeHistoryProfile.root.length)
-					return OperationLaunch(current.copyLaunch());
+					return current.copyLaunch().hold();
 				auto launch = buildTaskSessionLaunch(tid, host_.taskAgent(current), inheritedTaskTypeDef(current),
 					&probes.grant, LaunchOwnership.operation, prefixTempDir: prefix);
-				return OperationLaunch(launch.processLaunch, launch.lease);
+				return launch.lease;
 			});
 		}
 		catch (Exception error)
-			return reject!OperationLaunch(error);
+			return reject!LaunchLease(error);
 	}
 
 	/// Use the live session's launch while one runs, else a launch built from
@@ -3454,12 +3449,13 @@ public:
 	private Promise!SandboxedCommandResult runSandboxedCommand(int tid, string[] command,
 		lazy string prefixTempDir, immutable(ubyte)[] input = null)
 	{
-		return acquireOperationLaunch(tid, prefixTempDir).then((OperationLaunch op) {
+		return acquireOperationLaunch(tid, prefixTempDir).then((LaunchLease op) {
+			auto launch = op.launch;
 			AgentProcess child;
 			try
 			{
-				auto spec = launchSandbox.resolvedProcessSpec(op.launch, command);
-				child = new AgentProcess(launchSandbox.renderCommand(op.launch, spec, false),
+				auto spec = launchSandbox.resolvedProcessSpec(launch, command);
+				child = new AgentProcess(launchSandbox.renderCommand(launch, spec, false),
 					noStdin: input is null, mode: FramingMode.raw);
 			}
 			catch (Exception e)
@@ -4013,6 +4009,9 @@ public:
 			launch.processLaunch.nativeHistoryProfile, resumeSessionId);
 		auto session = taskAgent.createSession(tid, resumeSessionId,
 			launch.processLaunch, launch.sessionConfig);
+		auto configPath = taskAgent.lastMcpConfigPath;
+		if (configPath.length)
+			launch.processLaunch.artifacts.adopt(configPath);
 		if (cast(NativeTitleAgent) taskAgent !is null && cast(NativeTitleSource) session is null)
 		{
 			session.end(EndMode.terminate);
@@ -4194,9 +4193,6 @@ public:
 		}
 		if (auto copilot = cast(CopilotSession) session)
 			copilot.onLiveHistoryEvent = &noteLiveTurn;
-
-		if (taskAgent.lastMcpConfigPath.length > 0)
-			td.copyLaunch().artifacts.adopt(taskAgent.lastMcpConfigPath);
 
 		session.onOutput = (TranslatedEvent ev) {
 			auto stored = tid in sessions_;
@@ -6642,8 +6638,9 @@ unittest
 			{
 				auto updatedLaunch = td.copyLaunch();
 				updatedLaunch.nativeHistoryProfile.root = buildPath(fixture.root, "live-profile");
-				td.installLaunch(updatedLaunch);
+				td.installLaunch(updatedLaunch.ownArtifacts());
 			}
+			scope (exit) td.releaseLaunch();
 			{
 				auto updatedLaunch = td.copyLaunch();
 				updatedLaunch.cmdPrefix = ["false", "--"];
@@ -7034,9 +7031,10 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 {
 	import ae.net.asockets : socketManager;
 	import configy.attributes : SetInfo;
-	import std.algorithm : canFind, count;
+	import std.algorithm : canFind, count, endsWith, startsWith;
 	import std.conv : to;
 	import std.file : exists, write;
+	import std.path : baseName;
 	import cydo.runtime.config : AgentConfig, WorkspaceConfig;
 
 	withGitMetadataLaunchFixture(gitEnv, fixtureName,
@@ -7153,9 +7151,10 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 				checkSession(runner, &tasks, &lifecycle);
 				return;
 			}
-			auto configPath = buildPath(profileRoot, "mcp-configs", "cydo-1.json");
+			auto configPath = agent.lastMcpConfigPath;
 			assert(tasks[1].launch.nativeHistoryProfile.root == profileRoot);
-			assert(agent.lastMcpConfigPath == configPath);
+			assert(dirName(configPath) == buildPath(profileRoot, "mcp-configs"));
+			assert(baseName(configPath).startsWith("cydo-1-") && configPath.endsWith(".json"));
 			assert(exists(configPath));
 			assert(tasks[1].launch.artifacts.files.canFind(configPath));
 
@@ -13231,6 +13230,8 @@ unittest
 
 		runner.unmapSession(task.tid);
 		task.releaseLaunch();
+		assert(!loaded && exists(liveTemp), "A pending history read must retain the stopped owner's files");
+		auto observer = agent.launch.processLaunch.hold();
 		DriverHistoryLaunch replacement;
 		agent.requestLaunch().then((launch) { replacement = launch; },
 			(Exception error) { assert(false, error.msg); }).ignoreResult();
@@ -13245,7 +13246,9 @@ unittest
 
 		agent.result.fulfill(DriverHistory.init);
 		drainNextTicks();
-		assert(loaded && !exists(liveTemp));
+		assert(loaded && exists(liveTemp), "The read must leave files held by another lease intact");
+		observer.release();
+		assert(!exists(liveTemp), "The read must release its share of the live launch");
 		foreach (path; ownedPaths)
 			assert(!exists(path));
 	});
@@ -13300,6 +13303,45 @@ unittest
 		auto result = waitForSandboxedCommand(command);
 		assert(result.status == 0 && cast(string) result.stdout == "live");
 		assert(exists(liveTemp), "The command cleaned up a borrowed launch");
+	});
+}
+
+@("A live sandbox command holds its launch through exit after task release")
+unittest
+{
+	import std.file : exists, write;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "operation-probe-held", (GitMetadataLaunchFixture git) {
+		foreach (probePending; [false, true])
+		{
+			auto fixture = new LaunchProbeFixture(git);
+			auto liveTemp = buildPath(git.root, "held-live-temp");
+			write(liveTemp, "");
+			Promise!SandboxedCommandResult run()
+			{
+				return fixture.runner.runInTaskSandbox(fixture.task.tid, ["/bin/sh", "-c", ":"]);
+			}
+			auto command = probePending ? run() : null;
+			auto launch = fixture.task.copyLaunch();
+			launch.nativeHistoryProfile.root = buildPath(git.root, "live-profile");
+			auto taskLease = launch.ownArtifacts();
+			launch.artifacts.adopt(liveTemp);
+			fixture.task.installLaunch(taskLease);
+			if (probePending)
+				fixture.release();
+			else
+			{
+				command = run();
+				drainNextTicks();
+			}
+
+			// Only promise callbacks have run. The child exit is still pending.
+			fixture.task.releaseLaunch();
+			assert(exists(liveTemp), "The command must retain the stopped owner's files");
+			assert(waitForSandboxedCommand(command).status == 0);
+			assert(!exists(liveTemp), "The command must release the borrowed launch on exit");
+		}
 	});
 }
 
@@ -14297,7 +14339,7 @@ version (unittest) package(cydo) final class SleepingExitFixture
 		waits = new ConditionWaits(ConditionWaitsHost(
 			getTask: id => task, snapshotTaskIds: () => [1], currentConfig: () => &config,
 			persistence: &database, applyTransition: &lifecycle.applyTransition,
-			catalogChanged: (int) {}, acquireOperationLaunch: id => resolve(OperationLaunch.init),
+			catalogChanged: (int) {}, acquireOperationLaunch: (int id) { ProcessLaunch launch; return resolve(launch.ownArtifacts()); },
 			wakeFromConditionWait: &runner.wakeFromConditionWait,
 			renderWakeMessage: (id, vars) {
 				if (renderFails)

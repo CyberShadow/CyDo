@@ -167,19 +167,24 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
-		lastMcpConfigPath_ = generateMcpConfig(tid, launch.nativeHistoryProfile,
+		import std.file : remove;
+
+		auto mcpConfig = generateMcpConfig(tid, launch.nativeHistoryProfile,
 			config.toolPlaceholders, config.includeTools,
 			config.mcpSocketPath);
+		scope (failure) remove(mcpConfig);
 		auto claudeBin = launch.executablePath.length > 0
 			? launch.executablePath
 			: executableName(launch.sandbox.env);
 		auto profile = launch.nativeHistoryProfile;
-		return new ClaudeCodeSession(claudeBin, resumeSessionId, launch,
-			lastMcpConfigPath_, config,
+		auto session = new ClaudeCodeSession(claudeBin, resumeSessionId, launch,
+			mcpConfig, config,
 			(string sessionId, string cwd) {
 				registerLiveHistoryPath(sessionId, cwd, profile);
 			}, launch.sandbox.agentScope.isNull
 				? null : launch.sandbox.agentScope.get.host.slice);
+		lastMcpConfigPath_ = mcpConfig;
+		return session;
 	}
 
 	string extractResultText(string line)
@@ -1959,7 +1964,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	Promise!RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch)
 	{
 		import cydo.foundation.platform.process : ProcessStream;
-		import cydo.runtime.launch.sandbox_renderer : prepareLinuxRecipe, renderCommand, resolvedProcessSpec, usesLinuxWrapper;
+		import cydo.runtime.launch.sandbox_renderer : renderCommand, resolvedProcessSpec;
 
 		enforce(launch.nativeHistoryProfile.driver == driver,
 			"Claude rewind launch does not carry a Claude history profile");
@@ -1981,16 +1986,9 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 			"--", sessionId, afterUuid, claudeBin,
 		];
 
-		auto sandbox = launch.sandbox;
-		sandbox.env = sandbox.env.dup;
-		ProcessLaunch scratch;
-		auto lease = scratch.ownArtifacts();
 		AgentProcess proc;
 		try
 		{
-			version (linux)
-				if (usesLinuxWrapper(launch))
-					launch.recipe = prepareLinuxRecipe(sandbox, scratch.artifacts);
 			auto child = resolvedProcessSpec(launch, shArgs);
 			child.stderr = ProcessStream.otherOutput;
 			proc = new AgentProcess(renderCommand(launch, child, launcherUsesCwd: true),
@@ -1998,7 +1996,6 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		}
 		catch (Exception error)
 		{
-			lease.release();
 			return reject!RewindResult(error);
 		}
 
@@ -2006,7 +2003,6 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		string output;
 		proc.onStdoutLine = (string chunk) { output ~= chunk; };
 		proc.onExit = (int status) {
-			lease.release();
 			if (proc.terminatedBySignal)
 			{
 				result.reject(new Exception(format!"File rewind terminated (status %d): %s"(status, output)));
@@ -8554,9 +8550,11 @@ SH");
 	launch.sandbox.bwrapCandidates = [wrapper];
 	launch.sandbox.runtimeBase = RuntimeDirBase(scratch.path, "runtime");
 	launch.sandbox.accountDir = scratch.sub("accounts");
+	import cydo.runtime.launch.sandbox_renderer : prepareLinuxRecipe;
+
 	auto lease = launch.ownArtifacts();
-	scope (exit) lease.release();
 	launch.artifacts.adopt(borrowed);
+	launch.recipe = prepareLinuxRecipe(launch.sandbox, launch.artifacts);
 	if (failSpawn)
 		launch.core.cwd = buildPath(scratch.path, "missing-workspace");
 
@@ -8586,7 +8584,9 @@ SH");
 		assert(result.success == (exitStatus == 0)
 			&& result.output == wrapperOutput ~ "stdout\nstderr", result.output);
 	}
-	assert(exists(borrowed));
+	assert(exists(borrowed) && exists(launch.recipe.gitOverlay));
+	lease.release();
+	assert(!exists(borrowed));
 	foreach (entry; dirEntries(buildPath(scratch.path, "runtime"), "cydo-gitconfig-*", SpanMode.shallow))
 		assert(false, "Leaked rewind Git overlay: " ~ entry.name);
 }
@@ -9099,17 +9099,16 @@ string generateMcpConfig(int tid, const ref NativeHistoryProfile profile,
 {
 	import std.array : join;
 	import std.exception : enforce;
-	import std.file : exists, mkdirRecurse, write;
+	import std.file : mkdirRecurse;
 	import std.path : buildPath;
+	import cydo.runtime.launch.sandbox_materialization : writeTempFile;
 
 	enforce(profile.driver == AgentDriver.claude,
 		"Claude MCP config requires a Claude native history profile");
 	auto configDir = buildPath(profile.root, "mcp-configs");
-	if (!exists(configDir))
-		mkdirRecurse(configDir);
+	mkdirRecurse(configDir);
 
 	auto cydoBin = cydoBinaryPath;
-	auto configPath = buildPath(configDir, "cydo-" ~ to!string(tid) ~ ".json");
 
 	import ae.utils.array : nonNull;
 
@@ -9126,15 +9125,15 @@ string generateMcpConfig(int tid, const ref NativeHistoryProfile profile,
 			includeTools is null ? "" : includeTools.join(","),
 		),
 	)));
-	write(configPath, toJson(cfg));
-	return configPath;
+	return writeTempFile(configDir, "cydo-" ~ tid.to!string ~ "-", toJson(cfg), ".json");
 }
 
 unittest
 {
+	import std.algorithm : endsWith, startsWith;
 	import std.exception : assertThrown;
 	import std.file : exists, readText, rmdirRecurse;
-	import std.path : buildPath;
+	import std.path : baseName, buildPath, dirName;
 
 	auto scratch = TestDir("cl");
 	auto root = scratch.path;
@@ -9145,7 +9144,8 @@ unittest
 		"creatable_entry_points": "- agentic: Orchestrated session",
 	];
 	auto configPath = generateMcpConfig(42, profile, placeholders);
-	assert(configPath == buildPath(profile.root, "mcp-configs", "cydo-42.json"));
+	assert(dirName(configPath) == buildPath(profile.root, "mcp-configs"));
+	assert(baseName(configPath).startsWith("cydo-42-") && configPath.endsWith(".json"));
 	assert(exists(configPath));
 	@JSONPartial struct ConfigServer { string[string] env; }
 	@JSONPartial struct Config { ConfigServer[string] mcpServers; }

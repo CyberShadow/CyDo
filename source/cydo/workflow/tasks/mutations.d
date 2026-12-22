@@ -2524,7 +2524,12 @@ private:
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
 			return ws.sendError(tid, "Task not found");
+		auto lease = json.revert_files && liveLaunch.nativeHistoryProfile.root.length
+			? liveLaunch.hold() : null;
 		auto transaction = new FallbackUndoTransaction((bool succeeded) {
+			scope (exit)
+				if (lease !is null)
+					lease.release();
 			finalizeFallbackUndo(tid, access, succeeded && json.revert_conversation ? json.anchor : null);
 		});
 		void delegate(string) failUndo = (string message) {
@@ -5632,7 +5637,7 @@ unittest
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 	import std.algorithm : canFind;
-	import std.file : remove, tempDir, write;
+	import std.file : exists, remove, tempDir, write;
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
@@ -5660,8 +5665,17 @@ unittest
 	auto access = HistoryAccess(agent, profile, "session", path);
 	auto task = TaskData(tid, "local", tempDir());
 	task.agentName = "claude";
+	auto gitConfig = buildPath(scratch.path, "cydo-gitconfig-contiguity");
+	write(gitConfig, "[user]\n\tname = Test\n");
+	ProcessLaunch launch;
+	launch.nativeHistoryProfile = profile;
+	auto lease = launch.ownArtifacts();
+	launch.artifacts.adopt(gitConfig);
+	task.installLaunch(lease);
 	task.installProcessQueue(new TaskProcessQueue((ProcessState goal) {
 		write(path, current ~ suffix);
+		task.releaseLaunch();
+		assert(exists(gitConfig));
 		return resolve(goal);
 	}, ProcessState.Alive));
 	TaskMutationServiceHost host;
@@ -5679,11 +5693,10 @@ unittest
 	auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "undo",
 		revert_conversation: true, revert_files: true);
 	auto boundary = HistoryBoundary("undo", HistoryBoundaryKind.user, "undo");
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = profile;
 	(makeTestTaskMutationService(host)).fallbackUndoAfterStop(ws, tid, request, boundary,
 		access, launch);
 	drainNextTicks();
+	assert(!exists(gitConfig));
 	assert(agent.calls == 0 && readText(path) == current ~ suffix);
 	assert(replies.length == 1 && replies[0].canFind(
 		"Claude API message records must be contiguous among boundaries [line 4, field message.id]"));
@@ -5756,6 +5769,8 @@ unittest
 			revertFiles ? "previous-checkpoint" : "undo");
 		ProcessLaunch launch;
 		launch.nativeHistoryProfile = profile;
+		auto lease = launch.ownArtifacts();
+		scope (exit) lease.release();
 		(makeTestTaskMutationService(host)).fallbackUndoAfterStop(ws, tid, request, boundary,
 			access, launch);
 		drainNextTicks();
@@ -6456,6 +6471,12 @@ unittest
 	checkClaudeUndoAfterStop(false, ClaudeStopTail.compacted, HistoryOwner.none, null, true);
 }
 
+@("Claude fallback file undo keeps the stopped owner's Git config through rewind")
+unittest
+{
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, HistoryOwner.bound, holdRewind: true);
+}
+
 @("Claude fallback undo releases its history lease when file rewind fails")
 unittest
 {
@@ -6562,8 +6583,14 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		int calls;
 		string failure;
 		Promise!RewindResult pending;
-		override Promise!RewindResult rewindFiles(string, string, ProcessLaunch)
+		string liveGitConfig;
+		override Promise!RewindResult rewindFiles(string, string, ProcessLaunch launch)
 		{
+			if (liveGitConfig.length)
+			{
+				assert(launch.recipe.gitOverlay == liveGitConfig);
+				assert(exists(liveGitConfig));
+			}
 			order ~= "rewind";
 			++calls;
 			return pending is null ? resolve(RewindResult(failure is null, failure)) : pending;
@@ -6613,6 +6640,18 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	auto configuredProfile = profile;
 	ProcessLaunch launch;
 	launch.nativeHistoryProfile = profile;
+	if (owner == HistoryOwner.bound && revertFiles)
+	{
+		auto liveLaunch = launch;
+		agent.liveGitConfig = buildPath(scratch.path, "cydo-gitconfig-live-rewind");
+		write(agent.liveGitConfig, "[user]\n\tname = Test\n");
+		liveLaunch.recipe.gitOverlay = agent.liveGitConfig;
+		auto lease = liveLaunch.ownArtifacts();
+		liveLaunch.artifacts.adopt(agent.liveGitConfig);
+		task.installLaunch(lease);
+	}
+	else if (owner == HistoryOwner.bound)
+		task.installLaunch(launch);
 	auto dead = new Promise!ProcessState;
 	string historyAtWake, historyAtReply;
 	string[] replies;
@@ -6720,7 +6759,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 				order ~= "snapshot";
 			return pipeline.readHistorySnapshot(id, source);
 		},
-		requireLiveHistoryLaunch: (int, const ref HistoryAccess) => launch,
+		requireLiveHistoryLaunch: (int, const ref HistoryAccess) => task.copyLaunch(),
 		captureHistoryOperationLaunch: (int id, const ref HistoryAccess,
 			ref HistoryOperationLaunchContext captured, bool child, GitMetadataSource) {
 			assert(id == tid && !child && captured.history.profile == profile);
@@ -6834,6 +6873,10 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 			task.status = TaskStatus.failed;
 		}
 		ownerStopped = true;
+		if (owner == HistoryOwner.bound)
+			task.releaseLaunch();
+		if (agent.liveGitConfig.length)
+			assert(exists(agent.liveGitConfig));
 		dead.fulfill(ProcessState.Dead);
 		drainNextTicks();
 	}
@@ -6935,9 +6978,12 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	if (holdRewind)
 	{
 		const before = transcript ~ (waitForOwner ? tail : "");
-		assert(order == expected && agent.calls == 1 && exists(ownedFile), toJson(order));
+		if (owner == HistoryOwner.bound)
+			expected = ["stop", "grant", "snapshot", "rewind"];
+		auto rewindArtifact = owner == HistoryOwner.bound ? agent.liveGitConfig : ownedFile;
+		assert(order == expected && agent.calls == 1 && exists(rewindArtifact), toJson(order));
 		assert(task.historyOperations == 1 && replies.length == 0 && readText(path) == before);
-		if (stopTail == ClaudeStopTail.complete)
+		if (probeInsideDead && stopTail == ClaudeStopTail.complete)
 			queueUserWake();
 		if (forkDuringRewind)
 		{
@@ -6961,7 +7007,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		else
 			agent.pending.fulfill(RewindResult(rewindFailure is null, rewindFailure));
 		drainNextTicks();
-		assert(!exists(ownedFile));
+		assert(!exists(rewindArtifact));
 	}
 	if (probeInsideDead)
 	{
@@ -6991,6 +7037,8 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 
 	assert(replies.length == 1, toJson(replies));
 	assert(task.historyOperations == 0);
+	if (agent.liveGitConfig.length)
+		assert(!exists(agent.liveGitConfig));
 	auto after = readText(path);
 	if (rewindFailure !is null)
 	{

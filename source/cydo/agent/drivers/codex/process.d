@@ -2,7 +2,7 @@ module cydo.agent.drivers.codex.process;
 
 import cydo.foundation.observed : Observed;
 
-import cydo.runtime.launch.types : MemoryKill;
+import cydo.runtime.launch.types : LaunchLease, MemoryKill, ProcessLaunch;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
@@ -48,6 +48,7 @@ package struct ThreadRelease
 class AppServerProcess : NativeRunHost
 {
 	private InteractiveLaunch launch;
+	private LaunchLease launchLease;
 	package immutable string poolKey;
 	private Observed!AgentProcess process;
 	private AgentRpcCodec codec;
@@ -442,10 +443,17 @@ class AppServerProcess : NativeRunHost
 		settleStoppedTrees();
 	}
 
-	this(InteractiveLaunch launch, string poolKey)
+	this(InteractiveLaunch launch, string poolKey, ProcessLaunch processLaunch)
 	{
 		this.launch = launch;
 		this.poolKey = poolKey;
+		version (unittest)
+		{
+			if (processLaunch.artifacts !is null)
+				launchLease = processLaunch.hold();
+		}
+		else
+			launchLease = processLaunch.hold();
 		state_.bind(&notifyPublishedStateChanged);
 		process.bind(&notifyPublishedStateChanged);
 	}
@@ -457,7 +465,7 @@ class AppServerProcess : NativeRunHost
 
 	version (unittest) this(SandboxInitLaunch launch)
 	{
-		this(InteractiveLaunch(launch), null);
+		this(InteractiveLaunch(launch), null, ProcessLaunch.init);
 	}
 
 	package InteractiveLaunch modelCatalogLaunch()
@@ -1084,6 +1092,8 @@ class AppServerProcess : NativeRunHost
 
 	private void fanout(int status)
 	{
+		if (launchLease !is null)
+			launchLease.release();
 		auto held = startupEnding_.settle();
 		if (!held.isNull)
 			announceEnding(held.get.cause, held.get.reason);

@@ -345,18 +345,24 @@ version (Posix)
 	{
 		import core.sys.posix.fcntl : O_CLOEXEC, O_CREAT, O_EXCL, O_WRONLY, open;
 		import core.sys.posix.sys.stat : S_IRUSR, S_IWUSR;
+		import core.sys.posix.unistd : close, writeFd = write;
 		import std.exception : errnoEnforce;
 		import std.file : remove;
-		import std.stdio : File;
 		import std.string : toStringz;
 
 		auto fd = open(path.toStringz, O_CLOEXEC | O_CREAT | O_EXCL | O_WRONLY, S_IRUSR | S_IWUSR);
 		errnoEnforce(fd >= 0, "Create " ~ description ~ " " ~ path);
 		scope (failure) remove(path);
-		File file;
-		file.fdopen(fd, "wb");
-		file.rawWrite(content);
-		file.close();
+		{
+			scope (failure) close(fd);
+			while (content.length > 0)
+			{
+				auto written = writeFd(fd, content.ptr, content.length);
+				errnoEnforce(written > 0, "Write " ~ description ~ " " ~ path);
+				content = content[written .. $];
+			}
+		}
+		errnoEnforce(close(fd) == 0, "Close " ~ description ~ " " ~ path);
 	}
 
 	bool isReadableRegularFile(string path)

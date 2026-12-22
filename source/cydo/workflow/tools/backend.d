@@ -18413,7 +18413,7 @@ unittest
 	import ae.net.asockets : socketManager;
 	import cydo.runtime.config : CydoConfig;
 	import cydo.workflow.sessions.condition_waits : ConditionWaitsHost;
-	import cydo.workflow.sessions.task_runner : OperationLaunch;
+	import cydo.runtime.launch.types : ProcessLaunch;
 
 	auto task = TaskData(1, "local", "/project");
 	task.taskType = "waiter";
@@ -18422,7 +18422,7 @@ unittest
 	bool renderFails;
 	auto waits = new ConditionWaits(ConditionWaitsHost(
 		currentConfig: () => &config,
-		acquireOperationLaunch: id => resolve(OperationLaunch.init),
+		acquireOperationLaunch: (int id) { ProcessLaunch launch; return resolve(launch.ownArtifacts()); },
 		renderWakeMessage: (id, vars) {
 			if (renderFails)
 				throw new Exception("undefined wake variable");
@@ -18518,7 +18518,7 @@ unittest
 	import cydo.foundation.testing : HangGuard;
 	import cydo.runtime.config : CydoConfig;
 	import cydo.workflow.sessions.condition_waits : ConditionWaitsHost;
-	import cydo.workflow.sessions.task_runner : OperationLaunch;
+	import cydo.runtime.launch.types : ProcessLaunch;
 	import std.algorithm : canFind;
 	import std.file : exists, write;
 	import std.path : buildPath;
@@ -18539,7 +18539,8 @@ unittest
 		currentConfig: () => &config,
 		acquireOperationLaunch: (int id) {
 			++launches;
-			return resolve(OperationLaunch.init);
+			ProcessLaunch launch;
+			return resolve(launch.ownArtifacts());
 		},
 	));
 	auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
