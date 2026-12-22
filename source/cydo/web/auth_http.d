@@ -392,6 +392,7 @@ final class AuthGate
 			return;
 		}
 		auto next = sanitizeNext(form.get("next", ""));
+		auto persistent = form.get("persistent", "") == "on";
 		auto wait = limiter.tryBegin(conn.remoteAddressStr(null));
 		if (wait > typeof(wait).zero)
 		{
@@ -401,14 +402,13 @@ final class AuthGate
 			enum perSecond = 10_000_000;
 			auto seconds = ((hnsecs + perSecond - 1) / perSecond).to!string;
 			auto response = loginPage(next, HttpStatusCode.TooManyRequests,
-				"Too many attempts; try again in " ~ seconds ~ " s");
+				"Too many attempts; try again in " ~ seconds ~ " s", persistent);
 			response.headers["Retry-After"] = seconds;
 			conn.sendResponse(response);
 			return;
 		}
 		auto saved = credential.get;
 		auto password = form.get("password", "");
-		auto persistent = form.get("persistent", "") == "on";
 		auto secure = parseOrigin(request.headers.getAll("Origin")[0]).get.scheme == "https";
 
 		conn.conn.handleReadData = null;
@@ -418,12 +418,12 @@ final class AuthGate
 				return;
 			if (saved.epoch != epoch)
 			{
-				conn.sendResponse(loginPage(next, HttpStatusCode.Unauthorized, "The password was changed; try again."));
+				conn.sendResponse(loginPage(next, HttpStatusCode.Unauthorized, "The password was changed; try again.", persistent));
 				return;
 			}
 			if (!valid)
 			{
-				conn.sendResponse(loginPage(next, HttpStatusCode.Unauthorized, "Incorrect password."));
+				conn.sendResponse(loginPage(next, HttpStatusCode.Unauthorized, "Incorrect password.", persistent));
 				return;
 			}
 
@@ -436,7 +436,7 @@ final class AuthGate
 		}).ignoreResult();
 	}
 
-	private HttpResponseEx loginPage(string next, HttpStatusCode status, string error = "")
+	private HttpResponseEx loginPage(string next, HttpStatusCode status, string error = "", bool persistent = false)
 	{
 		import std.format : format;
 		import ae.utils.xml : encodeEntities;
@@ -446,12 +446,12 @@ final class AuthGate
 <input type="hidden" name="next" value="%s">
 <label for="password">Password</label>
 <input class="text-input" id="password" name="password" type="password" autocomplete="current-password" required autofocus>
-<label class="keep-signed-in"><input class="checkbox" name="persistent" type="checkbox">Keep me signed in</label>
+<label class="keep-signed-in"><input class="checkbox" name="persistent" type="checkbox"%s>Keep me signed in</label>
 <button class="btn" type="submit">Log in</button>
 </form>`;
 		auto content = credential.isNull
 			? "<p>" ~ lockedText ~ "</p>"
-			: form.format(encodeEntities(next));
+			: form.format(encodeEntities(next), persistent ? " checked" : "");
 		auto response = new HttpResponseEx;
 		response.setStatus(status);
 		response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self'; "

@@ -2766,6 +2766,16 @@ version (unittest) private string responseBody(HttpResponse response)
 	return cast(string) response.getContent().toGC();
 }
 
+version (unittest) private void assertKeepSignedIn(HttpResponse response, bool checked)
+{
+	import std.regex : ctRegex, matchFirst;
+
+	auto checkbox = responseBody(response).matchFirst(ctRegex!(`<input\b[^>]*\bname="persistent"[^>]*>`));
+	assert(!checkbox.empty, "Expected the Keep me signed in checkbox");
+	assert((!checkbox.hit.matchFirst(ctRegex!(`\schecked(?=[\s=>])`)).empty) == checked,
+		checked ? "Expected Keep me signed in to be ticked" : "Expected Keep me signed in to be unticked");
+}
+
 version (unittest) private string sessionCookie(HttpResponse response, bool secure = false, bool persistent = false)
 {
 	import std.string : indexOf;
@@ -2958,10 +2968,15 @@ unittest // Login requires Origin and gives an error without a cookie on bad cre
 
 	auto form = auth.get("/_/auth/login");
 	assert(form.headers.get("Referrer-Policy", "") == "same-origin");
-	auto wrong = auth.post("/_/auth/login", "password=wrong");
-	assert(wrong.status == HttpStatusCode.Unauthorized);
-	assert(wrong.headers.getAll("Set-Cookie").length == 0);
-	assert(responseBody(wrong).canFind("Incorrect password.") && responseBody(wrong).canFind("<form"));
+	assertKeepSignedIn(form, false);
+	foreach (checked; [false, true])
+	{
+		auto wrong = auth.post("/_/auth/login", checked ? "password=wrong&persistent=on" : "password=wrong");
+		assert(wrong.status == HttpStatusCode.Unauthorized);
+		assert(wrong.headers.getAll("Set-Cookie").length == 0);
+		assert(responseBody(wrong).canFind("Incorrect password.") && responseBody(wrong).canFind("<form"));
+		assertKeepSignedIn(wrong, checked);
+	}
 }
 
 unittest // Direct HTTP and HTTPS proxy origins issue distinct cookies, both accepted on replay.
@@ -3084,15 +3099,21 @@ unittest // A verifier already running at a credential swap cannot create a sess
 	scope (exit) eventLoop.close();
 	AuthGate gate;
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) {
-		eventLoop.runWait({ gate.setCredential(testPassword("second")); });
+		eventLoop.runWait({
+			gate.setCredential(testPassword(saved.epoch == "first" ? "second" : "first"));
+		});
 		return true;
 	});
 	gate = auth.gate;
 
-	auto result = auth.post("/_/auth/login", "password=correct");
-	assert(result.status == HttpStatusCode.Unauthorized);
-	assert(result.headers.getAll("Set-Cookie").length == 0);
-	assert(responseBody(result).canFind("password was changed"));
+	foreach (checked; [false, true])
+	{
+		auto result = auth.post("/_/auth/login", checked ? "password=correct&persistent=on" : "password=correct");
+		assert(result.status == HttpStatusCode.Unauthorized);
+		assert(result.headers.getAll("Set-Cookie").length == 0);
+		assert(responseBody(result).canFind("password was changed"));
+		assertKeepSignedIn(result, checked);
+	}
 }
 
 unittest // The eleventh attempt from the same peer is rejected before verification.
@@ -3106,9 +3127,13 @@ unittest // The eleventh attempt from the same peer is rejected before verificat
 		assert(auth.post("/_/auth/login", "password=wrong").status == HttpStatusCode.Unauthorized);
 	assert(verifications == 10);
 
-	auto limited = auth.post("/_/auth/login", "password=wrong");
-	assert(limited.status == HttpStatusCode.TooManyRequests);
-	assert(limited.headers.get("Retry-After", "").to!int > 0);
+	foreach (checked; [false, true])
+	{
+		auto limited = auth.post("/_/auth/login", checked ? "password=wrong&persistent=on" : "password=wrong");
+		assert(limited.status == HttpStatusCode.TooManyRequests);
+		assert(limited.headers.get("Retry-After", "").to!int > 0);
+		assertKeepSignedIn(limited, checked);
+	}
 	assert(verifications == 10);
 }
 
