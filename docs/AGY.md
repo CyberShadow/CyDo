@@ -72,7 +72,9 @@ bypass. `permissions.auto_mode` is Claude-only.
 
 Quota is polled with `agy usage --json` while a session runs, and only
 when the profile is the default one. A custom `ANTIGRAVITY_APP_DATA_DIR`
-reports no quota. Antigravity cannot be a member of an account-wide plan
+reports no quota. The sidebar shows the Gemini limits on tasks with a
+Gemini model and the Claude and GPT limits on tasks with any other model;
+hover over it to see the rest. Antigravity cannot be a member of an account-wide plan
 usage pool, and config validation rejects a `score` pool that includes it.
 
 The profile directory must be readable and writable in the sandbox. CyDo

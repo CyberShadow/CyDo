@@ -1,6 +1,6 @@
 module cydo.domain.usage.model_keys;
 
-import std.algorithm : canFind;
+import std.algorithm : canFind, startsWith;
 import std.typecons : Nullable;
 
 import cydo.domain.usage.claude_usage : claudeModelFamily;
@@ -18,9 +18,11 @@ Nullable!string usageModelKey(AgentDriver driver, string model)
 			return claudeModelFamily(model);
 		case AgentDriver.codex:
 			return Nullable!string(model);
+		case AgentDriver.agy:
+			// Antigravity has one quota family for Gemini and one for third-party models.
+			return Nullable!string(model.startsWith("gemini-") ? "gemini" : "3p");
 		case AgentDriver.copilot:
 		case AgentDriver.pi:
-		case AgentDriver.agy:
 		case AgentDriver.opencode:
 			return Nullable!string.init;
 	}
@@ -50,6 +52,11 @@ unittest
 	assert(usageModelKey(AgentDriver.codex, "gpt-5.6-sol").get == "gpt-5.6-sol");
 	assert(usageModelKey(AgentDriver.copilot, "opus").isNull);
 	assert(usageModelKey(AgentDriver.pi, "opus").isNull);
+	foreach (model, expected; [
+		"gemini-4-neon": "gemini", "gemini-pro-orchestrator": "gemini",
+		"claude-opus-5-5": "3p",
+	])
+		assert(usageModelKey(AgentDriver.agy, model).get == expected);
 }
 
 unittest

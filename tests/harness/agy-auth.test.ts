@@ -286,8 +286,10 @@ workspaces:
 
     const view = await taskView(client, tid);
     const rows = view.locator(".sidebar-account .account-usage-row");
-    await expect(rows).toHaveCount(expectedRows.length);
-    for (const [i, expected] of expectedRows.entries()) {
+    // The task runs a Gemini model, so the third-party limits have no bars.
+    const visibleRows = expectedRows.slice(0, 2);
+    await expect(rows).toHaveCount(visibleRows.length);
+    for (const [i, expected] of visibleRows.entries()) {
       const row = rows.nth(i);
       await expect(row.locator(".account-usage-label")).toHaveText(
         expected.label,
@@ -296,6 +298,12 @@ workspaces:
         expected.value,
       );
     }
+    await expect(
+      view.locator(".sidebar-account .account-usage"),
+    ).toHaveAttribute(
+      "title",
+      "Account usage\nOther limits: Claude and GPT models (Week) 0%, Claude and GPT models (5h) 0%",
+    );
   },
 );
 

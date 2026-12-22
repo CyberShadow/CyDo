@@ -3676,6 +3676,11 @@ PlanUsageReport parseAgyUsageReport(string json)
 				measure: PlanUsageMeasure(PlanUsageMeasureKind.percent,
 					Nullable!double((1.0 - bucket.remaining_fraction) * 100.0)),
 				period: Nullable!Duration(weekly ? 7.days : 5.hours));
+			// Buckets of an unrecognized family apply to every model.
+			if (bucket.id.startsWith("gemini-"))
+				row.models = ["gemini"];
+			else if (bucket.id.startsWith("3p-"))
+				row.models = ["3p"];
 			if (bucket.reset_time.length > 0)
 				row.resetsAt = SysTime.fromISOExtString(bucket.reset_time).toUnixTime!long;
 			report.rows ~= row;
@@ -3725,8 +3730,10 @@ unittest
 	assert(report.rows.map!(row => row.id).array ==
 		["model:gemini-weekly", "model:gemini-5h", "model:3p-weekly", "model:3p-5h"]);
 	assert(report.rows.map!(row => row.period.get).array == [7.days, 5.hours, 7.days, 5.hours]);
+	assert(report.rows.map!(row => row.models.get).array ==
+		[["gemini"], ["gemini"], ["3p"], ["3p"]]);
 	foreach (ref row; report.rows)
-		assert(row.models.isNull && row.measure.kind == PlanUsageMeasureKind.percent);
+		assert(row.measure.kind == PlanUsageMeasureKind.percent);
 	assert(report.rows[0].label == "Gemini Models (Week)");
 	assert(report.rows[1].label == "Gemini Models (5h)");
 	assert(report.rows[2].label == "Claude and GPT models (Week)");
@@ -3740,6 +3747,9 @@ unittest
 		assert(isClose(window.measure.utilization.get, 0.0));
 		assert(window.resetsAt.isNull);
 	}
+
+	auto unknown = parseAgyUsageReport(sample.replace(`"3p-`, `"other-`));
+	assert(unknown.rows[2].models.isNull && unknown.rows[3].models.isNull);
 
 	assertThrown!Exception(parseAgyUsageReport(sample.replace(`"name": "usage"`, `"name": "other"`)));
 }
