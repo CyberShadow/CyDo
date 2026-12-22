@@ -4064,6 +4064,26 @@ export function useTaskManager(
       }
     };
 
+    // An acknowledgement that was received still applies when its frame is
+    // dropped with the connection, or the write would be made again. The epoch
+    // is closed by now, so applying one writes nothing.
+    const applyAcknowledgements = (dropped: readonly BufferedMsg[]) => {
+      for (const item of dropped) {
+        if (item.kind === "draftUpdated") {
+          const { msg } = item;
+          const op = composers.current.get(msg.tid)?.model.op;
+          if (op && msg.correlation_id === op.correlation)
+            handleDraftUpdatedMessage(msg);
+        } else if (
+          item.kind === "control" &&
+          item.msg.type === "task_created" &&
+          (correlationToEditorRef.current.has(item.msg.correlation_id) ||
+            settingsCreateRef.current?.correlation === item.msg.correlation_id)
+        )
+          handleControlMessage(new Set(), item.msg);
+      }
+    };
+
     conn.onStatusChange = (status) => {
       setConnectionStatus(status);
       if (status === "disconnected") {
@@ -4071,6 +4091,7 @@ export function useTaskManager(
         connectionEpochRef.current++;
         openConnectionEpochRef.current = null;
         cancelPendingFlush();
+        applyAcknowledgements(buffer);
         deletedHistoryRequestsRef.current.clear();
         for (const tid of unsendRequestsRef.current.keys())
           endUnsendDelivery(tid);

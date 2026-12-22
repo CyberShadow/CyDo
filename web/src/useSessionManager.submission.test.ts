@@ -10564,8 +10564,9 @@ describe("submission acknowledgement routing", () => {
     testState.route.tid = null;
     await act(() => connection.onStatusChange?.("connected"));
     await bootstrapProject();
+    // The text went with the acknowledged task, not back to New Task.
     expect((await renderManager()).draftView).toMatchObject({
-      text: "editing create before acknowledgement",
+      text: "",
       remoteTid: null,
     });
     await act(() =>
@@ -10580,6 +10581,157 @@ describe("submission acknowledgement routing", () => {
     });
     expect(connection.deleteTask.mock.calls).toEqual([[91]]);
   });
+  describe("a write whose acknowledgement is dropped by a disconnect", () => {
+    const tid = 42;
+    const typed = "typed before the disconnect";
+
+    async function reconnect(draft: string, draftRev: number) {
+      const connection = testState.connection!;
+      await act(() => {
+        connection.onStatusChange?.("connected");
+        connection.onControlMessage?.(serverStatus());
+        connection.onControlMessage?.(
+          tasksList([
+            {
+              ...activeSnapshot(tid),
+              isProcessing: false,
+              draft,
+              draft_rev: draftRev,
+            },
+          ]),
+        );
+      });
+      await flushAnimationFrames();
+      return manager!.ordinaryDraftStore.read(manager!.getByTid(tid)!.uuid);
+    }
+
+    /** Write, then disconnect with the receipt unapplied or never received. */
+    async function writeAndDisconnect(
+      kind: "set_draft" | "seal_draft",
+      receipt: boolean,
+    ) {
+      const { connection, task } = await seedOrdinaryTask(tid, "");
+      await act(() => {
+        manager!.ordinaryDraftStore.edit(task.uuid, typed);
+        if (kind === "set_draft") manager!.saveDraft(tid, "edit");
+        else expect(manager!.send(task.uuid, typed, [])).toBe(true);
+      });
+      const request = connection.writeComposer.mock.lastCall![0];
+      expect(request.type).toBe(kind);
+      testState.hidden = false;
+      await act(() => {
+        if (receipt)
+          connection.onControlMessage?.(
+            draftUpdatedMessage(
+              tid,
+              request.base_rev + 1,
+              kind === "set_draft" ? typed : "",
+              requireWriteId(request.correlation_id),
+            ),
+          );
+        connection.onStatusChange?.("disconnected");
+      });
+      testState.hidden = true;
+      return connection;
+    }
+
+    it.each([true, false])(
+      "saves a draft again only if unacknowledged (received: %s)",
+      async (received) => {
+        const connection = await writeAndDisconnect("set_draft", received);
+        // Another client has rewritten an acknowledged save meanwhile.
+        const text = received
+          ? await reconnect("written elsewhere", 2)
+          : await reconnect("", 0);
+        expect(text).toBe(received ? "written elsewhere" : typed);
+        expect(connection.writeComposer).toHaveBeenCalledTimes(
+          received ? 1 : 2,
+        );
+      },
+    );
+
+    it.each([true, false])(
+      "keeps one copy of a sent message (received: %s)",
+      async (received) => {
+        const connection = await writeAndDisconnect("seal_draft", received);
+        expect(await reconnect("", received ? 1 : 0)).toBe(
+          received ? "" : typed,
+        );
+        expect(sealRequests(connection)).toHaveLength(1);
+      },
+    );
+
+    it("returns a Send queued behind an acknowledged save", async () => {
+      const { connection, task } = await seedOrdinaryTask(tid, "");
+      await act(() => {
+        manager!.ordinaryDraftStore.edit(task.uuid, typed);
+        manager!.saveDraft(tid, "edit");
+        expect(manager!.send(task.uuid, typed, [])).toBe(true);
+      });
+      const save = connection.writeComposer.mock.lastCall![0];
+      testState.hidden = false;
+      await act(() => {
+        connection.onControlMessage?.(
+          draftUpdatedMessage(
+            tid,
+            save.base_rev + 1,
+            typed,
+            requireWriteId(save.correlation_id),
+          ),
+        );
+        connection.onStatusChange?.("disconnected");
+      });
+      testState.hidden = true;
+
+      expect(await reconnect(typed, 1)).toBe(typed);
+      expect(sealRequests(connection)).toEqual([]);
+    });
+
+    it.each([true, false])(
+      "creates a task again only if unacknowledged (received: %s)",
+      async (received) => {
+        const correlationId = await prepareCreatingDraft();
+        const connection = testState.connection!;
+        testState.hidden = false;
+        await act(() => {
+          if (received)
+            connection.onControlMessage?.(
+              taskCreatedMessage({
+                agent_name: "agent",
+                tid: 93,
+                workspace: "source",
+                project_path: "/source-project",
+                correlation_id: correlationId,
+              }),
+            );
+          connection.onStatusChange?.("disconnected");
+        });
+        testState.hidden = true;
+        await act(() => connection.onStatusChange?.("connected"));
+        await bootstrapProject();
+        // Unacknowledged text returns to New Task, to be created again.
+        if (!received) {
+          expect((await renderManager()).draftView).toMatchObject({
+            text: "editing create before acknowledgement",
+            remoteTid: null,
+          });
+          return;
+        }
+        await act(() =>
+          connection.onControlMessage?.(
+            taskUpdateFixture(persistedSnapshot(93, "")),
+          ),
+        );
+        testState.route.tid = "93";
+        expect((await renderManager()).draftView).toMatchObject({
+          editorId: "task:93",
+          text: "editing create before acknowledgement",
+        });
+        expect(connection.createTask).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+
   it("flushes two detached deferred saves to their exact tids on pagehide", async () => {
     const window = new EventTarget();
     const restoreWindow = Object.getOwnPropertyDescriptor(globalThis, "window");

@@ -295,7 +295,13 @@ export function reduceComposer(
           op: undefined,
           base: next,
         };
-        if (op.kind === "set" && op.queued) seal(op.queued, model.local);
+        if (op.kind === "set" && op.queued) {
+          if (connected) seal(op.queued, model.local);
+          else {
+            model = { ...model, local: prepend(op.queued.text, model.local) };
+            prepended = true;
+          }
+        }
       } else {
         prepended = frame.op === "recall" || frame.op === "return";
         const pristine = clean(model);
