@@ -8,14 +8,12 @@ const resourceIcons = {
 } as const;
 
 import { DraftIndicator } from "./TaskTypeIcon";
-import { createContext } from "preact";
-import type { AgentUsageMessage, UiConfig } from "../protocol";
-import { AccountUsage } from "./AccountUsage";
+import type { ComponentChildren } from "preact";
+import type { UiConfig } from "../protocol";
 import { buildTree, flattenTree, projectSidebarTasks } from "../sidebarLayout";
 import { memo } from "preact/compat";
 import {
   useCallback,
-  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -26,14 +24,12 @@ import {
   captureSidebarScroll,
   revealSidebarSelection,
 } from "../sidebarScroll.js";
-import { parseTaskId, type TaskHref } from "../routing";
+import type { TaskHref } from "../routing";
 import { useTaskRoutes } from "./TaskLink";
 import { useTaskIndex, useTidProjection } from "../useTaskStore";
 import {
   attentionTids,
   sidebarRow,
-  taskUsageModel,
-  taskUsageAgent,
   type AttentionKey,
 } from "../taskProjections";
 import { ensureIconStyles, taskIconName } from "./TaskTypeIcon";
@@ -409,32 +405,7 @@ interface Props {
   onOpenSearch?: () => void;
   onArchive?: (tid: number) => void;
   ui?: UiConfig;
-}
-
-export const AgentUsageContext = createContext<
-  Readonly<Record<string, AgentUsageMessage>>
->({});
-
-function SidebarAccountUsage({
-  activeTaskId,
-  ui,
-}: Pick<Props, "activeTaskId" | "ui">) {
-  const agentUsage = useContext(AgentUsageContext);
-  const usageAgent = useTidProjection(
-    parseTaskId(activeTaskId),
-    taskUsageAgent,
-  );
-  const usageModel = useTidProjection(
-    parseTaskId(activeTaskId),
-    taskUsageModel,
-  );
-  return (
-    <AccountUsage
-      accountUsage={usageAgent ? agentUsage[usageAgent] : undefined}
-      usageModel={usageModel ?? ""}
-      ui={ui}
-    />
-  );
+  accountUsage?: ComponentChildren;
 }
 
 export const Sidebar = memo(function Sidebar({
@@ -457,6 +428,7 @@ export const Sidebar = memo(function Sidebar({
   onOpenSearch,
   onArchive,
   ui,
+  accountUsage,
 }: Props) {
   const structure = useTaskIndex("sidebar");
   const draftTids = useMemo(
@@ -735,7 +707,7 @@ export const Sidebar = memo(function Sidebar({
           )}
         </div>
       </div>
-      <SidebarAccountUsage activeTaskId={activeTaskId} ui={ui} />
+      {accountUsage}
       <div
         class="sidebar-list-wrapper"
         data-glow-above={glowAbove === "none" ? undefined : glowAbove}

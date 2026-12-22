@@ -1,8 +1,39 @@
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { AgentType } from "./agent";
 
 const mockUrl = "http://127.0.0.1:9000";
+
+export function usageHistoryProvider(agentType: AgentType) {
+  if (agentType !== "codex") {
+    throw new Error(
+      `Usage history browser test has no plan profile for ${agentType}`,
+    );
+  }
+
+  const resetsAt = Math.floor(Date.now() / 1000) + 9_000;
+  return {
+    backendEnv: { OPENAI_API_KEY: "" },
+    prepareProfile(env: NodeJS.ProcessEnv) {
+      assert.ok(
+        env.CODEX_HOME,
+        "Usage history browser test requires CODEX_HOME",
+      );
+      writeCodexChatgptProfile(env.CODEX_HOME);
+    },
+    setUtilization(utilization: number) {
+      return setCodexUsage({
+        plan_type: "plus",
+        rate_limit: codexUsageLimits(
+          codexUsageWindow(utilization, 300, resetsAt),
+        ),
+        credits: null,
+        additional_rate_limits: null,
+      });
+    },
+  };
+}
 
 export async function configureUsage(
   configDir: string,

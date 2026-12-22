@@ -866,6 +866,7 @@ describe("Connection client behavior", () => {
     const usage: AgentUsageMessage = {
       type: "agent_usage",
       agent: "claude",
+      provider_account_label: "claude",
       updated_at: 1715702400,
       rows: [
         {

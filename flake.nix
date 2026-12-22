@@ -506,6 +506,7 @@
           "harness-ui/semantic-shell-helpers.ts"
         ];
         "ui/shell-parser-assets.spec.ts" = [ "ui/export-cdn-fixtures.ts" ];
+        "ui/usage-history.spec.ts" = [ "lib/plan-usage.ts" ];
         "ui/discover.spec.ts" = [ "ui/discover-helpers.ts" ];
         "harness-ui/image-paste.spec.ts" = [ "harness-ui/image-paste-helpers.ts" ];
         "harness-ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
@@ -767,7 +768,7 @@
             inherit version;
             src = frontendSrc;
             inherit nodejs;
-            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
+            npmDepsHash = "sha256-UNbZ97Wvy4dkvV0MvNoAjZWBDojwZaThCHsARck5eoE=";
 
             buildPhase = ''
               runHook preBuild
@@ -796,7 +797,7 @@
             inherit version;
             src = frontendSrc;
             inherit nodejs;
-            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
+            npmDepsHash = "sha256-UNbZ97Wvy4dkvV0MvNoAjZWBDojwZaThCHsARck5eoE=";
             dontNpmBuild = true;
 
             installPhase = ''
@@ -2221,7 +2222,7 @@
             version = "0.1.0";
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
+            npmDepsHash = "sha256-UNbZ97Wvy4dkvV0MvNoAjZWBDojwZaThCHsARck5eoE=";
             postPatch = ''
               mkdir -p workspace/web
               ln -s "$PWD/src" "$PWD/tsconfig.json" "$PWD/node_modules" workspace/web/
@@ -2803,7 +2804,7 @@
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
+            npmDepsHash = "sha256-UNbZ97Wvy4dkvV0MvNoAjZWBDojwZaThCHsARck5eoE=";
 
             buildPhase = ''
               runHook preBuild
@@ -2821,7 +2822,7 @@
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
+            npmDepsHash = "sha256-UNbZ97Wvy4dkvV0MvNoAjZWBDojwZaThCHsARck5eoE=";
 
             buildPhase = ''
               runHook preBuild
@@ -2838,7 +2839,7 @@
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
+            npmDepsHash = "sha256-UNbZ97Wvy4dkvV0MvNoAjZWBDojwZaThCHsARck5eoE=";
 
             buildPhase = ''
               runHook preBuild
@@ -2855,7 +2856,7 @@
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
+            npmDepsHash = "sha256-UNbZ97Wvy4dkvV0MvNoAjZWBDojwZaThCHsARck5eoE=";
 
             buildPhase = ''
               runHook preBuild
@@ -2873,7 +2874,7 @@
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
+            npmDepsHash = "sha256-UNbZ97Wvy4dkvV0MvNoAjZWBDojwZaThCHsARck5eoE=";
 
             nativeBuildInputs = [ (testPython pkgs) self.packages.${system}.reference-parity ];
             CYDO_TEST_PYTHON = "${testPython pkgs}/bin/python3";

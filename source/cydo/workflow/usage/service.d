@@ -75,9 +75,9 @@ class PlanUsageService
 
 	this(void delegate(string) broadcast, void delegate() delegate(MonoTime, void delegate()) arm,
 		MonoTime delegate() now, long delegate() nowUnix,
-		void delegate(string, PlanUsageReport, long) recordPlanReport)
+		void delegate(string, PlanUsageReport, long) recordPlanReport, string delegate(string) accountLabel)
 	{
-		tracker_ = new AgentUsageTracker();
+		tracker_ = new AgentUsageTracker(accountLabel);
 		broadcast_ = broadcast;
 		arm_ = arm;
 		now_ = now;
@@ -191,6 +191,9 @@ class PlanUsageService
 			if (driverSupportsPlanUsage(agent.driver.value))
 				periods[name] = agent.effectiveUsagePollingPeriod(agent.driver.value);
 		periods_ = periods;
+
+		foreach (payload; tracker_.accountLabelChanges(nowUnix_()))
+			broadcast_(payload);
 
 		foreach (agentName, schedule; schedules_)
 			updateTimer(agentName, schedule, periodForAgent(schedule.agentName, schedule.driver));
@@ -455,7 +458,7 @@ version (unittest)
 				broadcasts ~= payload;
 			}, &arm, () => now, () => nowUnix, (string agent, PlanUsageReport report, long observedAt) {
 				reports ~= RecordedReport(agent, report, observedAt);
-			});
+			}, name => name == "personal" ? "shared" : name);
 			if (disablePolling)
 				configure("{claude: {usage_polling_period: never}, "
 					~ "personal: {driver: claude, usage_polling_period: never}}");
@@ -1471,4 +1474,16 @@ unittest // An unsupported registration replaces old usage until a supported sou
 	assert(fixture.service.snapshotMessages() == fixture.broadcasts[$ - 1 .. $]);
 	auto freshRows = fixture.service.rowsFor("agy", fixture.nowUnix);
 	assert(freshRows.length == 1 && freshRows[0].row.id == "seven_day");
+}
+
+unittest // The broadcast and snapshot both identify the account used for history.
+{
+	import cydo.protocol : AgentUsageMessage;
+
+	auto fixture = new UsageTestFixture;
+	fixture.service.sessionStarted(1, new TestUsageSource, "personal", AgentDriver.claude);
+	fixture.service.observeReport(1, PlanUsageReport(null, false, "2099-01-01T00:00:00Z"));
+	auto message = jsonParse!AgentUsageMessage(fixture.broadcasts[0]);
+	assert(message.agent == "personal" && message.provider_account_label == "shared");
+	assert(fixture.service.snapshotMessages()[0] == fixture.broadcasts[0]);
 }

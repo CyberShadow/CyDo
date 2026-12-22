@@ -18,8 +18,9 @@ function getInitialTheme(): Theme {
 export function useTheme() {
   const [theme, setTheme] = useState<Theme>(getInitialTheme);
 
+  // Descendants read computed colours in layout effects, which run before ours.
+  document.documentElement.dataset.theme = theme;
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
     localStorage.setItem("theme", theme);
   }, [theme]);
 

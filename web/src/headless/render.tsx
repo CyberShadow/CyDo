@@ -130,12 +130,14 @@ if (typeof document === "undefined") {
 }
 const [
   { SessionView },
-  { AgentUsageContext, Sidebar },
+  { Sidebar },
+  { AgentUsageContext, SidebarAccountUsage },
   { TaskRoutesContext },
   { WelcomePage },
 ] = await Promise.all([
   import("../components/SessionView"),
   import("../components/Sidebar"),
+  import("../components/SidebarAccountUsage"),
   import("../components/TaskLink"),
   import("../components/WelcomePage"),
 ]);
@@ -328,6 +330,7 @@ function sidebarMarkup(
         getTaskHref={getTaskHref}
         onOpenSearch={unexpectedInteraction}
         onArchive={unexpectedInteraction}
+        accountUsage={<SidebarAccountUsage activeTaskId={activeTaskId} />}
       />
     </AgentUsageContext.Provider>
   );

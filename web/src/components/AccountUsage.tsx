@@ -112,10 +112,12 @@ export function AccountUsage({
   accountUsage,
   usageModel,
   ui,
+  onOpenHistory,
 }: {
   accountUsage?: AgentUsageMessage;
   usageModel: string;
   ui?: UiConfig;
+  onOpenHistory?: (account: string) => void;
 }) {
   const remaining = ui?.usage?.remaining ?? false;
   const nowSeconds = Date.now() / 1000;
@@ -158,7 +160,16 @@ export function AccountUsage({
         </span>
       )}
       {showAccountUsage && (
-        <div class="account-usage" title={`Account usage${otherLimits}`}>
+        <button
+          type="button"
+          class="btn account-usage"
+          aria-label="Open usage history"
+          title={`Account usage${otherLimits}`}
+          onClick={(event) => {
+            event.currentTarget.focus();
+            onOpenHistory?.(accountUsage!.provider_account_label);
+          }}
+        >
           {visibleRows.map((row) => {
             const pct = usagePercent(row.measure);
             const color =
@@ -174,7 +185,7 @@ export function AccountUsage({
                     );
             const shownPct = displayedPercent(row, remaining);
             return (
-              <div
+              <span
                 key={row.id}
                 class="account-usage-row"
                 title={usageTitle(row, shownPct, remaining) + otherLimits}
@@ -192,10 +203,10 @@ export function AccountUsage({
                 <span class="account-usage-value">
                   {usageValueText(shownPct)}
                 </span>
-              </div>
+              </span>
             );
           })}
-        </div>
+        </button>
       )}
     </div>
   );

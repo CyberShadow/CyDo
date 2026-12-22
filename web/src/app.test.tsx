@@ -391,12 +391,14 @@ vi.mock("preact-iso", async (importOriginal) => {
 
 vi.mock("./components/Sidebar", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./components/Sidebar")>();
+  const { AgentUsageContext } =
+    await import("./components/SidebarAccountUsage");
   return {
     ...actual,
     Sidebar: (
       props: Parameters<typeof import("./components/Sidebar").Sidebar>[0],
     ) => {
-      const agentUsage = useContext(actual.AgentUsageContext);
+      const agentUsage = useContext(AgentUsageContext);
       const agent = useTidProjection(
         props.activeTaskId === null ? null : Number(props.activeTaskId),
         taskUsageAgent,
@@ -559,6 +561,7 @@ function makeAgentUsage(agent: string, utilization: number, updatedAt = 1) {
   return {
     type: "agent_usage" as const,
     agent,
+    provider_account_label: agent,
     updated_at: updatedAt,
     rows: [
       {

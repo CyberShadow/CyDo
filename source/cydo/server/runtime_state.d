@@ -134,7 +134,7 @@ final class RuntimeState
 				return &timer.cancel;
 			}, () => MonoTime.currTime, nowUnix,
 			(name, report, observedAt) => usageHistory_.recordPlanReport(
-				providerAccountLabel(name), report, observedAt));
+				providerAccountLabel(name), report, observedAt), &providerAccountLabel);
 	}
 
 	private string providerAccountLabel(string name)
@@ -966,7 +966,8 @@ unittest
 	auto pools = state.preparePools(state.config);
 	state.poolAllocator.commit(pools);
 	auto persistence = Persistence(":memory:", Durability.fast);
-	auto service = state.createPlanUsageService(&persistence, (string payload) {});
+	string[] broadcasts;
+	auto service = state.createPlanUsageService(&persistence, (string payload) { broadcasts ~= payload; });
 	service.configChanged(state.config);
 
 	foreach (tid, expected; ["interactive", "automatic", "fallback"])
@@ -1001,7 +1002,18 @@ unittest
 	write(path, relabeled);
 	auto result = state.testReload();
 	assert(result.rejection is null, result.rejection);
+	broadcasts = null;
 	service.configChanged(state.config);
+	import cydo.protocol : AgentUsageMessage;
+	import cydo.foundation.json : jsonParse;
+
+	assert(broadcasts.length == 1);
+	auto relabeledUsage = jsonParse!AgentUsageMessage(broadcasts[0]);
+	assert(relabeledUsage.agent == "interactive" && relabeledUsage.provider_account_label == "renamed");
+	assert(relabeledUsage.rows[0].measure.utilization.get == 25);
+	service.configChanged(state.config);
+	assert(broadcasts.length == 1);
+
 	observe(1, 35);
 	observe(2, 45);
 

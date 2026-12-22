@@ -82,6 +82,7 @@ private struct UsageError
 private struct AgentUsage
 {
 	long updatedAt;
+	string accountLabel;
 	RowState[string] rows;
 	string[] rowOrder;
 	MonoTime completeReportAt;
@@ -92,6 +93,12 @@ private struct AgentUsage
 class AgentUsageTracker
 {
 	private AgentUsage[string] usageByAgent;
+	private string delegate(string) accountLabel_;
+
+	this(string delegate(string) accountLabel)
+	{
+		accountLabel_ = accountLabel;
+	}
 
 	string[] snapshotMessages(long nowUnix)
 	{
@@ -99,6 +106,22 @@ class AgentUsageTracker
 		foreach (agent, ref state; usageByAgent)
 			if (state.updatedAt != 0)
 				payloads ~= toJson(buildAgentUsageMessage(agent, state, nowUnix));
+		return payloads;
+	}
+
+	string[] accountLabelChanges(long nowUnix)
+	{
+		string[] payloads;
+		foreach (agent, ref state; usageByAgent)
+		{
+			if (state.updatedAt == 0)
+				continue;
+			auto label = accountLabel_(agent);
+			if (label == state.accountLabel)
+				continue;
+			state.accountLabel = label;
+			payloads ~= toJson(buildAgentUsageMessage(agent, state, nowUnix));
+		}
 		return payloads;
 	}
 
@@ -142,6 +165,7 @@ class AgentUsageTracker
 			return null;
 		state.error = error;
 		state.updatedAt = nowUnix;
+		state.accountLabel = accountLabel_(agent);
 		return toJson(buildAgentUsageMessage(agent, *state, nowUnix));
 	}
 
@@ -153,7 +177,7 @@ class AgentUsageTracker
 			&& !state.error.isNull && state.error.get == error)
 			return null;
 
-		*state = AgentUsage(updatedAt: nowUnix, error: Nullable!UsageError(error));
+		*state = AgentUsage(updatedAt: nowUnix, accountLabel: accountLabel_(agent), error: Nullable!UsageError(error));
 		return toJson(buildAgentUsageMessage(agent, *state, nowUnix));
 	}
 
@@ -238,9 +262,32 @@ class AgentUsageTracker
 		if (changed)
 		{
 			state.updatedAt = nowUnix;
+			state.accountLabel = accountLabel_(agent);
 			payload = toJson(buildAgentUsageMessage(agent, *state, nowUnix));
 		}
 		return changed;
+	}
+
+	private AgentUsageMessage buildAgentUsageMessage(string agent, ref AgentUsage state, long nowUnix)
+	{
+		AgentUsageMessage msg;
+		msg.agent = agent;
+		msg.provider_account_label = state.accountLabel;
+		msg.updated_at = state.updatedAt;
+		msg.credential_expires_at = state.credentialExpiresAt;
+		if (!state.error.isNull)
+			msg.error = state.error.get.message;
+		foreach (usage; effectiveRows(state, nowUnix))
+		{
+			auto row = usage.row;
+			Nullable!long periodSeconds;
+			if (!row.period.isNull)
+				periodSeconds = row.period.get.total!"seconds";
+			msg.rows ~= AgentUsageRowMessage(row.id, row.label, row.models,
+				AgentUsageMeasureMessage(row.measure.kind, row.measure.utilization),
+				row.resetsAt, periodSeconds, row.status, usage.observedAtUnix);
+		}
+		return msg;
 	}
 }
 
@@ -266,26 +313,6 @@ private EffectiveUsageRow[] effectiveRows(ref AgentUsage state, long nowUnix)
 	return rows;
 }
 
-private AgentUsageMessage buildAgentUsageMessage(string agent, ref AgentUsage state, long nowUnix)
-{
-	AgentUsageMessage msg;
-	msg.agent = agent;
-	msg.updated_at = state.updatedAt;
-	msg.credential_expires_at = state.credentialExpiresAt;
-	if (!state.error.isNull)
-		msg.error = state.error.get.message;
-	foreach (usage; effectiveRows(state, nowUnix))
-	{
-		auto row = usage.row;
-		Nullable!long periodSeconds;
-		if (!row.period.isNull)
-			periodSeconds = row.period.get.total!"seconds";
-		msg.rows ~= AgentUsageRowMessage(row.id, row.label, row.models,
-			AgentUsageMeasureMessage(row.measure.kind, row.measure.utilization),
-			row.resetsAt, periodSeconds, row.status, usage.observedAtUnix);
-	}
-	return msg;
-}
 
 version (unittest)
 {
@@ -344,7 +371,7 @@ unittest // An all-null partial cannot create a row.
 
 	foreach (emptyFirst; [true, false])
 	{
-		auto tracker = new AgentUsageTracker;
+		auto tracker = new AgentUsageTracker(name => name);
 		string payload;
 		if (emptyFirst)
 		{
@@ -377,7 +404,7 @@ unittest // A complete poll supplies fields omitted by the newer sparse push (64
 
 	foreach (latePoll; [false, true])
 	{
-		auto tracker = new AgentUsageTracker;
+		auto tracker = new AgentUsageTracker(name => name);
 		string payload;
 		tracker.applyReport("claude", oldPush, t, 100, payload, push);
 		if (!latePoll)
@@ -430,7 +457,7 @@ unittest // All 8! arrival orders converge to the expected rows and wire order.
 	int permutations;
 	do
 	{
-		auto tracker = new AgentUsageTracker;
+		auto tracker = new AgentUsageTracker(name => name);
 		string payload;
 		foreach (index; order)
 		{
@@ -460,7 +487,7 @@ unittest // A kept unlisted row loses older fields.
 	auto reports = [reset, complete, utilized];
 	foreach (order; [[0, 2, 1], [1, 0, 2]])
 	{
-		auto tracker = new AgentUsageTracker;
+		auto tracker = new AgentUsageTracker(name => name);
 		string payload;
 		foreach (index; order)
 			tracker.applyReport("work", reports[index], t + index.seconds, 100 + index, payload);
@@ -474,7 +501,7 @@ unittest // Epsilon suppression advances the utilization register.
 	import core.time : seconds;
 
 	const t = MonoTime.currTime;
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	string payload;
 	auto report = PlanUsageReport([testRow("five_hour", "5h", 42)]);
 	assert(tracker.applyReport("work", report, t, 100, payload, push));
@@ -493,7 +520,7 @@ unittest // Observation age follows the newest field, even when wall-clock order
 	import core.time : seconds;
 
 	const t = MonoTime.currTime;
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	string payload;
 	auto complete = PlanUsageReport([testRow("five_hour", "5h", 42)], true);
 	auto status = PlanUsageReport([testRow("five_hour", "5h", -1, 0,
@@ -514,7 +541,7 @@ unittest // A stale rollover observation cannot clear a newer reset.
 	import core.time : seconds;
 
 	const t = MonoTime.currTime;
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	string payload;
 	auto reset = PlanUsageReport([testRow("five_hour", "5h", 42, 102)]);
 	auto status = PlanUsageReport([testRow("five_hour", "5h", -1, 0,
@@ -531,7 +558,7 @@ unittest // A stale rollover observation cannot clear a newer reset.
 unittest
 {
 	enum nowUnix = 100;
-	auto tracker = new AgentUsageTracker();
+	auto tracker = new AgentUsageTracker(name => name);
 	const receivedAt = MonoTime.currTime;
 	string payload;
 
@@ -566,7 +593,7 @@ unittest
 unittest
 {
 	enum nowUnix = 100;
-	auto tracker = new AgentUsageTracker();
+	auto tracker = new AgentUsageTracker(name => name);
 	const receivedAt = MonoTime.currTime;
 	string payload;
 	assert(tracker.snapshotMessages(nowUnix).length == 0);
@@ -603,7 +630,7 @@ unittest
 	import core.time : seconds;
 
 	enum nowUnix = 100;
-	auto tracker = new AgentUsageTracker();
+	auto tracker = new AgentUsageTracker(name => name);
 	const earlier = MonoTime.currTime;
 	const later = earlier + 1.seconds;
 	string payload;
@@ -630,7 +657,7 @@ unittest
 unittest
 {
 	enum nowUnix = 100;
-	auto tracker = new AgentUsageTracker();
+	auto tracker = new AgentUsageTracker(name => name);
 	string payload;
 	enum expiry = "2026-11-12T12:31:33Z";
 	enum updatedExpiry = "2026-11-13T12:31:33Z";
@@ -668,7 +695,7 @@ unittest // An older partial fills fields the newer push did not carry.
 	import core.time : seconds;
 
 	enum nowUnix = 100;
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	auto t1 = MonoTime.currTime;
 	auto t2 = t1 + 1.seconds;
 	auto t3 = t2 + 1.seconds;
@@ -723,7 +750,7 @@ unittest
 	import core.time : seconds;
 
 	enum nowUnix = 100;
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	auto t1 = MonoTime.currTime;
 	auto t2 = t1 + 1.seconds;
 	string payload;
@@ -767,7 +794,7 @@ unittest
 unittest
 {
 	enum nowUnix = 100;
-	auto tracker = new AgentUsageTracker();
+	auto tracker = new AgentUsageTracker(name => name);
 	const receivedAt = MonoTime.currTime;
 	string payload;
 	RateLimitInfo warning;
@@ -789,7 +816,7 @@ unittest
 	import core.time : seconds;
 
 	enum nowUnix = 10_000;
-	auto tracker = new AgentUsageTracker();
+	auto tracker = new AgentUsageTracker(name => name);
 	const receivedAt = MonoTime.currTime;
 	string payload;
 	RateLimitInfo warning;
@@ -819,7 +846,7 @@ unittest
 	import core.time : seconds;
 	import cydo.domain.usage.claude_usage : parseClaudeUsageReport;
 
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	auto firstTime = MonoTime.currTime;
 	string payload;
 	auto first = toPlanUsageReport(parseClaudeUsageReport(
@@ -846,7 +873,7 @@ unittest
 
 unittest
 {
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	string payload;
 	assert(tracker.applyReport("personal", toPlanUsageReport(jsonParse!RateLimitInfo(
 		`{"rateLimitType":"five_hour","utilization":0.42,"resetsAt":120.75,"status":"allowed"}`)),
@@ -868,7 +895,7 @@ unittest
 {
 	import core.time : seconds;
 
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	auto firstTime = MonoTime.currTime;
 	string payload;
 	auto lower = PlanUsageRow("model_scoped:fable", "fable");
@@ -892,7 +919,7 @@ unittest
 {
 	import core.time : seconds;
 
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	auto firstTime = MonoTime.currTime;
 	string payload;
 	auto lower = PlanUsageRow("model_scoped:fable", "fable");
@@ -910,7 +937,7 @@ unittest
 {
 	import core.time : seconds;
 
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	auto firstTime = MonoTime.currTime;
 	string payload;
 	auto window = PlanUsageRow("five_hour", "5h");
@@ -934,7 +961,7 @@ unittest
 
 unittest // Allocation sees effective rows and their original wall-clock observation times.
 {
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	assert(tracker.rowsFor("unknown", 100).length == 0);
 	auto fiveHour = PlanUsageRow(id: "five_hour", label: "5h");
 	fiveHour.measure.utilization = 80;
@@ -963,7 +990,7 @@ unittest // Complete reports remove omitted rows, preserve newer observations an
 	import core.time : seconds;
 	import std.algorithm : map, equal;
 
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	const t = MonoTime.currTime;
 	string payload;
 	auto fiveHour = PlanUsageRow(id: "five_hour", label: "5h");
@@ -992,7 +1019,7 @@ unittest // Only a complete report replaces row metadata.
 {
 	import core.time : hours, seconds;
 
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	const t = MonoTime.currTime;
 	string payload;
 	auto original = PlanUsageRow(id: "opaque", label: "Original");
@@ -1024,7 +1051,7 @@ unittest // An all-null Claude poll after rollover leaves the reset and timestam
 	import core.time : seconds;
 	import cydo.domain.usage.claude_usage : parseClaudeUsageReport;
 
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	const t = MonoTime.currTime;
 	string payload;
 	auto known = toPlanUsageReport(jsonParse!RateLimitInfo(
@@ -1046,7 +1073,7 @@ unittest // An all-null Claude poll does not keep an omitted row in a complete r
 	import core.time : seconds;
 	import cydo.domain.usage.claude_usage : parseClaudeUsageReport;
 
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	const t = MonoTime.currTime;
 	string payload;
 	auto known = toPlanUsageReport(parseClaudeUsageReport(
@@ -1066,7 +1093,7 @@ unittest // A late complete report supplies metadata for a newer partial observa
 {
 	import core.time : hours, seconds;
 
-	auto tracker = new AgentUsageTracker;
+	auto tracker = new AgentUsageTracker(name => name);
 	const t = MonoTime.currTime;
 	string payload;
 	auto push = PlanUsageRow(id: "limit", label: "Limit");

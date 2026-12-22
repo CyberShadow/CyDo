@@ -1875,6 +1875,7 @@ it("skips Sidebar renders for usage updates to an unselected agent", async () =>
     connection.onControlMessage({
       type: "agent_usage",
       agent,
+      provider_account_label: agent,
       updated_at: 1,
       rows: [
         {

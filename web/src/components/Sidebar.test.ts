@@ -28,13 +28,13 @@ vi.hoisted(() => {
 });
 
 import {
-  AgentUsageContext,
   buildTree as buildStructure,
   computeGlobalAttention,
   flatTaskOrder as flatStructureOrder,
   flattenTree,
   Sidebar,
 } from "./Sidebar";
+import { AgentUsageContext, SidebarAccountUsage } from "./SidebarAccountUsage";
 
 describe("computeGlobalAttention", () => {
   const completed = {
@@ -241,7 +241,16 @@ function sidebar({
     h(
       AgentUsageContext.Provider,
       { value: agentUsage },
-      h(Sidebar, { ...props, readInputDraft, automaticSelection, drawerOpen }),
+      h(Sidebar, {
+        ...props,
+        readInputDraft,
+        automaticSelection,
+        drawerOpen,
+        accountUsage: h(SidebarAccountUsage, {
+          activeTaskId: props.activeTaskId,
+          ui: props.ui,
+        }),
+      }),
     ),
     {
       tasks: new Map(tasks.map((task) => [task.uuid, task])),
@@ -1469,6 +1478,7 @@ describe("Sidebar account strip", () => {
           claude: {
             type: "agent_usage",
             agent: "claude",
+            provider_account_label: "claude",
             updated_at: 1_700_000_000,
             credential_expires_at: "2020-01-01T00:00:00Z",
             rows: [

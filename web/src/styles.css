@@ -910,7 +910,9 @@ button.task-bar-title {
   border-bottom: 1px solid var(--border);
 }
 
-.account-usage {
+.btn.account-usage {
+  padding: 2px 6px;
+  text-align: left;
   display: grid;
   grid-template-columns: max-content 1fr 30px;
   gap: 2px 6px;

@@ -83,6 +83,7 @@ function usageMessage(...rows: UsageRow[]): AgentUsageMessage {
   return {
     type: "agent_usage",
     agent: "claude",
+    provider_account_label: "claude",
     updated_at: 1_700_000_000,
     rows,
   };

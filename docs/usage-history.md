@@ -5,6 +5,7 @@ Set `provider_account_label` to the same value on agent configurations that
 use the same provider account. The label defaults to the configured agent
 name. Pool tasks use the label of the member that runs them. CyDo looks up
 the label when it records usage, so config reloads apply to later observations.
+When an agent’s label changes, connected browsers receive its updated label.
 Live plan observations come from successful polls and session pushes. CyDo
 groups successive observations into a run when utilization and period agree,
 reset times differ by at most 120 seconds, and observations are at most an
@@ -16,6 +17,26 @@ from Claude turn results, Codex cumulative usage
 updates, and Antigravity prompt replies. CyDo stores token totals in five-minute
 buckets. Input is uncached input, cache reads and writes have their own
 counters, and reasoning is part of output.
+
+## View usage history
+
+Click the sidebar usage banner to open the history for the active account.
+Choose an account and a range of 1, 7, 30, or 90 days. The plan chart shows
+observed utilization, with breaks where observations are more than an hour
+apart. Projected usage shows the estimated utilization at reset if the
+current pace continues. New usage messages for the selected account refresh
+the history from the server. Every plan limit with data is plotted. The token
+chart shows millions of tokens per bucket and can group by model or by token
+kind.
+
+On long ranges such as 90 days, several readings can share a pixel. The tooltip
+shows one of those readings. Use a shorter range or open the data table to see
+each reading.
+
+When an account has more than eight limits, colours repeat with different dash
+patterns. A short dashed run may be invisible, and single-reading dots from
+limits that share a colour look the same. The tooltip and data table identify
+each limit.
 
 ## Backfill from existing history
 

@@ -12753,7 +12753,7 @@ unittest
 	auto service = new PlanUsageService((string) { observe(); },
 		delegate void delegate()(MonoTime, void delegate()) { return () {}; },
 		() => MonoTime(1), () => 100L,
-		(string, PlanUsageReport, long) {});
+		(string, PlanUsageReport, long) {}, name => name);
 	runner.host_.usageSessionStarted = &service.sessionStarted;
 	runner.host_.usageSessionEnded = &service.sessionEnded;
 	runner.host_.catalogChanged = (int) { observe(); };

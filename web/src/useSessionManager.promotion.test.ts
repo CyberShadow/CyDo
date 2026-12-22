@@ -142,6 +142,7 @@ describe("agent usage", () => {
       ({
         type: "agent_usage",
         agent,
+        provider_account_label: agent,
         updated_at: updatedAt,
         rows: [
           {

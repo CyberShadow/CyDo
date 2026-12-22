@@ -352,6 +352,8 @@ struct AgentUsageMessage
 {
 	string type = "agent_usage";
 	string agent;
+	@WireSemantics("The provider account label used to record this agent’s usage history. Defaults to its configured agent name. Multiple agents can share a label. On configuration reload, the server rebroadcasts the latest usage snapshot for an agent whose effective label changed.")
+	string provider_account_label;
 	long updated_at;
 	AgentUsageRowMessage[] rows;
 	@JSONOptional string error;

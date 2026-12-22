@@ -60,11 +60,11 @@ import { useErrorCapture } from "./useErrorOverlay";
 import { useOutlinePane } from "./useOutlinePane";
 import { useTheme, ThemeContext } from "./useTheme";
 import { DevModeContext } from "./devMode";
+import { Sidebar, flatTaskOrder } from "./components/Sidebar";
 import {
   AgentUsageContext,
-  Sidebar,
-  flatTaskOrder,
-} from "./components/Sidebar";
+  SidebarAccountUsage,
+} from "./components/SidebarAccountUsage";
 import {
   DraftSessionView,
   SessionLoading,
@@ -563,6 +563,10 @@ function AppContent() {
     setSidebarOpen((v) => !v);
   }, []);
 
+  const accountUsageSlot = useMemo(
+    () => <SidebarAccountUsage activeTaskId={activeTaskId} ui={ui} />,
+    [activeTaskId, ui],
+  );
   const activeTid = parseTaskId(activeTaskId);
   const active =
     (activeTid === null
@@ -967,6 +971,7 @@ function AppContent() {
                     getTaskHref={getTaskHref}
                     onOpenSearch={connected ? handleOpenSearch : undefined}
                     onArchive={handleSidebarArchive}
+                    accountUsage={accountUsageSlot}
                     ui={ui}
                   />
                 </FreezeWhile>

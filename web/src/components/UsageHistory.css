@@ -1,0 +1,129 @@
+.usage-history {
+  box-sizing: border-box;
+  width: min(1280px, 96vw);
+  height: 90vh;
+  overflow: auto;
+  padding: 16px;
+}
+
+.usage-history > header,
+.usage-history-filters,
+.usage-history-filters label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.usage-history > header {
+  justify-content: space-between;
+}
+
+.usage-history h2,
+.usage-chart h3 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.usage-history-filters {
+  flex-wrap: wrap;
+  margin-block: 12px;
+}
+
+.usage-history-filters label {
+  white-space: nowrap;
+}
+
+.usage-history-filters select {
+  max-width: 48vw;
+}
+
+.usage-chart {
+  padding-block: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.usage-chart h3 {
+  font-size: 1rem;
+}
+
+.usage-chart p,
+.usage-chart summary {
+  margin-block: 6px;
+  color: var(--text-dim);
+}
+
+.usage-chart summary {
+  cursor: pointer;
+}
+
+.usage-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 6px 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+
+.usage-chart-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.usage-chart-legend span {
+  width: 28px;
+  height: 2px;
+  background: var(--text-dim);
+}
+
+.usage-chart-legend .usage-chart-bar-key {
+  height: 8px;
+}
+
+.usage-chart-graphic {
+  position: relative;
+}
+
+.usage-chart-graphic .u-cursor-x {
+  border-color: var(--text-dim);
+}
+
+.usage-chart-tooltip {
+  position: absolute;
+  top: 0;
+  z-index: 1;
+  box-sizing: border-box;
+  max-width: min(15rem, 100%);
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  pointer-events: none;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.usage-chart-table {
+  max-height: 16rem;
+  overflow: auto;
+}
+
+.usage-chart-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-chart-table :is(th, td) {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.usage-chart-table th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-secondary);
+}
