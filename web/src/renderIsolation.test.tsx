@@ -303,7 +303,7 @@ function publishServerStatus(
     dev_mode: devMode,
     build_id: "",
     ui: {
-      agentic_config: {
+      config_editor: {
         enabled: false,
         config_path: "/config/config.yaml",
         workspace: "",

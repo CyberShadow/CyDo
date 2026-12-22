@@ -4054,7 +4054,7 @@ export function useTaskManager(
   );
   const routeEditorId = showingOutbox ? undefined : ownedRouteEditorId;
   const projectEntryPoints = draftMetadata.catalogs;
-  const settingsConfig = ui.agentic_config;
+  const settingsConfig = ui.config_editor;
   const settingsWorkspace = settingsConfig?.enabled
     ? settingsConfig.workspace
     : undefined;

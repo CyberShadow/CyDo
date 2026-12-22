@@ -209,10 +209,10 @@ function openSettings({
   };
 }
 
-it("shows only the setup instructions when agentic configuration is disabled", () => {
+it("shows only the setup instructions when the configuration editor is disabled", () => {
   const settings = openSettings({ enabled: false });
   settings.render();
-  expect(settings.root.textContent).toContain("ui.agentic_config: true");
+  expect(settings.root.textContent).toContain("ui.config_editor: true");
   expect(settings.root.textContent).toContain("/config/config.yaml");
   expect(settings.root.textContent).toContain("cydo init");
   expect(

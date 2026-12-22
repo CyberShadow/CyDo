@@ -1469,7 +1469,7 @@
             testMatch = "${specFile}:${toString line}";
             codexFileAuth = kind == "harness" && stem == "codex-file-auth";
             codexDateRollover = kind == "harness" && stem == "codex-date-rollover";
-            realSandbox = stem == "agy-real-sandbox" || (kind == "backend" && stem == "agentic-config");
+            realSandbox = stem == "agy-real-sandbox" || (kind == "backend" && stem == "config-editor");
             testRunner = {
               playwright = {
                 inputs = [ (playwrightForE2e pkgs) ];

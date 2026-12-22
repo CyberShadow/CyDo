@@ -14,7 +14,7 @@ agents:
   ${driver}: {driver: ${driver}}
   ${alternate}: {driver: ${driver}}
 workspaces: {}
-ui: {agentic_config: true}
+ui: {config_editor: true}
 `;
 }
 
@@ -27,7 +27,7 @@ harnessTest(
         (frame) => "type" in frame && frame.type === "server_status",
       ),
     );
-    const settings = status.ui.agentic_config;
+    const settings = status.ui.config_editor;
     assert.equal(settings.enabled, true);
     assert.equal(settings.workspace, "cydo-config");
 

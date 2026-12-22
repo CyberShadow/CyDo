@@ -1,4 +1,4 @@
-module cydo.server.agentic_config;
+module cydo.server.config_editor;
 
 import std.algorithm : find;
 import std.array : join;
@@ -18,13 +18,13 @@ import cydo.server.notices : NoticeBoard;
 
 package(cydo):
 
-string renderAgenticConfigTemplate(string configDir, string name)
+string renderConfigEditorTemplate(string configDir, string name)
 {
 	auto base = findProgramDirectory("defs/task-types.yaml");
 	enforce(base !is null, "Could not locate shipped CyDo definitions");
 	auto defs = buildPath(base, "defs");
 	auto layers = discoverTaskTypeLayers(configDir, defs, buildPath(defs, "task-types.yaml"), "");
-	auto path = buildPath("agentic_config", name);
+	auto path = buildPath("config_editor", name);
 	auto source = promptTemplateSource(layers.promptDirs, path);
 	enforce(source !is null, "Could not locate template " ~ path);
 	return substituteVars(source, [
@@ -36,11 +36,11 @@ string renderAgenticConfigTemplate(string configDir, string name)
 	]);
 }
 
-void syncAgenticConfig(const ref CydoConfig config, NoticeBoard notices)
+void syncConfigEditor(const ref CydoConfig config, NoticeBoard notices)
 {
-	enum noticeId = "agentic_config";
+	enum noticeId = "config_editor";
 	string[] failures;
-	if (config.ui.agentic_config)
+	if (config.ui.config_editor)
 	{
 		auto workspace = config.workspaces.find!(candidate => candidate.name == configWorkspaceName);
 		auto root = workspace[0].root;
@@ -48,7 +48,7 @@ void syncAgenticConfig(const ref CydoConfig config, NoticeBoard notices)
 		{
 			try
 			{
-				auto expected = renderAgenticConfigTemplate(root, name);
+				auto expected = renderConfigEditorTemplate(root, name);
 				auto path = buildPath(root, name);
 				string current;
 				if (!readRegularFile(path, current, detail => new Exception(path ~ ": " ~ detail))

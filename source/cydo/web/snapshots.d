@@ -22,7 +22,7 @@ import cydo.runtime.config : CydoConfig, configPath, configWorkspaceName;
 import cydo.agent.session : InputState;
 import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, resolveTaskAgentPolicy;
 import cydo.protocol.fingerprint : serverProtocolFingerprint;
-import cydo.protocol : HeicConversionStatus, ServerAgenticConfigUi, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi, TaskCapabilities, serverPathPrefix;
+import cydo.protocol : HeicConversionStatus, ServerConfigEditorUi, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi, TaskCapabilities, serverPathPrefix;
 
 private string omitEmpty(string value)
 {
@@ -392,11 +392,11 @@ string buildServerStatus(bool authEnabled, string webDistDir, string configDir, 
 {
 	const ui = config.ui;
 	const renderedTasks = ui.performance.rendered_tasks;
-	auto agenticConfig = ServerAgenticConfigUi(config_path: configPath(configDir), workspace: "", project_path: "");
-	if (ui.agentic_config)
+	auto configEditor = ServerConfigEditorUi(config_path: configPath(configDir), workspace: "", project_path: "");
+	if (ui.config_editor)
 	{
 		auto workspace = config.workspaces.find!(candidate => candidate.name == configWorkspaceName);
-		agenticConfig = ServerAgenticConfigUi(true, agenticConfig.config_path,
+		configEditor = ServerConfigEditorUi(true, configEditor.config_path,
 			configWorkspaceName, workspace[0].root, ["config.yaml", "task-types.yaml"]);
 	}
 	return toJson(ServerStatusMessage(
@@ -411,7 +411,7 @@ string buildServerStatus(bool authEnabled, string webDistDir, string configDir, 
 			ServerPerformanceUi(ServerRenderedTasksUi(renderedTasks.target,
 				renderedTasks.unrenderAfter().total!"hnsecs" / 10_000.0,
 				renderedTasks.idleDelay().total!"hnsecs" / 10_000.0)),
-			agenticConfig),
+			configEditor),
 		heicConversion,
 		ui.custom_css.contents,
 	));
@@ -439,7 +439,7 @@ unittest
 		SidebarProbe sidebar;
 		ServerHistoryUi history;
 		ServerPerformanceUi performance;
-		ServerAgenticConfigUi agentic_config;
+		ServerConfigEditorUi config_editor;
 	}
 	@JSONPartial struct StatusProbe
 	{
@@ -494,24 +494,24 @@ unittest
 	import cydo.runtime.config : WorkspaceConfig;
 	import std.json : parseJSON;
 
-	auto scratch = TestDir("agentic-config-status");
+	auto scratch = TestDir("config-editor-status");
 	auto configDir = scratch.sub("config");
 	auto projectPath = scratch.sub("canonical-config");
 	auto dist = scratch.path ~ "/";
 	CydoConfig config;
 
 	auto disabled = parseJSON(buildServerStatus(false, dist, configDir, config,
-		HeicConversionStatus.init))["ui"]["agentic_config"];
+		HeicConversionStatus.init))["ui"]["config_editor"];
 	assert(!disabled["enabled"].boolean);
 	assert(disabled["config_path"].str == configPath(configDir));
 	assert(disabled["workspace"].str == "");
 	assert(disabled["project_path"].str == "");
 	assert(disabled["files"].array.length == 0);
 
-	config.ui.agentic_config = true;
+	config.ui.config_editor = true;
 	config.workspaces = [WorkspaceConfig(name: "cydo-config", root: projectPath)];
 	auto enabled = parseJSON(buildServerStatus(false, dist, configDir, config,
-		HeicConversionStatus.init))["ui"]["agentic_config"];
+		HeicConversionStatus.init))["ui"]["config_editor"];
 	assert(enabled["enabled"].boolean);
 	assert(enabled["config_path"].str == configPath(configDir));
 	assert(enabled["workspace"].str == "cydo-config");

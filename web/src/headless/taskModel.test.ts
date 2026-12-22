@@ -573,7 +573,7 @@ it("learns dev mode from server status", () => {
     build_id: "test",
     protocol_fingerprint: PROTOCOL_FINGERPRINT,
     ui: {
-      agentic_config: {
+      config_editor: {
         enabled: false,
         config_path: "/config/config.yaml",
         workspace: "",
@@ -601,7 +601,7 @@ it("learns dev mode from server status", () => {
     build_id: "test",
     protocol_fingerprint: PROTOCOL_FINGERPRINT,
     ui: {
-      agentic_config: {
+      config_editor: {
         enabled: false,
         config_path: "/config/config.yaml",
         workspace: "",

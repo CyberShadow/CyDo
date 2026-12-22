@@ -170,7 +170,7 @@ unittest
 	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
 	import cydo.runtime.config : configPath;
 	import cydo.runtime.config.paths : resolveConfigDir;
-	import cydo.server.agentic_config : syncAgenticConfig;
+	import cydo.server.config_editor : syncConfigEditor;
 	import cydo.server.config_resolution : loadRuntimeConfig;
 	import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 	import std.file : mkdirRecurse;
@@ -179,19 +179,19 @@ unittest
 
 	if (!externalTestsEnabled("show-template uses an explicit config directory and matches a synced override"))
 		return;
-	auto scratch = TestDir("show-agentic-template");
+	auto scratch = TestDir("show-config-editor-template");
 	auto home = ScopedEnv(["HOME": scratch.sub("home")]);
 	auto configDir = realPath(scratch.sub("config"));
 	auto aliasDir = resolveConfigDir();
 	mkdirRecurse(dirName(aliasDir));
 	symlink(configDir, aliasDir);
-	auto overridePath = buildPath(configDir, "defs", "agentic_config", "AGENTS.md");
+	auto overridePath = buildPath(configDir, "defs", "config_editor", "AGENTS.md");
 	mkdirRecurse(dirName(overridePath));
 	write(overridePath, "Local instructions for {{ config_dir }}\n");
-	write(configPath(aliasDir), "workspaces: {}\nui: {agentic_config: true}\n");
+	write(configPath(aliasDir), "workspaces: {}\nui: {config_editor: true}\n");
 	auto config = loadRuntimeConfig(aliasDir);
 	auto notices = new NoticeBoard(NoticeBoardHost((string) {}));
-	syncAgenticConfig(config, notices);
+	syncConfigEditor(config, notices);
 
 	auto expected = cast(string) read(buildPath(configDir, "AGENTS.md"));
 	assert(expected == "Local instructions for " ~ configDir ~ "\n");

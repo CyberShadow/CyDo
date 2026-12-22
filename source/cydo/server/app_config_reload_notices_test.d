@@ -317,7 +317,7 @@ unittest
 	import std.algorithm : find, map;
 	import std.array : array;
 
-	auto scratch = TestDir("agentic-config-reload");
+	auto scratch = TestDir("config-editor-reload");
 	auto home = ScopedEnv(["HOME": scratch.sub("home")]);
 	auto configDir = scratch.sub("config");
 	auto configFile = configPath(configDir);
@@ -326,7 +326,7 @@ unittest
 	mkdirRecurse(buildPath(scratch.path, "prompts"));
 	write(buildPath(scratch.path, "prompts", "blank.md"), "{{ task_description }}\n");
 	enum baseConfig = "workspaces: {}\ndefault_agent: claude\n";
-	write(configFile, baseConfig ~ "ui: {agentic_config: false}\n");
+	write(configFile, baseConfig ~ "ui: {config_editor: false}\n");
 
 	auto app = setupProjectConfigReloadTest(configDir, scratch.path, definitions);
 	scope (exit) app.configWatcher.stop();
@@ -350,7 +350,7 @@ unittest
 	void checkReload(string flag, bool enabled)
 	{
 		socket.sent = null;
-		write(configFile, baseConfig ~ "ui: {agentic_config: " ~ flag ~ "}\n");
+		write(configFile, baseConfig ~ "ui: {config_editor: " ~ flag ~ "}\n");
 		reloadConfigAndWaitForCommit(app);
 
 		auto workspaceFrames = socket.sent.find!(frame =>
@@ -363,7 +363,7 @@ unittest
 		auto statusFrames = socket.sent.find!(frame =>
 			jsonParse!TestPublicationProbe(frame).type == "server_status");
 		assert(statusFrames.length, "Reload should broadcast server status");
-		auto status = jsonParse!ServerStatusMessage(statusFrames[0]).ui.agentic_config;
+		auto status = jsonParse!ServerStatusMessage(statusFrames[0]).ui.config_editor;
 		assert(status.enabled == enabled);
 		assert(status.config_path == configFile);
 		drainNextTicks();

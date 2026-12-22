@@ -2596,7 +2596,7 @@ describe("project routes", () => {
         dev_mode: false,
         build_id: "",
         ui: {
-          agentic_config: {
+          config_editor: {
             enabled: false,
             config_path: "/config/config.yaml",
             workspace: "",

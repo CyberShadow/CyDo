@@ -3,7 +3,7 @@ import type { ControlMessage, TaskListEntry } from "../../web/src/protocol";
 import { serverEndpoints } from "../../web/src/serverEndpoints";
 import { assistantText, expect, sendMessage, test } from "./fixtures";
 
-test("Settings explains how to enable agentic configuration", async ({
+test("Settings explains how to enable the configuration editor", async ({
   page,
 }) => {
   await page.goto("/");
@@ -11,7 +11,7 @@ test("Settings explains how to enable agentic configuration", async ({
 
   const dialog = page.getByRole("dialog", { name: "Settings" });
   await expect(
-    dialog.getByText("ui.agentic_config: true", { exact: true }),
+    dialog.getByText("ui.config_editor: true", { exact: true }),
   ).toBeVisible();
   await expect(dialog.getByText("cydo init", { exact: true })).toBeVisible();
   await expect(dialog.getByRole("button")).toHaveCount(1);
@@ -19,7 +19,7 @@ test("Settings explains how to enable agentic configuration", async ({
   await expect(page).toHaveURL("/");
 });
 
-test.describe("with agentic configuration enabled", () => {
+test.describe("with the configuration editor enabled", () => {
   const marker = "# Settings browser fixture for task-types.yaml";
   test.use({
     cydoConfig: async ({ agentType }, use) => {
@@ -29,7 +29,7 @@ test.describe("with agentic configuration enabled", () => {
       );
       await use(`default_agent: ${agentType}
 workspaces: {}
-ui: {agentic_config: true, sidebar: {order: oldest_first}}
+ui: {config_editor: true, sidebar: {order: oldest_first}}
 `);
     },
   });
@@ -66,7 +66,7 @@ ui: {agentic_config: true, sidebar: {order: oldest_first}}
     const dialog = page.getByRole("dialog", { name: "Settings" });
     const viewer = dialog.locator("pre");
     await open.click();
-    await expect(viewer).toContainText("agentic_config");
+    await expect(viewer).toContainText("config_editor");
     await dialog
       .getByRole("button", { name: "task-types.yaml", exact: true })
       .click();

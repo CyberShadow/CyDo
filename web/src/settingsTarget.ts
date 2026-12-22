@@ -1,4 +1,4 @@
-import type { ServerAgenticConfigUi } from "./generated/protocol";
+import type { ServerConfigEditorUi } from "./generated/protocol";
 import type { TaskState } from "./types";
 
 export const configureEntryPoint = "configure";
@@ -31,7 +31,7 @@ export type SettingsTarget =
 
 export function settingsTarget(
   tasks: Iterable<SettingsTask>,
-  config: ServerAgenticConfigUi,
+  config: ServerConfigEditorUi,
   agent: string,
 ): SettingsTarget {
   const candidates = Array.from(tasks)

@@ -904,7 +904,7 @@ function AppContent() {
               {home && (
                 <div class="welcome-corner-controls">
                   {connected && authEnabled && <AccountMenu />}
-                  {connected && ui.agentic_config && (
+                  {connected && ui.config_editor && (
                     <button
                       class="btn"
                       type="button"
@@ -923,9 +923,9 @@ function AppContent() {
                   <ThemeToggle theme={theme} onToggle={toggleTheme} />
                 </div>
               )}
-              {home && connected && settingsOpen && ui.agentic_config && (
+              {home && connected && settingsOpen && ui.config_editor && (
                 <SettingsDialog
-                  config={ui.agentic_config}
+                  config={ui.config_editor}
                   agentChoice={settingsAgent}
                   retargetAttempt={settingsRetargetAttempt}
                   onAgentChoice={setSettingsAgent}

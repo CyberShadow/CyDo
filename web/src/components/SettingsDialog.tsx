@@ -3,7 +3,7 @@ import type { DraftImageUploads } from "../draftImageUploads";
 import { TaskInputBox } from "./TaskInputBox";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { StateUpdater } from "preact/hooks";
-import type { ServerAgenticConfigUi } from "../generated/protocol";
+import type { ServerConfigEditorUi } from "../generated/protocol";
 import {
   highlightClass,
   renderHighlightedSource,
@@ -40,7 +40,7 @@ export type SettingsFileEdit =
   | { kind: "saved"; tid: number; file: string; previewRevision: symbol };
 
 interface Props {
-  config: ServerAgenticConfigUi;
+  config: ServerConfigEditorUi;
   agentChoice: string | undefined;
   retargetAttempt: RefObject<{ tid: number; agent: string; id: string } | null>;
   onAgentChoice: (agent: string) => void;
@@ -106,7 +106,7 @@ export function SettingsDialog(props: Props) {
           <SettingsContent {...props} />
         ) : (
           <p>
-            Set <code class="inline-code">ui.agentic_config: true</code> in{" "}
+            Set <code class="inline-code">ui.config_editor: true</code> in{" "}
             <code class="inline-code">{props.config.config_path}</code> to view
             and change CyDo’s configuration here. If the file is missing, run{" "}
             <code class="inline-code">cydo init</code> first.

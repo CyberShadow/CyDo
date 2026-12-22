@@ -217,7 +217,7 @@ class App
 	package(cydo.server) TimerTask shutdownLogTimer;
 	this(string configDir)
 	{
-		import cydo.server.agentic_config : syncAgenticConfig;
+		import cydo.server.config_editor : syncConfigEditor;
 		this.configDir = configDir;
 		treeTurns = new TreeTurns;
 		worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
@@ -240,7 +240,7 @@ class App
 			runtimeBase: () => runtimeBase,
 			broadcast: payload => clientHub.broadcast(payload),
 			applyReload: &applyConfigReload,
-			syncAgenticConfig: () => syncAgenticConfig(config, notices),
+			syncConfigEditor: () => syncConfigEditor(config, notices),
 		));
 		taskList = new TaskList(TaskListHost(
 			getTask: tid => tid in tasks,

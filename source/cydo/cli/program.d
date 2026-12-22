@@ -136,11 +136,11 @@ package(cydo) int showTemplateCommand(string name, File output, File errors, str
 			return 0;
 		case "AGENTS.md":
 			import cydo.foundation.platform.path : bestEffortProjectPathIdentity;
-			import cydo.server.agentic_config : renderAgenticConfigTemplate;
+			import cydo.server.config_editor : renderConfigEditorTemplate;
 			try
 			{
 				auto root = bestEffortProjectPathIdentity(configDir is null ? resolveConfigDir() : configDir);
-				output.write(renderAgenticConfigTemplate(root, name));
+				output.write(renderConfigEditorTemplate(root, name));
 				return 0;
 			}
 			catch (Exception e)

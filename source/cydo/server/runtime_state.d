@@ -41,7 +41,7 @@ struct RuntimeStateHost
 	RuntimeDirBase delegate() runtimeBase;
 	void delegate(string payload) broadcast;
 	void delegate(ConfigReload delegate() commit) applyReload;
-	void delegate() syncAgenticConfig;
+	void delegate() syncConfigEditor;
 }
 
 struct ConfigReload
@@ -136,8 +136,8 @@ final class RuntimeState
 
 	void syncAgentInstructions()
 	{
-		if (host.syncAgenticConfig !is null)
-			host.syncAgenticConfig();
+		if (host.syncConfigEditor !is null)
+			host.syncConfigEditor();
 	}
 
 	PoolAllocator.PreparedConfig preparePools(ref CydoConfig candidate)

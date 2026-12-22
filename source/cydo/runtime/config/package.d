@@ -405,7 +405,7 @@ struct UiConfig
 	@Optional CustomStylesheet custom_css;
 	@Optional PerformanceUiConfig performance;
 	@Optional HistoryUiConfig history;
-	@Optional bool agentic_config;
+	@Optional bool config_editor;
 }
 
 struct AuthConfig

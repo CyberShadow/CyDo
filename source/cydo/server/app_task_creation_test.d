@@ -361,7 +361,7 @@ unittest
 	auto app = fixture.app;
 	auto configRoot = canonicalProjectPath(scratch.sub("config"));
 	auto ordinaryRoot = canonicalProjectPath(scratch.sub("ordinary"));
-	write(configPath(app.configDir), "ui: {agentic_config: true}\n"
+	write(configPath(app.configDir), "ui: {config_editor: true}\n"
 		~ "workspaces: {ordinary: {root: " ~ toJson(ordinaryRoot) ~ "}}\n");
 	app.runtimeState.testConfig = loadRuntimeConfig(app.configDir);
 	assert(app.config.workspaces.canFind!(workspace => workspace.name == "cydo-config"

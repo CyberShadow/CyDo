@@ -33,7 +33,7 @@ const serverStatus = {
   dev_mode: false,
   auth_enabled: false,
   ui: {
-    agentic_config: {
+    config_editor: {
       enabled: false,
       config_path: "/config/config.yaml",
       workspace: "",

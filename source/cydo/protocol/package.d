@@ -433,7 +433,7 @@ struct ServerPerformanceUi
 }
 
 @WireSemantics("The configuration path is sent even when disabled. Workspace, project path and files are populated only when enabled.")
-struct ServerAgenticConfigUi
+struct ServerConfigEditorUi
 {
 	bool enabled;
 	string config_path;
@@ -448,8 +448,8 @@ struct ServerUi
 	ServerSidebarUi sidebar;
 	ServerHistoryUi history;
 	ServerPerformanceUi performance;
-	@WireSemantics("Reports the resolved configuration workspace and the file names available in Settings. Re-emitted after a successful reload.")
-	ServerAgenticConfigUi agentic_config;
+	@WireSemantics("Reports the resolved workspace and file names available to the configuration editor in Settings. Re-emitted after a successful reload.")
+	ServerConfigEditorUi config_editor;
 }
 
 struct HeicConversionStatus

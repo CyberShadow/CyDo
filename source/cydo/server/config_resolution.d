@@ -273,10 +273,10 @@ CydoConfig loadRuntimeConfig(string configDir, scope void delegate(string) onCus
 	{
 		// With the flag off, a user workspace with this name can still offer
 		// entry points scoped to it.
-		if (config.ui.agentic_config)
+		if (config.ui.config_editor)
 		{
 			enforce(!config.workspaces.canFind!(workspace => workspace.name == configWorkspaceName),
-				"workspaces." ~ configWorkspaceName ~ " is reserved when ui.agentic_config is enabled");
+				"workspaces." ~ configWorkspaceName ~ " is reserved when ui.config_editor is enabled");
 			config.workspaces ~= WorkspaceConfig(
 				name: configWorkspaceName,
 				root: bestEffortProjectPathIdentity(configDir),
@@ -291,7 +291,7 @@ CydoConfig loadRuntimeConfig(string configDir, scope void delegate(string) onCus
 	return config;
 }
 
-@("Agentic config discovers only the canonical config directory")
+@("Configuration editor discovers only the canonical config directory")
 unittest
 {
 	import cydo.foundation.platform.fs : realPath;
@@ -300,7 +300,7 @@ unittest
 	import std.array : array;
 	import std.file : symlink, write;
 
-	auto scratch = TestDir("agentic-config-discovery");
+	auto scratch = TestDir("config-editor-discovery");
 	auto home = ScopedEnv(["HOME": scratch.sub("home")]);
 	auto dir = scratch.sub("config");
 	scratch.sub("config/child/nested");
@@ -311,10 +311,10 @@ unittest
 
 	write(path, "workspaces: {}\n");
 	auto disabled = loadRuntimeConfig(dir);
-	assert(!disabled.ui.agentic_config);
+	assert(!disabled.ui.config_editor);
 	assert(!disabled.workspaces.canFind!(workspace => workspace.name == "cydo-config"));
 
-	write(path, "workspaces: {}\nui: {agentic_config: true}\n");
+	write(path, "workspaces: {}\nui: {config_editor: true}\n");
 	foreach (configDir; [dir, link])
 	{
 		auto enabled = loadRuntimeConfig(configDir);
@@ -329,7 +329,7 @@ unittest
 	}
 }
 
-@("Agentic config reserves its workspace name only while enabled")
+@("Configuration editor reserves its workspace name only while enabled")
 unittest
 {
 	import cydo.foundation.platform.fs : realPath;
@@ -337,24 +337,24 @@ unittest
 	import std.exception : collectException;
 	import std.file : write;
 
-	auto scratch = TestDir("agentic-config-clash");
+	auto scratch = TestDir("config-editor-clash");
 	auto home = ScopedEnv(["HOME": scratch.sub("home")]);
 	auto dir = scratch.sub("config");
 	auto workspaceRoot = scratch.sub("workspace");
 	auto path = configPath(dir);
 	auto yaml = "workspaces: {cydo-config: {root: " ~ toJson(workspaceRoot) ~ "}}\n";
 
-	write(path, yaml ~ "ui: {agentic_config: false}\n");
+	write(path, yaml ~ "ui: {config_editor: false}\n");
 	auto disabled = loadRuntimeConfig(dir);
 	assert(disabled.workspaces.length == 1);
 	assert(disabled.workspaces[0].name == "cydo-config");
 	assert(disabled.workspaces[0].root == realPath(workspaceRoot));
 
-	write(path, yaml ~ "ui: {agentic_config: true}\n");
+	write(path, yaml ~ "ui: {config_editor: true}\n");
 	auto error = collectException!ConfigFileException(loadRuntimeConfig(dir));
 	assert(error !is null);
 	assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
-	assert(error.msg.canFind("workspaces.cydo-config") && error.msg.canFind("ui.agentic_config"),
+	assert(error.msg.canFind("workspaces.cydo-config") && error.msg.canFind("ui.config_editor"),
 		error.msg);
 }
 

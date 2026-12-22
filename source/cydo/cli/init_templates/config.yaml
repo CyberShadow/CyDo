@@ -1210,8 +1210,8 @@ workspaces: {}
 ## Default: SYSTEM.
 # system_keyword: SYSTEM
 
-## ui.agentic_config
-## Purpose: Enables Settings to view and change CyDo's configuration.
+## ui.config_editor
+## Purpose: Enables the configuration editor in Settings.
 ## Type: Boolean. Default: false.
 ## Adds the cydo-config workspace at the configuration directory. Enable
 ## this only for agents you trust with live write access to sandbox policy.
@@ -1225,7 +1225,7 @@ workspaces: {}
 ## sandbox exposes the target. Add a read-only sandbox path for the target
 ## if it is hidden.
 # ui:
-#   agentic_config: false
+#   config_editor: false
 
 ## ui.usage
 ## Purpose: Controls how the account usage bars appear. Changes apply to
@@ -1350,7 +1350,7 @@ workspaces: {}
 # log_level: info
 # system_keyword: SYSTEM
 # ui:
-#   agentic_config: false
+#   config_editor: false
 #   custom_css: ~/.config/cydo/custom.css
 #   performance:
 #     rendered_tasks:

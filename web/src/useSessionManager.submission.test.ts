@@ -375,7 +375,7 @@ function serverStatus(
     dev_mode: false,
     build_id: "",
     ui: {
-      agentic_config: {
+      config_editor: {
         enabled: false,
         config_path: "/config/config.yaml",
         workspace: "",
@@ -1106,7 +1106,7 @@ describe("submission acknowledgement routing", () => {
         ...status,
         ui: {
           ...status.ui,
-          agentic_config: {
+          config_editor: {
             enabled: true,
             config_path: "/config/config.yaml",
             workspace: "cydo-config",
