@@ -30,6 +30,60 @@ it("reconciles the initial snapshot and suppresses tasks already present", () =>
   expect(tracker.accept(update(1, true))).toEqual([]);
 });
 
+it("shows new entries before reconciling a later snapshot", () => {
+  const tracker = new AttentionTracker();
+  tracker.accept(snapshot([1]));
+  expect(tracker.accept(snapshot([1, 2]))).toEqual([
+    {
+      type: "show",
+      task: { tid: 2, title: "Task 2", body: "Awaiting input", project: null },
+    },
+    { type: "reconcile", tids: [1, 2] },
+  ]);
+});
+
+it("updates changed entries before reconciling a later snapshot", () => {
+  const tracker = new AttentionTracker();
+  tracker.accept(snapshot([1]));
+  expect(
+    tracker.accept({
+      ...snapshot([1]),
+      tasks: [{ ...entry(1), notificationBody: "Review requested" }],
+    }),
+  ).toEqual([
+    {
+      type: "update",
+      task: {
+        tid: 1,
+        title: "Task 1",
+        body: "Review requested",
+        project: null,
+      },
+    },
+    { type: "reconcile", tids: [1] },
+  ]);
+});
+
+it("only reconciles a later snapshot with identical entries", () => {
+  const tracker = new AttentionTracker();
+  const project = { workspace: "local", name: "project" };
+  tracker.accept({ ...snapshot([1]), tasks: [{ ...entry(1), project }] });
+  expect(
+    tracker.accept({
+      ...snapshot([1]),
+      tasks: [{ ...entry(1), project: { ...project } }],
+    }),
+  ).toEqual([{ type: "reconcile", tids: [1] }]);
+});
+
+it("reconciles a later empty snapshot with no task IDs", () => {
+  const tracker = new AttentionTracker();
+  tracker.accept(snapshot([1]));
+  expect(tracker.accept(snapshot([]))).toEqual([
+    { type: "reconcile", tids: [] },
+  ]);
+});
+
 it("stops on an incompatible fingerprint", () => {
   expect(new AttentionTracker().accept(snapshot([1], "incompatible"))).toBe(
     "stop",

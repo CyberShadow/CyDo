@@ -1,5 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { PROTOCOL_FINGERPRINT } from "../generated/protocol";
+import {
+  PROTOCOL_FINGERPRINT,
+  type AttentionEntry,
+} from "../generated/protocol";
 import { startAttentionWorker } from "./attentionWorker";
 import { parseRelayRequest } from "./relay";
 
@@ -19,11 +22,15 @@ function setup(origin = "https://cydo.test") {
       this.onclose();
     }
 
-    snapshot(fingerprint: string = PROTOCOL_FINGERPRINT, binary = false) {
+    snapshot(
+      fingerprint: string = PROTOCOL_FINGERPRINT,
+      binary = false,
+      tasks: AttentionEntry[] = [],
+    ) {
       const text = JSON.stringify({
         type: "attention_snapshot",
         protocol_fingerprint: fingerprint,
-        tasks: [],
+        tasks,
       });
       this.onmessage({
         data: binary ? new TextEncoder().encode(text).buffer : text,
@@ -195,6 +202,38 @@ it("backs off to ten seconds on HTTP and network failures and then reconnects", 
   await vi.advanceTimersByTimeAsync(10_000);
   expect(fetch).toHaveBeenCalledTimes(7);
   expect(sockets).toHaveLength(2);
+});
+
+it("shows attention gained while the worker is waiting for a successful probe", async () => {
+  const { socket, sockets, fetch } = setup();
+  socket.snapshot();
+  await vi.advanceTimersByTimeAsync(0);
+  fetch.mockClear();
+  fetch
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+  socket.close();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(sockets).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(sockets).toHaveLength(2);
+
+  sockets[1]!.snapshot(PROTOCOL_FINGERPRINT, false, [
+    { tid: 7, title: "Review", notificationBody: "Reply", project: null },
+  ]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(
+    fetch.mock.calls
+      .filter(([url]) => url === "/_/notification-relay")
+      .map(([, options]) => relayRequest(options)),
+  ).toEqual([
+    {
+      type: "show",
+      task: { tid: 7, title: "Review", body: "Reply", project: null },
+    },
+    { type: "reconcile", tids: [7] },
+  ]);
 });
 
 it("resets the reconnect delay only after a valid snapshot", async () => {
