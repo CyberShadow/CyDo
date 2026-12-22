@@ -51,6 +51,7 @@ import {
   type TaskRouteFields,
 } from "./routing";
 import type { QuestionEventRef } from "./generated/protocol";
+import { startNotificationWorkers } from "./notifications/start";
 import { NotificationEffects } from "./useNotifications";
 import { workspaceRouteSegments } from "./generated/protocol";
 import { useToast } from "./useToast";
@@ -884,6 +885,7 @@ function AppContent() {
       <NotificationEffects
         activeTaskId={activeTaskId}
         onDismiss={dismissAttention}
+        startWorkers={startNotificationWorkers}
       />
       <DocumentTitleSync
         activeTaskId={activeTaskId}

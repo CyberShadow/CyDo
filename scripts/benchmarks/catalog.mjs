@@ -147,7 +147,7 @@ const browser = await launchChromium();
 async function sample({ proxyOrigin, connections }, profile = false) {
   const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
-    serviceWorkers: "block",
+    serviceWorkers: "allow",
   });
   try {
     const page = await context.newPage();

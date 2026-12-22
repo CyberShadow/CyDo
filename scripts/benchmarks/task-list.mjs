@@ -778,7 +778,7 @@ async function main() {
       const { size: logStart } = await log.stat();
       const context = await browser.newContext({
         viewport: { width: 1440, height: 900 },
-        serviceWorkers: "block",
+        serviceWorkers: "allow",
       });
       await context.addInitScript(observeDom, { sessionSelector });
       const page = await context.newPage();
