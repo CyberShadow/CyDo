@@ -29,12 +29,12 @@ export type SettingsTarget =
   | { action: "use"; target: Target }
   | { action: "set-agent"; target: Target };
 
-export function settingsTarget(
+/** Configure tasks the dialog may continue, newest first. */
+function settingsCandidates(
   tasks: Iterable<SettingsTask>,
   config: ServerConfigEditorUi,
-  agent: string,
-): SettingsTarget {
-  const candidates = Array.from(tasks)
+) {
+  return Array.from(tasks)
     .filter(
       (task): task is SettingsTask & { tid: number } =>
         task.tid !== null &&
@@ -43,16 +43,47 @@ export function settingsTarget(
         (task.parentTid ?? 0) <= 0 &&
         !task.archived &&
         !task.archiving &&
-        !["completed", "failed", "importable"].includes(task.status),
+        !["failed", "importable"].includes(task.status),
     )
     .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0) || b.tid - a.tid);
-  const unsent = (task: SettingsTask) =>
+}
+
+function unsent(task: SettingsTask) {
+  return (
     task.status === "pending" &&
     !task.firstSubmissionAccepted &&
     task.outboxLength === 0 &&
-    task.pendingSealCount === 0;
+    task.pendingSealCount === 0
+  );
+}
+
+/** The agent of the newest started configure task that uses an allowed agent. */
+export function settingsSessionAgent(
+  tasks: Iterable<SettingsTask>,
+  config: ServerConfigEditorUi,
+  allowedAgents: readonly string[],
+): string | undefined {
+  return settingsCandidates(tasks, config).find(
+    (task) =>
+      !unsent(task) &&
+      task.agentName !== undefined &&
+      allowedAgents.includes(task.agentName),
+  )?.agentName;
+}
+
+export function settingsTarget(
+  tasks: Iterable<SettingsTask>,
+  config: ServerConfigEditorUi,
+  agent: string,
+  poolMembers: readonly string[],
+): SettingsTarget {
+  const candidates = settingsCandidates(tasks, config);
   const started = candidates.find(
-    (task) => task.agentName === agent && !unsent(task),
+    (task) =>
+      !unsent(task) &&
+      (task.agentName === agent ||
+        // The first launch from a pool rebinds the task to one of its members.
+        (task.agentName !== undefined && poolMembers.includes(task.agentName))),
   );
   if (started) return { action: "use", target: started };
 

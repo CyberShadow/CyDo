@@ -457,6 +457,7 @@ it("refreshes a conflicted save through the retained editor URL after reopening"
     knownAgents: ["agent", "alias"],
     alternateTarget: true,
     highlight: false,
+    agentChoice: "agent",
   });
   const configuration = heldResponse(configResponse());
   const message = "The file changed since you opened it";
@@ -529,6 +530,7 @@ it("reports a completed save after remounting and selecting a different task", a
     knownAgents: ["agent", "alias"],
     alternateTarget: true,
     highlight: false,
+    agentChoice: "agent",
   });
   const refreshedText = "default_agent: alias\n";
   const refreshedTag = `"sha256-${"b".repeat(64)}"`;
@@ -564,6 +566,7 @@ it("reports a completed save after remounting and selecting a different task", a
   settings.manager.settingsEntryPoint = {
     ...settings.manager.settingsEntryPoint!,
     default_agent: "alias",
+    allowed_agents: ["alias"],
   };
   settings.render();
   expect(save()?.disabled).toBe(true);
@@ -788,6 +791,7 @@ it("saves to the task where the edit began after the default agent changes", asy
     knownAgents: ["agent", "alias"],
     alternateTarget: true,
     highlight: false,
+    agentChoice: "agent",
   });
   const heldSave = heldResponse(new Response(null, { status: 204 }));
   settings.fetchFile
@@ -864,6 +868,7 @@ it.each([
       knownAgents: ["agent", "alias"],
       alternateTarget,
       highlight: false,
+      agentChoice: "agent",
     });
     const { root, fetchFile, manager } = settings;
     fetchFile
@@ -1016,6 +1021,25 @@ it("keeps the composer inert when switching back during a draft retarget", async
     settings.setAgent("agent");
   });
   expect(composer()?.closest("[inert]")).toBeNull();
+});
+
+it("starts on the newest session's agent until the user picks another", () => {
+  const settings = openSettings({
+    alternateTarget: true,
+    knownAgents: ["agent", "alias"],
+  });
+  settings.render();
+  const picker = settings.root.querySelector<HTMLSelectElement>(
+    'select[aria-label="Agent"]',
+  )!;
+  expect(picker.value).toBe("alias");
+  expect(settings.createSettingsDraft).not.toHaveBeenCalled();
+
+  picker.value = "agent";
+  picker.dispatchEvent(new Event("change", { bubbles: true }));
+  settings.render();
+  expect(picker.value).toBe("agent");
+  expect(settings.createSettingsDraft).toHaveBeenCalledExactlyOnceWith("agent");
 });
 
 it("shows a refused agent change without writing it again", () => {

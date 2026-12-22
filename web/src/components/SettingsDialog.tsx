@@ -12,7 +12,7 @@ import {
 import closeIcon from "../icons/close-14.svg?raw";
 import { Modal } from "../overlay";
 import type { Notice } from "../protocol";
-import { settingsTarget } from "../settingsTarget";
+import { settingsSessionAgent, settingsTarget } from "../settingsTarget";
 import type { AgentInfoEntry, LiveTaskManager } from "../useSessionManager";
 import { useTaskIndex } from "../useTaskStore";
 import { AgentPicker } from "./AgentPicker";
@@ -162,10 +162,16 @@ function SettingsContent({
   const agent =
     agentChoice !== undefined && allowedAgents?.includes(agentChoice)
       ? agentChoice
-      : settingsEntryPoint?.default_agent;
+      : (settingsSessionAgent(tasks.values(), config, allowedAgents ?? []) ??
+        settingsEntryPoint?.default_agent);
   const selection =
     tasksLoaded && agent && allowedAgents?.includes(agent)
-      ? settingsTarget(tasks.values(), config, agent)
+      ? settingsTarget(
+          tasks.values(),
+          config,
+          agent,
+          agents.find(({ name }) => name === agent)?.pool_members ?? [],
+        )
       : undefined;
   const usable = selection?.action === "use" ? selection : undefined;
   const target = usable?.target;
