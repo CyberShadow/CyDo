@@ -632,7 +632,7 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 		// Replace the runner's executable with the freshly built test binary.
 		auto updatedLaunch = task.copyLaunch();
 		updatedLaunch.sandboxPrefix = ["/bin/sh", "-c",
-			`export PATH="$2"; cli="$1"; shift 3; exec "$cli" "$@"`, "cydo", cli, path];
+			`export PATH="$2"; cli="$1"; shift 2; while [ "$1" != -- ]; do shift; done; shift 2; exec "$cli" "$@"`, "cydo", cli, path];
 		task.installLaunch(updatedLaunch);
 	}
 

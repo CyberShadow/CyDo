@@ -90,7 +90,7 @@ string[] buildCommandPrefix(LaunchArtifacts artifacts, ref ResolvedSandbox sandb
 	launch.core = childSpec(sandbox, workDir);
 	launch.recipe = prepareLinuxRecipe(sandbox, artifacts);
 	launch.prepared = true;
-	return renderCommand(launch, launch.core).argv;
+	return commandPrefixForTest(launch);
 }
 
 struct ProcessResourceLimits
@@ -405,29 +405,19 @@ ProcessSpec resolvedProcessSpec(ref ProcessLaunch launch, string[] argv)
 	return core;
 }
 
-/// Lower the child spec to the Linux wrapper invocation at the spawn boundary.
-/// A direct launch returns the child spec unchanged.
-ProcessSpec renderCommand(ref ProcessLaunch launch, ProcessSpec child, bool scoped = true,
-	bool launcherUsesCwd = false)
+version (unittest)
+string[] commandPrefixForTest(ref ProcessLaunch launch, bool scoped = true)
 {
-	auto cwd = launcherUsesCwd ? child.cwd : null;
-	version (unittest)
-	{
-		auto testPrefix = scoped ? launch.testCommand : launch.testUnscopedCommand;
-		if (testPrefix !is null)
-			return ProcessSpec(testPrefix ~ child.argv, cwd: cwd,
-				stdin: child.stdin, stdout: child.stdout, stderr: child.stderr);
-	}
-	if (!usesLinuxWrapper(launch))
-		return child;
+	auto prefix = scoped ? launch.testCommand : launch.testUnscopedCommand;
+	if (prefix !is null)
+		return prefix ~ launch.core.argv;
 	version (linux)
-	{
-		auto prefix = scoped ? renderWrapper(launch.recipe, child) : renderSandbox(launch.recipe, child);
-		return ProcessSpec(prefix ~ sandboxInitArgs(SandboxInitArgs.init) ~ child.argv, cwd: cwd,
-			stdin: child.stdin, stdout: child.stdout, stderr: child.stderr);
-	}
-	else
-		throw new Exception("Linux launch wrapper is unsupported on Windows");
+		if (usesLinuxWrapper(launch))
+		{
+			prefix = scoped ? renderWrapper(launch.recipe, launch.core) : renderSandbox(launch.recipe, launch.core);
+			return prefix ~ sandboxInitArgs(SandboxInitArgs.init) ~ launch.core.argv;
+		}
+	return launch.core.argv;
 }
 
 /// Materialize a reusable process launch from a resolved sandbox and cwd.

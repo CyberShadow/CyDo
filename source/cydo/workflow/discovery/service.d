@@ -11,7 +11,6 @@ import std.format : format;
 import std.json : parseJSON;
 import std.logger : tracef, warningf;
 import std.path : buildPath, isAbsolute;
-import cydo.foundation.process : executeDetached;
 import std.stdio : File;
 import std.typecons : Nullable;
 
@@ -20,6 +19,8 @@ import ae.utils.promise : all, Promise, resolve;
 import ae.utils.promise.await : async, await;
 import ae.utils.promise.concurrency : threadAsync;
 
+import cydo.agent.process : collectCommandOutput, SandboxedCommandResult;
+import cydo.runtime.launch.invocation : SpawnInvocation, TaskSpawnOptions;
 import cydo.agent.resolver : checkedAgentExecutable, isConfiguredAgentName, resolveConfiguredAgent;
 import cydo.agent.contract : Agent, DiscoveredSession, NativeSessionMetadataAgent, SessionMeta;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, WorkspaceConfig;
@@ -28,7 +29,7 @@ import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalP
 import cydo.workflow.discovery.scanner : discoveryProjectName;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext;
 import cydo.runtime.launch.types : LaunchLease, RuntimeDirBase, NativeHistoryProfile, ProcessLaunch, ResolvedSandbox;
-import cydo.runtime.launch.sandbox : cydoBinaryPath, prepareCommandLaunch, prepareProcessLaunch, renderCommand,
+import cydo.runtime.launch.sandbox : cydoBinaryPath, prepareCommandLaunch, prepareProcessLaunch,
 	resolveSandboxForDiscovery;
 import cydo.protocol : ProjectInfo, WorkspaceDiscoveryState, WorkspaceInfo;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver;
@@ -258,10 +259,6 @@ class DiscoveryService
 				auto lease = prepareCommandLaunch(sandbox, "/");
 				scope (failure) lease.release();
 				auto launch = lease.launch;
-				import cydo.foundation.platform.process : ProcessStream;
-
-				launch.core.stdout = ProcessStream.pipe;
-				launch.core.stderr = ProcessStream.otherOutput;
 				launch.core.argv = [cydoBinaryPath]
 					~ ["discover", ws.root, ws.name, ws.project_discovery.is_project,
 						ws.project_discovery.recurse_when]
@@ -436,28 +433,29 @@ class DiscoveryService
 
 	private static Promise!(WorkspaceDiscoveryOutcome[]) runDiscoveryAsync(WorkspaceDiscoveryJob[] jobs)
 	{
-		return all(jobs.map!(job => threadAsync(() => runDiscoveryJob(job))).array);
+		return all(jobs.map!(job => runDiscoveryJob(job)).array);
 	}
 
-	private static WorkspaceDiscoveryOutcome runDiscoveryJob(WorkspaceDiscoveryJob job)
+	private static Promise!WorkspaceDiscoveryOutcome runDiscoveryJob(WorkspaceDiscoveryJob job)
 	{
-		try
-		{
-			auto command = renderCommand(job.launch, job.launch.core);
-			auto result = executeDetached(command);
+		auto invocation = SpawnInvocation.forTask(job.launch, job.launch.core.argv,
+			TaskSpawnOptions(mergeStderr: true));
+		auto workspace = job.workspace;
+		return collectCommandOutput(invocation).then((SandboxedCommandResult result) {
+			auto output = cast(string) result.stdout;
 			if (result.status != 0)
-				return WorkspaceDiscoveryOutcome(job.workspace, false,
-					format("exit %d: %s", result.status, result.output));
-
-			ProjectInfo[] projects;
-			auto json = parseJSON(result.output);
-			foreach (entry; json.array)
-				projects ~= ProjectInfo(entry["name"].str,
-					canonicalProjectPath(entry["path"].str), false, true);
-			return WorkspaceDiscoveryOutcome(job.workspace, true, "", projects);
-		}
-		catch (Exception e)
-			return WorkspaceDiscoveryOutcome(job.workspace, false, e.msg);
+				return resolve(WorkspaceDiscoveryOutcome(workspace, false,
+					format("exit %d: %s", result.status, output)));
+			return threadAsync(() {
+				ProjectInfo[] projects;
+				auto json = parseJSON(output);
+				foreach (entry; json.array)
+					projects ~= ProjectInfo(entry["name"].str,
+						canonicalProjectPath(entry["path"].str), false, true);
+				return WorkspaceDiscoveryOutcome(workspace, true, "", projects);
+			});
+		}).then((WorkspaceDiscoveryOutcome outcome) => outcome,
+			(Exception error) => WorkspaceDiscoveryOutcome(workspace, false, error.msg));
 	}
 
 	private void enumerateSessions()
@@ -1450,8 +1448,8 @@ unittest
 	// setup. Return an empty discover result so the service completes normally.
 	write(wrapper, "#!/bin/sh\n" ~ q"SH
 [ "$1" = -C ] && [ "$2" = / ] &&
-	[ "$4" = "$9" ] && [ "$5" = sandbox-init ] && [ "$6" = --open-file-limit ] &&
-	[ "$8" = -- ] && [ "${10}" = discover ] || exit 1
+	[ "$4" = "${11}" ] && [ "$5" = sandbox-init ] && [ "$6" = --exec-status-fd ] &&
+	[ "$8" = --open-file-limit ] && [ "${10}" = -- ] && [ "${12}" = discover ] || exit 1
 IFS=' ' read -r pid comm state ppid pgid sid rest < /proc/self/stat || exit 1
 printf '%s %s\n' "$pid" "$sid" > "${3#*=}" || exit 1
 printf '[]\n'
@@ -1492,6 +1490,75 @@ SH");
 	assert(childSession == childPid && childSession != parentSession,
 		format("Discovery PID %d has session %d (backend session %d)",
 			childPid, childSession, parentSession));
+}
+
+version (linux)
+@("Forced shutdown kills a running workspace discovery job and drains the process registry")
+unittest
+{
+	import ae.net.asockets : onNextTick;
+	import ae.sys.timing : setTimeout;
+	import core.sys.posix.signal : SIGKILL;
+	import core.time : msecs;
+	import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses,
+		withAgentProcessRegistryForTest;
+	import cydo.foundation.testing : FixtureReleaseGate, HangGuard;
+	import std.file : exists;
+
+	auto scratch = TestDir("discovery-shutdown");
+	auto ready = buildPath(scratch.path, "ready");
+	auto gate = new FixtureReleaseGate(buildPath(scratch.path, "release"));
+	scope (exit) gate.dispose();
+	withAgentProcessRegistryForTest({
+		auto test = new WorkspaceDiscoveryTest((WorkspaceDiscoveryJob[] jobs) {
+			assert(jobs.length == 1);
+			jobs[0].launch.testWrapper = ["/bin/sh", "-c", `exec "$@"`, "wrapper"];
+			jobs[0].launch.core.argv = ["/bin/sh", "-c", q"SCRIPT
+: > "$1" || exit 1
+IFS= read -r release < "$2" || exit 2
+printf '[]\n'
+SCRIPT", "discover", ready, gate.path];
+			return DiscoveryService.runDiscoveryAsync(jobs);
+		});
+		auto guard = HangGuard("running discovery and shutdown drain", {
+			gate.release();
+			killAllAgentProcesses();
+		});
+		scope (exit) guard.cancel();
+		auto config = testDiscoveryConfig([WorkspaceConfig(name: "ws", root: scratch.path)]);
+		test.service.discoverWorkspaces(config);
+
+		size_t liveAtShutdown;
+		bool drained, pendingBeforeKill;
+		void shutdownWhenReady()
+		{
+			if (guard.fired())
+				return;
+			if (!exists(ready))
+			{
+				setTimeout(&shutdownWhenReady, 10.msecs);
+				return;
+			}
+			liveAtShutdown = liveAgentProcesses().length;
+			closeAgentProcesses().then({
+				drained = true;
+				gate.release();
+				guard.cancel();
+			}).ignoreResult();
+			onNextTick(socketManager, {
+				pendingBeforeKill = !drained;
+				killAllAgentProcesses();
+			});
+		}
+		shutdownWhenReady();
+		socketManager.loop();
+
+		guard.assertNotFired();
+		assert(liveAtShutdown == 1 && pendingBeforeKill && drained);
+		assert(liveAgentProcesses().length == 0);
+		assert(test.service.workspacesInfo[0].discovery == WorkspaceDiscoveryState.failed);
+		assert(test.failures == [["ws": format("exit %d: ", -SIGKILL)]]);
+	});
 }
 
 @("Workspace preparation failure is reported without launching a job")
@@ -1554,9 +1621,8 @@ unittest
 	assert(parseError !is null);
 	auto test = new WorkspaceDiscoveryTest((WorkspaceDiscoveryJob[] jobs) {
 		assert(jobs.length == 1);
-		jobs[0].launch.prepared = false;
-		jobs[0].launch.core.cwd = null;
-		jobs[0].launch.core.argv = ["sh", "-c", "printf '{'"];
+		jobs[0].launch.testWrapper = ["/bin/sh", "-c", `exec "$@"`, "wrapper"];
+		jobs[0].launch.core.argv = ["/bin/sh", "-c", "printf '{'"];
 		return DiscoveryService.runDiscoveryAsync(jobs);
 	});
 	auto config = testDiscoveryConfig([

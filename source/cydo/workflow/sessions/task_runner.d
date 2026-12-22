@@ -32,7 +32,8 @@ import cydo.workflow.sessions.condition_waits : ConditionWaits, WakeOrigin;
 import cydo.workflow.sessions.capabilities : taskCapabilities;
 import cydo.protocol : LiveModelStatus, TaskLiveModel;
 import cydo.protocol : TaskCapabilities, TaskResourceKind, TaskStatus;
-import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
+import cydo.agent.process : ExecFailure;
+public import cydo.agent.process : SandboxedCommandResult;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
 import cydo.agent.session : unsupportedImageInput, InputState, AgentDialog, AgentDialogOutcome, ExtensionDialogSession, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, McpStatusSession, NativeHistoryMutationSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
@@ -511,13 +512,6 @@ struct NativeHistorySource
 {
 	Nullable!HistorySourceLaunch live;
 	HistoryLaunchPlan cold;
-}
-
-struct SandboxedCommandResult
-{
-	int status;
-	immutable(ubyte)[] stdout;
-	string stderr;
 }
 
 enum maxMemoryKillResumes = 3;
@@ -3449,41 +3443,20 @@ public:
 	private Promise!SandboxedCommandResult runSandboxedCommand(int tid, string[] command,
 		lazy string prefixTempDir, immutable(ubyte)[] input = null)
 	{
+		import cydo.agent.process : collectCommandOutput;
+		import cydo.runtime.launch.invocation : SpawnInvocation, TaskSpawnOptions;
+
 		return acquireOperationLaunch(tid, prefixTempDir).then((LaunchLease op) {
 			auto launch = op.launch;
-			AgentProcess child;
-			try
-			{
-				auto spec = launchSandbox.resolvedProcessSpec(launch, command);
-				child = new AgentProcess(launchSandbox.renderCommand(launch, spec, false),
-					noStdin: input is null, mode: FramingMode.raw);
-			}
-			catch (Exception e)
-			{
+			auto invocation = SpawnInvocation.forTask(launch, command,
+				TaskSpawnOptions(reportBwrapChild: false, scoped: false));
+			return collectCommandOutput(invocation, input).then((SandboxedCommandResult result) {
 				op.release();
-				return reject!SandboxedCommandResult(e);
-			}
-
-			import std.array : appender;
-			auto stdout = appender!(immutable(ubyte)[])();
-			auto stderr = appender!string();
-			auto result = new Promise!SandboxedCommandResult;
-			child.onStdoutLine = (string chunk) { stdout.put(cast(immutable(ubyte)[]) chunk); };
-			child.onStderrLine = (string line) {
-				if (stderr.data.length)
-					stderr.put('\n');
-				stderr.put(line);
-			};
-			child.onExit = (int status) {
+				return resolve(result);
+			}, (Exception error) {
 				op.release();
-				result.fulfill(SandboxedCommandResult(status, stdout.data, stderr.data));
-			};
-			if (input !is null)
-			{
-				child.sendMessage(cast(string) input);
-				child.closeInput();
-			}
-			return result;
+				return reject!SandboxedCommandResult(error);
+			});
 		});
 	}
 
@@ -6726,8 +6699,7 @@ unittest
 			runner.host_.worktreePath = (const TaskData*) => fixture.linkedCheckout;
 			auto inlineLaunch = runner.prepareOperationSessionLaunch(td.tid,
 				runner.host_.taskAgent(td), runner.inheritedTaskTypeDef(td));
-			auto spec = launchSandbox.resolvedProcessSpec(inlineLaunch.processLaunch, ["/bin/sh", "-c", ":"]);
-			auto inlineArgs = launchSandbox.renderCommand(inlineLaunch.processLaunch, spec, false).argv;
+			auto inlineArgs = inlineLaunch.processLaunch.sandboxPrefix;
 			inlineLaunch.lease.release();
 
 			auto pending = new Promise!LaunchGitProbes;

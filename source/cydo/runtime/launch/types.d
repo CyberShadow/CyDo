@@ -241,16 +241,16 @@ struct ProcessLaunch
 
 		@property string[] cmdPrefix()
 		{
-			import cydo.runtime.launch.sandbox_renderer : renderCommand;
-			return renderCommand(this, core).argv;
+			import cydo.runtime.launch.sandbox_renderer : commandPrefixForTest;
+			return commandPrefixForTest(this);
 		}
 
 		@property void cmdPrefix(string[] value) { testCommand = value; }
 
 		@property string[] sandboxPrefix()
 		{
-			import cydo.runtime.launch.sandbox_renderer : renderCommand;
-			return renderCommand(this, core, false).argv;
+			import cydo.runtime.launch.sandbox_renderer : commandPrefixForTest;
+			return commandPrefixForTest(this, false);
 		}
 
 		@property void sandboxPrefix(string[] value) { testUnscopedCommand = value; }

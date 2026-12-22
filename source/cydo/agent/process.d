@@ -29,7 +29,6 @@ public import cydo.runtime.launch.invocation : SpawnInvocation, TaskSpawnOptions
 	invocationArgv, invocationIdentity, withArgv;
 import cydo.runtime.launch.invocation : SetupPhase, advanceSetupPhase, lowerInvocation;
 version (unittest) import cydo.runtime.launch.invocation : setupFaultForTest;
-version (unittest) import cydo.runtime.launch.sandbox_renderer : resolvedProcessSpec;
 import cydo.runtime.launch.types : LaunchLease, MemoryKill, ProcessLaunch;
 version (linux) import cydo.runtime.launch.scope_holder : ScopeHolder;
 
@@ -52,10 +51,10 @@ import ae.net.jsonrpc.codec : JsonRpcCodec;
 import ae.net.jsonrpc.contentlength : ContentLengthAdapter;
 
 version (linux)
-@("Interactive and command launch lowerings agree on a direct specification")
+@("SpawnInvocation preserves direct configuration and wraps a prepared Linux launch")
 unittest
 {
-	import cydo.runtime.launch.sandbox_renderer : prepareCommandLaunch, renderCommand;
+	import cydo.runtime.launch.sandbox_renderer : prepareCommandLaunch;
 	import cydo.runtime.launch.types : ResolvedSandbox;
 
 	ProcessLaunch launch;
@@ -63,13 +62,12 @@ unittest
 		baselineEnv: [EnvironmentEntry("HOME", "/tmp")],
 		driverEnv: [EnvironmentEntry("EXTRA", "after")]);
 	auto argv = ["/bin/true"];
-	auto command = renderCommand(launch, resolvedProcessSpec(launch, argv));
-	auto interactive = SpawnInvocation.forTask(launch, argv);
-	assert(!interactive.isWrappedForTest);
-	auto spec = interactive.coreForTest;
-	assert(spec.argv == command.argv && spec.env == command.env && spec.cwd == command.cwd);
-	assert(spec.replaceEnvironment == command.replaceEnvironment
-		&& spec.baselineEnv == command.baselineEnv && spec.driverEnv == command.driverEnv);
+	auto invocation = SpawnInvocation.forTask(launch, argv);
+	assert(!invocation.isWrappedForTest);
+	auto spec = invocation.coreForTest;
+	assert(spec.argv == argv && spec.env == launch.core.env && spec.cwd == launch.core.cwd);
+	assert(spec.replaceEnvironment == launch.core.replaceEnvironment
+		&& spec.baselineEnv == launch.core.baselineEnv && spec.driverEnv == launch.core.driverEnv);
 
 	ResolvedSandbox sandbox;
 	auto preparedLease = prepareCommandLaunch(sandbox, "/tmp");
@@ -163,6 +161,43 @@ version (Posix) package(cydo.agent) FileConnection readExecStatus(
 			: Nullable!ExecFailure(ExecFailure(executable, errorNumber)));
 	};
 	return connection;
+}
+
+struct SandboxedCommandResult
+{
+	int status;
+	immutable(ubyte)[] stdout;
+	string stderr;
+}
+
+Promise!SandboxedCommandResult collectCommandOutput(SpawnInvocation launch, immutable(ubyte)[] input = null)
+{
+	import std.array : appender;
+
+	AgentProcess child;
+	try
+		child = new AgentProcess(launch, noStdin: input is null, mode: FramingMode.raw);
+	catch (Exception e)
+		return reject!SandboxedCommandResult(e);
+
+	auto stdout = appender!(immutable(ubyte)[])();
+	auto stderr = appender!string();
+	auto result = new Promise!SandboxedCommandResult;
+	child.onStdoutLine = (string chunk) { stdout.put(cast(immutable(ubyte)[]) chunk); };
+	child.onStderrLine = (string line) {
+		if (stderr.data.length)
+			stderr.put('\n');
+		stderr.put(line);
+	};
+	child.onExit = (int status) {
+		result.fulfill(SandboxedCommandResult(status, stdout.data, stderr.data));
+	};
+	if (input !is null)
+	{
+		child.sendMessage(cast(string) input);
+		child.closeInput();
+	}
+	return result;
 }
 
 private struct AgentRegistration

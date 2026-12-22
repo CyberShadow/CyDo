@@ -1963,9 +1963,6 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 
 	Promise!RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch)
 	{
-		import cydo.foundation.platform.process : ProcessStream;
-		import cydo.runtime.launch.sandbox_renderer : renderCommand, resolvedProcessSpec;
-
 		enforce(launch.nativeHistoryProfile.driver == driver,
 			"Claude rewind launch does not carry a Claude history profile");
 		enforce(launch.nativeHistoryProfile.root.length > 0,
@@ -1989,9 +1986,9 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		AgentProcess proc;
 		try
 		{
-			auto child = resolvedProcessSpec(launch, shArgs);
-			child.stderr = ProcessStream.otherOutput;
-			proc = new AgentProcess(renderCommand(launch, child, launcherUsesCwd: true),
+			auto invocation = SpawnInvocation.forTask(launch, shArgs,
+				TaskSpawnOptions(useChildCwdForLauncher: true, mergeStderr: true));
+			proc = new AgentProcess(invocation,
 				noStdin: true, mode: FramingMode.raw, logName: "claude-rewind");
 		}
 		catch (Exception error)
@@ -2081,17 +2078,15 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	private static string[] buildOneShotArgs(string claudeBin, string prompt,
 		string model, string effort, ProcessLaunch launch)
 	{
-		import cydo.runtime.launch.sandbox_renderer : renderCommand, resolvedProcessSpec;
-
-		auto child = resolvedProcessSpec(launch, oneShotArgv(claudeBin, prompt, model, effort));
-		return renderCommand(launch, child).argv;
+		return SpawnInvocation.forTask(launch,
+			oneShotArgv(claudeBin, prompt, model, effort)).wrapperArgvForTest();
 	}
 
 	@("Claude one-shot preserves the complete wrapped argv")
 	unittest
 	{
 		ProcessLaunch launch;
-		launch.cmdPrefix = ["env", "-C", "/tmp/task with spaces"];
+		launch.testWrapper = ["env", "-C", "/tmp/task with spaces"];
 		assert(buildOneShotArgs("/bin/claude", "two words", "opus", "xhigh", launch) == [
 			"env", "-C", "/tmp/task with spaces",
 			"/bin/claude", "-p", "two words", "--output-format", "text", "--max-turns", "1",
@@ -2139,7 +2134,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		auto j = withEffort.countUntil("--effort");
 		assert(j >= 0 && withEffort[j + 1] == "xhigh");
 
-		launch.cmdPrefix = ["sandbox", "--"];
+		launch.testWrapper = ["sandbox", "--"];
 		auto sandboxArgs = buildOneShotArgs("claude", "hi", "", "", launch);
 		foreach (argv; [args, sandboxArgs])
 		{
@@ -2161,14 +2156,12 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 			? launch.executablePath
 			: executableName(launch.sandbox.env);
 
-		import cydo.runtime.launch.sandbox_renderer : renderCommand, resolvedProcessSpec;
-
 		auto spec = resolveModelSpec(modelClass);
-		auto child = resolvedProcessSpec(launch, oneShotArgv(claudeBin, prompt, spec.model, spec.effort));
 
 		AgentProcess proc;
 		try
-			proc = new AgentProcess(renderCommand(launch, child), noStdin: true,
+			proc = new AgentProcess(SpawnInvocation.forTask(launch,
+				oneShotArgv(claudeBin, prompt, spec.model, spec.effort)), noStdin: true,
 				mode: FramingMode.raw, logName: "claude-oneshot");
 		catch (Exception e)
 		{
@@ -8404,6 +8397,76 @@ unittest
 		throw failure;
 	auto expected = launch.core.cwd ~ "|" ~ config ~ "|unset";
 	assert(output == expected, format("Expected one-shot output %s, observed %s", expected, output));
+}
+
+version (linux)
+@("Claude title restores the inherited wrapper limit and retains its bind source until exit")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.agent.process : killAllAgentProcesses, withAgentProcessRegistryForTest;
+	import cydo.foundation.process : withRaisedTestOpenFileLimit;
+	import cydo.foundation.testing : FixtureReleaseGate, HangGuard;
+	import std.conv : octal;
+	import std.file : exists, readText, setAttributes, write;
+	import std.path : buildPath;
+	import std.string : strip;
+
+	auto scratch = TestDir("claude-title-launch");
+	auto executable = buildPath(scratch.path, "claude");
+	auto source = executable ~ ".bind-source";
+	auto limit = executable ~ ".wrapper-limit";
+	auto gate = new FixtureReleaseGate(executable ~ ".release");
+	scope (exit) gate.dispose();
+	write(executable, "#!/bin/sh\n" ~ q"SCRIPT
+IFS= read -r release < "$0.release" || exit 1
+test -f "$0.bind-source" || exit 2
+printf 'Generated title\n'
+SCRIPT");
+	setAttributes(executable, octal!700);
+	write(source, "");
+
+	withRaisedTestOpenFileLimit((ulong inherited, ulong raised) {
+		withAgentProcessRegistryForTest({
+			ProcessLaunch launch;
+			launch.executablePath = executable;
+			launch.testWrapper = ["/bin/sh", "-c", q"SCRIPT
+test "$1" = --ro-bind && test -f "$2" || exit 3
+ulimit -n > "$3" || exit 4
+shift 3
+exec "$@"
+SCRIPT", "wrapper", "--ro-bind", source, limit];
+			auto taskLease = launch.ownArtifacts();
+			launch.artifacts.adopt(source);
+			auto guard = HangGuard("Claude title exit", {
+				gate.release();
+				killAllAgentProcesses();
+			});
+			scope (exit) guard.cancel();
+			string title;
+			Exception failure;
+			bool removedAtCompletion;
+			auto agent = new ClaudeCodeAgent;
+			agent.completeOneShot("Generate a title", "", launch, scratch.path).then(
+				(string result) {
+					title = result;
+					removedAtCompletion = !exists(source);
+					guard.cancel();
+				},
+				(Exception error) { failure = error; guard.cancel(); }).ignoreResult();
+			taskLease.release();
+			auto retainedDuringTitle = exists(source);
+			gate.release();
+			socketManager.loop();
+
+			guard.assertNotFired();
+			assert(retainedDuringTitle, "Dropping the task lease removed the title's bind source");
+			if (failure !is null)
+				throw failure;
+			assert(title == "Generated title" && removedAtCompletion);
+			assert(readText(limit).strip == inherited.to!string);
+		});
+	});
 }
 
 version (linux)

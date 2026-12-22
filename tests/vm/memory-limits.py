@@ -74,10 +74,13 @@ def one_shot_scope_for_prompt(prompt, service_unit, after, slice_name):
     launches = one_shot_launches(prompt, service_unit, after)
     assert len(launches) == 1, (prompt, launches)
     argv, = launches
-    separator = argv.index("--")
-    slice_options = [arg for arg in argv[:separator] if arg == "--slice" or arg.startswith("--slice=")]
+    assert argv[1] == "sandbox-init", argv
+    scope_argv = argv[argv.index("--") + 1:]
+    assert scope_argv[0].rsplit("/", 1)[-1] == "systemd-run", argv
+    separator = scope_argv.index("--")
+    slice_options = [arg for arg in scope_argv[:separator] if arg == "--slice" or arg.startswith("--slice=")]
     assert slice_options == [f"--slice={slice_name}"], argv
-    description = "Started [systemd-run] " + " ".join(map(systemd_quote, argv[separator + 1:])) + "."
+    description = "Started [systemd-run] " + " ".join(map(systemd_quote, scope_argv[separator + 1:])) + "."
 
     def matching_starts():
         return [entry for entry in journal(after, UNIT_STARTED) if entry.get("MESSAGE") == description]

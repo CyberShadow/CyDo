@@ -208,10 +208,10 @@ unittest // Live-file lookup reads through the task's existing launch.
 		task.installLaunch(updatedLaunch.ownArtifacts());
 	}
 	scope (exit) task.releaseLaunch();
-	// The runner supplies the test executable as $2. Forward the CLI arguments.
+	// Skip the inner launcher and the runner executable before forwarding CLI arguments.
 	{
 		auto updatedLaunch = task.copyLaunch();
-		updatedLaunch.sandboxPrefix = ["/bin/sh", "-c", `exec "$1" "$3" "$4" "$5"`, "cydo", cli];
+		updatedLaunch.sandboxPrefix = ["/bin/sh", "-c", `cli="$1"; while [ "$1" != -- ]; do shift; done; shift 2; exec "$cli" "$@"`, "cydo", cli];
 		task.installLaunch(updatedLaunch);
 	}
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
@@ -402,7 +402,7 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 		// Skip the runner's executable and invoke the freshly built test binary.
 		auto updatedLaunch = task.copyLaunch();
 		updatedLaunch.sandboxPrefix = ["/bin/sh", "-c",
-			`export PATH="$2" GIT_DIR="$3" GIT_CONFIG_PARAMETERS="$4" HOME="$5"; cli="$1"; shift 6; exec "$cli" "$@"`,
+			`export PATH="$2" GIT_DIR="$3" GIT_CONFIG_PARAMETERS="$4" HOME="$5"; cli="$1"; shift 5; while [ "$1" != -- ]; do shift; done; shift 2; exec "$cli" "$@"`,
 			"cydo", cli, path, buildPath(other.repo, ".git"), "'core.fsmonitor'='" ~ helper ~ "'", fixture.root];
 		task.installLaunch(updatedLaunch);
 	}
