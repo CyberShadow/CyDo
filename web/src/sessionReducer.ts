@@ -942,7 +942,7 @@ function reduceSummary(
     b.adopt<DisplayMessage>({
       id,
       type: "summary" as const,
-      content: [{ type: "text" as const, text: msg.summary || "" }],
+      content: [{ type: "text" as const, text: msg.summary }],
       rawSource: msg,
       seq,
     }),

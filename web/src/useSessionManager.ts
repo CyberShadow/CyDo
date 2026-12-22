@@ -2995,7 +2995,7 @@ export function useTaskManager(
             executeDraftEffects(
               applyDraftEvent({
                 type: "global-draft-defaults",
-                entryPoint: msg.default_task_type || "",
+                entryPoint: msg.default_task_type,
               }).effects,
             );
           }
@@ -3025,8 +3025,8 @@ export function useTaskManager(
         }
         case "task_created": {
           const tid = msg.tid;
-          const workspace = msg.workspace || "";
-          const projectPath = msg.project_path || "";
+          const workspace = msg.workspace;
+          const projectPath = msg.project_path;
           const parentTid = msg.parent_tid || undefined;
           const relationType = msg.relation_type || undefined;
 
