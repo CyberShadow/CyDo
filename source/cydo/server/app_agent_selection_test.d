@@ -510,6 +510,42 @@ unittest
 	assert(row.status == "completed" && row.needsAttention);
 }
 
+@("Resume replies with an error only for an unreported launch rejection")
+unittest
+{
+	import cydo.agent.session : ReportedStartFailure;
+
+	foreach (reported; [false, true])
+	{
+		auto scratch = TestDir("resume-launch-rejection");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		const tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		task.agentName = "claude";
+		task.agentSessionId = "saved-session";
+		task.status = TaskStatus.completed;
+		app.taskSessionRunner = new GatedSubmissionRunner(app, null);
+
+		auto failure = new Exception("boom");
+		Exception rejection = reported ? new ReportedStartFailure(failure) : failure;
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
+			assert(state == ProcessState.Alive);
+			return reject!ProcessState(rejection);
+		}, ProcessState.Dead));
+
+		auto request = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "resume");
+		auto before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket.client, toJson(request));
+		drainNextTicks();
+
+		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
+		assert(replies.length == 1);
+		assertTaskWriteResult(replies[0], request, reported ? null : "boom");
+	}
+}
+
 @("a connected client sees readiness change on the mapped Pi session")
 unittest
 {
@@ -1484,6 +1520,7 @@ private void configurePoolSubmission(GatedSubmissionFixture fixture, string root
 	app.persistence.setAgentName(task.tid, task.agentName);
 	app.persistence.setStatus(task.tid, cast(string) task.status);
 	auto runner = new GatedSubmissionRunner(app, fixture.session, true, TaskSessionRunnerHost(
+		agentForTask: &app.agentForTask,
 		persistResultText: &app.persistence.setResultText,
 		appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
 		recordChildTerminal: &app.workflowTools.recordChildTerminal,
@@ -1583,33 +1620,68 @@ EOS");
 	assert(row.tid == started && row.entryPoint == "service" && row.agentName == "developer-prompt");
 }
 
-@("A pool draft returns text and images when its selected session refuses images")
+@("A first-send pool draft keeps an image refusal after its session stops")
 unittest
 {
-	import cydo.agent.session : unsupportedImageInput;
+	import cydo.agent.drivers.copilot : CopilotAgent;
+	import cydo.agent.session : ImageInputRefused, unsupportedImageInput;
 
-	auto scratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	configurePoolSubmission(fixture, scratch.path, PoolSpec(["developer-prompt", "test"], PoolStrategy.round_robin));
-	auto app = fixture.app;
-	auto task = fixture.tid in app.tasks;
-	fixture.session.acceptsImages = false;
-	assert(app.taskSessionRunner.imageInputRefusal(*task, null) is null);
+	foreach (atWrite; [false, true])
+	{
+		auto scratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		configurePoolSubmission(fixture, scratch.path, PoolSpec(["developer-prompt", "test"], PoolStrategy.round_robin));
+		auto app = fixture.app;
+		auto task = fixture.tid in app.tasks;
+		auto agent = new CopilotAgent;
+		app.runtimeState.testAgentsByName["developer-prompt"] = agent;
+		auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+		runner.binding.sessionConfig.model = agent.resolveModelSpec("large").model;
+		runner.onLaunch = (int tid) {
+			runner.mapTestSession(tid, fixture.session, agent, sessionConfig: runner.binding.sessionConfig);
+		};
+		fixture.session.acceptsImages = atWrite;
+		assert(runner.imageInputRefusal(*task, null) is null);
 
-	enum prompt = "Look at this image";
-	auto image = fixture.uploadTestDraftPng(task.tid, "00000000-0000-4000-8000-000000000201");
-	auto seal = testSealDraft(app, task.tid, prompt,
-		"00000000-0000-4000-8000-000000000089", [image.id]);
-	app.handleWsMessage(fixture.socket.client, toJson(seal));
-	drainNextTicks();
+		enum prompt = "Look at this image";
+		enum writeRefusal = "The selected model stopped accepting images";
+		auto image = fixture.uploadTestDraftPng(task.tid, "00000000-0000-4000-8000-000000000201");
+		auto seal = testSealDraft(app, task.tid, prompt,
+			"00000000-0000-4000-8000-000000000089", [image.id]);
+		app.handleWsMessage(fixture.socket.client, toJson(seal));
+		drainNextTicks();
 
-	auto returns = testOutboxReturns(fixture.socket.sent);
-	assert(returns.length == 1 && returns[0].reason == unsupportedImageInput);
-	assert(task.agentName == "developer-prompt" && fixture.session.sendCalls == 0);
-	assert(task.draft == prompt && task.draftImages == [image] && task.outbox.length == 0);
-	assert(app.persistence.loadTasks()[0].draft == prompt);
-	assert(!app.persistence.loadDraftImage(task.tid, image.id).isNull);
+		assert(task.agentName == "developer-prompt");
+		assert(fixture.session.sendCalls == (atWrite ? 1 : 0));
+		if (atWrite)
+		{
+			assert(testOutboxReturns(fixture.socket.sent).length == 0);
+			fixture.session.gates[0].reject(new ImageInputRefused(writeRefusal));
+			drainNextTicks();
+		}
+
+		auto returns = testOutboxReturns(fixture.socket.sent);
+		assert(returns.length == 1 && returns[0].reason is null);
+		assert(task.draft == prompt && task.draftImages == [image] && task.outbox.length == 0);
+		assert(app.persistence.loadTasks()[0].draft == prompt);
+		assert(!app.persistence.loadDraftImage(task.tid, image.id).isNull);
+
+		auto reason = atWrite ? writeRefusal : unsupportedImageInput;
+		auto envelope = jsonParse!TaskEventEnvelope(task.history.lastEventContents());
+		auto diagnostic = jsonParse!TaskDiagnosticEvent(envelope.event.json);
+		assert(diagnostic.subject == "Message returned to the composer" && !diagnostic.body.length);
+		// A dispatched write has already marked the session as used. Stop it explicitly.
+		if (atWrite)
+		{
+			runner.requestDead(task.tid).ignoreResult();
+			drainNextTicks();
+		}
+		assert(runner.sessionForTask(task.tid) is null);
+		runner.unmapTestSession(task.tid);
+		auto row = app.taskList.buildCurrentTaskListRows([task.tid], fixture.socket.client)[0];
+		assert(!row.alive && row.image_input_unavailable == reason);
+	}
 }
 
 @("A score formula failure returns the sealed message and keeps the pool draft")
@@ -1637,7 +1709,8 @@ unittest
 		assert(app.persistence.loadOutbox().length == 0 && fixture.session.sendCalls == 0);
 		auto returned = testOutboxReturns(fixture.socket.sent);
 		assert(returned.length == 1 && returned[0].text == prompt);
-		assert(returned[0].reason.canFind("Pool pool: score_formula failed for member developer-prompt"));
+		assert(returned[0].reason is null);
+		assert(task.failureText.canFind("Pool pool: score_formula failed for member developer-prompt"));
 	}
 }
 

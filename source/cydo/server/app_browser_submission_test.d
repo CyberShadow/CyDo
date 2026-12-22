@@ -1499,7 +1499,8 @@ unittest
 	submitBrowserTestMessage(fixture, freshBrowserNonce);
 	assert(fixture.session.sendCalls == 0);
 	auto returns = testOutboxReturns(fixture.socket.sent);
-	assert(returns.length == 1 && fixture.app.tasks[fixture.tid].draft == "browser submission");
+	assert(returns.length == 1 && td.draft == "browser submission");
+	assert(td.sending.isNull && !td.turns.submissionPending);
 }
 
 @("A subscribed Claude browser and its observer receive one local-enqueue receipt")
@@ -1847,7 +1848,7 @@ unittest // A privileged refusal during restart settles the restored batch.
 			currentConfig: () => &app.runtimeState.testConfig(),
 			shuttingDown: () => false,
 			taskTypeCatalog: app.taskTypeCatalog,
-			resetHistoryWatermarkOnly: (int id) {},
+			resetHistoryWatermarkAfterExit: (int id) {},
 
 			persistFailureText: &app.persistence.setFailureText,
 			persistResultText: &app.persistence.setResultText,
@@ -2310,9 +2311,9 @@ unittest
 				job = probe;
 				return gate;
 			},
-			taskLaunchFailed: (int failedTid, string reason) {
+			taskLaunchFailed: (int failedTid, Exception failure) {
 				assert(failedTid == tid);
-				transitionFailures ~= reason;
+				transitionFailures ~= failure.msg;
 			},
 		));
 		app.taskSessionRunner = runner;
@@ -5062,7 +5063,10 @@ unittest
 		}
 		if (outcome == "launch refusal" || outcome == "render failure")
 		{
-			assertRejected(sleeper.renderFails ? "undefined wake variable" : sleeper.agent.createFailure);
+			auto returns = testOutboxReturns(f.socket.sent);
+			assert(returns.length == 1 && returns[0].reason is null);
+			auto reason = sleeper.renderFails ? "undefined wake variable" : sleeper.agent.createFailure;
+			assert(sleeper.diagnostics.length == 1 && sleeper.diagnostics[0].canFind(reason));
 			sleeper.assertIntact();
 			assert(sleeper.agent.createCalls == (sleeper.renderFails ? 0 : 1));
 			assert(sleeper.runner.sessionForTask(f.tid) is null && writes == 0);
@@ -5478,7 +5482,7 @@ unittest
 		assertTaskWriteResult(f.socket.sent[$ - 1], seal, entry.action_refusals.get.send.get);
 		auto resume = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "resume-preflight");
 		app.handleWsMessage(f.socket.client, toJson(resume));
-		assertTaskWriteResult(f.socket.sent[$ - 1], resume, entry.action_refusals.get.resume.get);
+		assertTaskWriteResult(f.socket.sent[$ - 1], resume);
 		assert(task.outbox.length == 0);
 	}
 

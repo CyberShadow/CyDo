@@ -19,7 +19,7 @@ import cydo.domain.tasks.model : TaskData, Watermark;
 import cydo.foundation.json : jsonParse;
 import cydo.foundation.testing : drainNextTicks, TestDir;
 import cydo.foundation.testing.websocket : TestWebSocket;
-import cydo.protocol : HistoryOperations, HistoryOperationsMessage, TaskReloadReason, TaskStatus;
+import cydo.protocol : HistoryOperations, HistoryOperationsMessage, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskReloadReason, TaskStatus;
 import cydo.runtime.launch.types : NativeHistoryProfile;
 import cydo.server.history_lineage : HistoryLineage, HistoryLineageHost;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher, HistoryOperationsPublisherHost;
@@ -70,7 +70,6 @@ private final class Fixture
 		lineage = new HistoryLineage(HistoryLineageHost(
 			clientHub: hub,
 			jsonlTracker: &tracker,
-			historyOperationsPublisher: publisher,
 			taskSessionRunner: () => runner,
 			historyPipeline: () => pipeline,
 			getTask: &getTask,
@@ -177,37 +176,27 @@ unittest
 	}
 }
 
-@("History lineage checks served mode for publication on a submission reset")
+@("Exit invalidates stale driver loads and clears served mode without changing lineage")
 unittest
 {
 	auto agent = new CodexAgent;
 	auto access = HistoryAccess.driverServed(agent, NativeHistoryProfile(agent.driver, "/repo"), "session");
-	foreach (continuingLineage; [false, true])
-	{
-		auto f = new Fixture(TaskHistoryResolution.access(access), Watermark.driverServed());
-		scope (exit) f.ws.disconnectIfConnected();
-		auto generation = f.task.history.beginDriverLoad();
-		f.task.history.completeDriverLoad(generation, LoadedHistory.init, CodexHistoryMode.paginated);
-		assert(f.publisher.servedHistoryMode(f.tid) == CodexHistoryMode.paginated);
-		f.subscribe();
-		auto lineage = f.task.history.lineage;
-
-		// Observe scheduling at the service boundary. The reload hook records
-		// the notification without removing the subscription.
-		if (continuingLineage)
-			f.lineage.resetHistoryWatermarkAfterExit(f.tid);
-		else
-			f.lineage.resetHistoryWatermarkOnly(f.tid);
-		assert((f.task.history.lineage == lineage) == continuingLineage,
-			continuingLineage ? "Exit reset must retain lineage" : "Submission reset must change lineage");
-		assert(f.publisher.servedHistoryMode(f.tid) == 0);
-		assert(f.reloads == [TaskReloadReason.exit]);
-		assert(f.ws.sent.length == 0);
-		drainNextTicks();
-		assert(f.ws.sent.length == (continuingLineage ? 0 : 1));
-		if (!continuingLineage)
-			assert(jsonParse!HistoryOperationsMessage(f.ws.sent[0]).type == "history_operations");
-	}
+	auto f = new Fixture(TaskHistoryResolution.access(access), Watermark.driverServed());
+	scope (exit) f.ws.disconnectIfConnected();
+	auto generation = f.task.history.beginDriverLoad();
+	f.task.history.completeDriverLoad(generation, LoadedHistory.init, CodexHistoryMode.paginated);
+	assert(f.publisher.servedHistoryMode(f.tid) == CodexHistoryMode.paginated);
+	f.subscribe();
+	auto lineage = f.task.history.lineage;
+	f.task.reserveNativeSubmission("submission", true, generation);
+	f.lineage.resetHistoryWatermarkAfterExit(f.tid);
+	assert(f.task.history.lineage == lineage);
+	assert(f.task.history.generation != generation && !f.task.history.isLoaded);
+	assert(!f.task.unconsumedNativeSubmission("submission"));
+	assert(f.publisher.servedHistoryMode(f.tid) == 0);
+	assert(f.reloads == [TaskReloadReason.exit]);
+	drainNextTicks();
+	assert(f.ws.sent.length == 0);
 }
 
 @("A driver read failure appends a load diagnostic without resetting history")
@@ -224,21 +213,4 @@ unittest
 	assert(f.task.history.length == 1 && f.reloads.length == 0);
 	f.task.history.reload(Watermark.none());
 	assert(f.task.history.length == 0);
-}
-
-@("A submission reset with unchanged served mode does not publish history operations")
-unittest
-{
-	auto scratch = TestDir("history-lineage");
-	auto path = buildPath(scratch.path, "history.jsonl");
-	write(path, "{}\n");
-	auto f = new Fixture(fileResolution(path), Watermark.none());
-	scope (exit) f.ws.disconnectIfConnected();
-	f.subscribe();
-	assert(f.publisher.servedHistoryMode(f.tid) == 0);
-	f.lineage.resetHistoryWatermarkOnly(f.tid);
-	assert(f.publisher.servedHistoryMode(f.tid) == 0);
-	assert(f.reloads == [TaskReloadReason.exit]);
-	drainNextTicks();
-	assert(f.ws.sent.length == 0, "Unchanged served mode must not schedule an operations publication");
 }

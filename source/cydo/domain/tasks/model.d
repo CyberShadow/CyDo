@@ -17,7 +17,7 @@ import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
 import ae.utils.statequeue : LockingStateQueue;
 
 import cydo.agent.contract : HistoryAccess, HistoryReplay, TaskResource, ResourceDiscovery, ResourceRunState;
-import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionStartSuperseded, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
+import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, ReturnCause, AgentSubmissionReceipt, EndMode, SessionStartSuperseded, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, PermissionPromptPayload;
@@ -3058,6 +3058,20 @@ bool runStateFromOwnerHost(TaskResourceKind kind) pure
 	}
 }
 
+struct RecordedImageRefusal
+{
+	string reason;
+	string agentName;
+	string model;
+}
+
+struct OutboxReturnObligation
+{
+	AgentSession owner;
+	ReturnCause cause;
+	long throughSeq;
+}
+
 struct OutboxLifecycle
 {
 	bool scheduled;
@@ -3065,6 +3079,7 @@ struct OutboxLifecycle
 	bool wakePending;
 	AgentSession owned;
 	AgentSession ending;
+	OutboxReturnObligation[] owed;
 	ulong stopEpoch;
 }
 
@@ -3546,6 +3561,7 @@ struct TaskData
 	}
 	bool sendingReceiptAccepted;
 	OutboxLifecycle outboxLifecycle;
+	RecordedImageRefusal recordedImageRefusal;
 	private bool sessionStartClaimed;
 
 	bool claimSessionStart()

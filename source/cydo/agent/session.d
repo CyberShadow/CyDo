@@ -184,6 +184,27 @@ bool isSubmissionDeliveryFailure(Exception failure)
 		&& !cast(ImageInputRefused) failure;
 }
 
+/// The launch failure already has an in-task diagnostic.
+package(cydo) final class ReportedStartFailure : Exception
+{
+	this(Exception cause)
+	{
+		super(cause.msg, cause.file, cause.line, cause);
+	}
+
+	this(string reason)
+	{
+		super(reason);
+	}
+}
+
+/// Whether the task's own launch diagnostic already explains the failure.
+package(cydo) bool startFailureReported(Exception failure)
+{
+	auto cause = cast(TaskWakeFailed) failure || cast(SessionSubmissionCancelled) failure ? failure.next : failure;
+	return cast(ReportedStartFailure) cause !is null;
+}
+
 /// The process queue's transition failed before reaching its goal.
 package(cydo) final class TaskWakeFailed : Exception
 {
@@ -191,6 +212,19 @@ package(cydo) final class TaskWakeFailed : Exception
 	{
 		super(cause.msg, cause.file, cause.line, cause);
 	}
+}
+
+@("Reported startup failures are recognized through either startup wrapper")
+unittest
+{
+	auto reported = new ReportedStartFailure("boom");
+	auto plain = new Exception("boom");
+	assert(startFailureReported(reported));
+	assert(startFailureReported(new TaskWakeFailed(reported)));
+	assert(startFailureReported(new SessionSubmissionCancelled("boom", reported)));
+	assert(!startFailureReported(new SessionSubmissionCancelled("boom")));
+	assert(!startFailureReported(new TaskWakeFailed(plain)));
+	assert(!startFailureReported(plain));
 }
 
 /// Whom a message sent to the agent speaks for.
@@ -581,6 +615,14 @@ unittest
 	assertThrown!AssertError(observer.checked(false));
 }
 
+struct ReturnCause
+{
+	enum Kind { userStop, agentStopped, launchFailed, imageRefused, refused, unadmitted, restart }
+	Kind kind;
+	string detail;
+	bool recorded;
+}
+
 interface AgentSession
 {
 	/// When ready, sendMessage writes to the transport within pending event-loop
@@ -726,6 +768,9 @@ interface AgentSession
 	@property void onStderr(void delegate(string line) dg);
 
 	/// Startup failure message, available when the session exits.
+	/// True after the initial startup handshake. Later Claude turns may still
+	/// report an MCP startup failure for that turn.
+	@property bool startupSettled();
 	@property string startupFailure();
 
 	/// Translated startup failure result, when the agent reports one.

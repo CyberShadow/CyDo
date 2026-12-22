@@ -102,7 +102,8 @@ unittest
 		@property string killScope() const { return "test process"; }
 		@property void onNativeSessionStarted(void delegate(string)) {}
 		@property void onOutput(void delegate(TranslatedEvent)) {}
-		@property string startupFailure() { return null; }
+		@property bool startupSettled() { return true; }
+	@property string startupFailure() { return null; }
 		@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 		@property void onNativeSessionPersisted(void delegate(string)) {}
 		@property Nullable!MemoryKill memoryKill() { return Nullable!MemoryKill.init; }
@@ -203,9 +204,8 @@ unittest
 			persistFailureText: (int tid, string failureText) {},
 			persistResultText: (int, string) {},
 			transitionTaskFrom: (int, TaskStatus[], TaskStatus status, TaskNotificationChange) { task.status = status; },
-			resetHistoryWatermarkAfterExit: (int) {},
-			resetHistoryWatermarkOnly: (int) {
-				task.history.reset(watermarkFromPath(path));
+			resetHistoryWatermarkAfterExit: (int) {
+				task.history.reload(watermarkFromPath(path));
 			},
 		));
 		import cydo.workflow.history.native_history : prepareHistoryIndexForTest;

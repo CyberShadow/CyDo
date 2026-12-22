@@ -3744,6 +3744,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	}
 	@property Nullable!MemoryKill memoryKill() { return memoryKill_; }
 
+	@property bool startupSettled() { return threadId.length > 0; }
 	@property string startupFailure()
 	{
 		return threadStartError_ is null ? null : threadStartError_.msg;
@@ -5248,12 +5249,14 @@ version (unittest) private final class TestCodexEchoOrder
 		session = agent.makeSession(server, 1,
 			SessionConfig(model: launchWithoutModel ? null : model),
 			RouteOwnerKind.task);
+		assert(!session.startupSettled);
 		session.onLiveTurn = (string id) {};
 		SessionThreadStartResult started;
 		started.thread.id = "echo-order";
 		started.model = model;
 		session.onThreadStarted(Sourced!SessionThreadStartResult(started,
 			`{"id":1,"result":` ~ toJson(started) ~ "}"), null, "/work");
+		assert(session.startupSettled);
 		if (method != "turn/start")
 		{
 			session.onOutput = (TranslatedEvent) {};
@@ -5272,8 +5275,12 @@ version (unittest) private final class TestCodexEchoOrder
 				if (event.translated.canFind(`"name":"Answer"`))
 					order ~= "Answer";
 			};
-		session.onExit = (int status) { order ~= "exit"; };
-		session.sendMessage([ContentBlock("text", "prompt")], "nonce").then((AgentSubmissionReceipt receipt) {
+		session.onExit = (int status) {
+			assert(session.startupSettled);
+			order ~= "exit";
+		};
+		session.sendMessage([ContentBlock("text", "prompt")], "nonce")
+			.then((AgentSubmissionReceipt receipt) {
 				assert(receipt == AgentSubmissionReceipt.appServerAccepted);
 				order ~= "accepted";
 			}, (Exception error) { rejections ~= error.msg; }).ignoreResult();

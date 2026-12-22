@@ -2071,6 +2071,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	}
 	@property void onOutput(void delegate(TranslatedEvent) callback) { output_.sink = callback; }
 	@property void onStderr(void delegate(string) callback) { stderr_ = callback; }
+	@property bool startupSettled() { return !opening_; }
 	@property string startupFailure() { return failure_; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	@property Nullable!ExecFailure execFailure() { return process ? process.execFailure : Nullable!ExecFailure.init; }
@@ -2986,6 +2987,7 @@ unittest
 	foreach (parked; [false, true])
 	{
 		auto session = new OpencodeSession;
+		assert(!session.startupSettled);
 		string[] requests, published;
 		const inboxJson = `{"data":[` ~ (parked ? inboxRecord("old-user", "user", "hello") : "") ~ "]}";
 		session.onOutput = (row) {
@@ -3068,11 +3070,14 @@ unittest
 		}).ignoreResult();
 		socketManager.loop();
 		guard.assertNotFired();
+		assert(session.startupSettled);
 		assert(accepted && !session.closing_ && !session.server_.client.closed);
 		assert(requests == ["", "/message?limit=200&order=asc", "/inbox", "/api/session?parentID=root", "/prompt"]);
 		auto oldDelivery = parked ? ["item/started", "user_message/consumed"] : null;
 		assert(published == ["session/init", "item/started", "turn/working"] ~ oldDelivery
 			~ ["user_message/consumed"], toJson(published));
+		session.processExited(0);
+		assert(session.startupSettled);
 	}
 }
 

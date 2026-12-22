@@ -1,6 +1,6 @@
 module cydo.server.outbox;
 
-import std.algorithm : any, canFind, filter, map;
+import std.algorithm : any, canFind, filter, map, min;
 import std.array : array, replace;
 import std.logger : errorf;
 import std.string : strip, stripLeft, stripRight;
@@ -10,7 +10,7 @@ import cydo.foundation.json : JSONFragment, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.resolver : TaskAgentUnavailable;
-import cydo.agent.session : AgentSession, InputState, SessionSubmissionCancelled, SubmissionOutcome;
+import cydo.agent.session : AgentSession, ReturnCause, ImageInputRefused, InputState, ReportedStartFailure, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, startFailureReported;
 import cydo.domain.storage.persistence : OutboxItem, Persistence;
 import cydo.domain.task_types.definition : UserEntryPointDef, WorktreeMode;
 import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
@@ -18,7 +18,7 @@ import cydo.protocol : CydoMeta, ContentBlock, DraftImageList, DraftOperation, D
 	TranslatedEvent, UserMessageConsumedEvent, WsMessage;
 import cydo.server.draft_images : draftImageSubmissionBlock, validDraftId;
 import cydo.server.session_steering : refusalText;
-import cydo.server.task_prompts : TaskPrompts;
+import cydo.server.task_prompts : TaskPrompts, preparePrompt;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskSessionRunner;
 import cydo.workflow.workspace.worktree_allocator : PreparationCancellation, PreparationCause,
 	PreparationOutcome, PreparationRequest, WorktreeAllocator, WorktreePreparationFailure;
@@ -51,7 +51,6 @@ struct OutboxHost
 	void delegate(int tid) bindTaskAgent;
 	WorktreeAllocator delegate() allocator;
 	void delegate(int tid) resumeGranted;
-	SubmissionOutcome delegate(int tid, scope void delegate()) prepareLaunchPrompt;
 	const(UserEntryPointDef)* delegate(TaskData* task) entryPoint;
 	TaskPrompts delegate() prompts;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession owner, TurnClaim claim,
@@ -65,7 +64,7 @@ struct OutboxHost
 	bool delegate(const(TaskData)* task) reopensForUser;
 	void delegate(Exception) failFast;
 	Promise!SubmissionOutcome delegate(int tid, string itemId, ContentBlock[] blocks) sendRoute;
-	void delegate(int tid, TaskAgentUnavailable) reportUnavailable;
+	bool delegate(int tid, TaskAgentUnavailable) reportUnavailable;
 	bool delegate() shuttingDown;
 	void delegate(int tid, TranslatedEvent event) appendTaskEvent;
 }
@@ -124,7 +123,7 @@ final class Outbox
 			task.mutateOutbox((ref queued, ref sending) {
 				queued = queued[0 .. index] ~ queued[index + 1 .. $];
 			});
-			publish(task, DraftOperation.recall, request.correlation_id, prefix);
+			publish(task, DraftOperation.recall, request.correlation_id, nullable(prefix));
 			return null;
 		}
 		return request.item_id in task.drainedOutboxIds ? "already_sent" : "already_returned";
@@ -141,45 +140,102 @@ final class Outbox
 
 		host.appendTaskEvent(tid, TranslatedEvent(toJson(UserMessageConsumedEvent(
 			uuid: uuid, consumed_as: "cancelled", correlation_id: submission.get.nonce)), raw));
-		auto prefix = normalizeNewlines(submission.get.text);
-		enum reason = "Claude Code finished the command without adding the message to the conversation";
-		returnItems(*task, [], prefix, "unadmitted-return");
-		publish(*task, DraftOperation.returned, null, prefix, reason);
-		host.diagnostic(tid, "Message returned to the composer", reason, true, raw);
+		task.drainedOutboxIds.remove(submission.get.nonce);
+		publishReturn(*task, [], normalizeNewlines(submission.get.text), ReturnCause(Cause.unadmitted), raw);
 	}
 
-	void returnAll(ref TaskData task, string reason, bool startup = false)
+	private alias Cause = ReturnCause.Kind;
+
+	void owe(ref TaskData task, ReturnCause cause, long throughSeq = long.max, AgentSession owner = null)
 	{
-		returnOutbox(task, reason, includeSending: true, startup: startup);
+		if (host.shuttingDown())
+			return;
+		auto lifecycle = &task.outboxLifecycle;
+		++lifecycle.stopEpoch;
+		if (!task.sending.isNull)
+		{
+			if (owner !is null && lifecycle.owed.any!(obligation => obligation.owner is owner))
+				return;
+			const cutoff = min(throughSeq, task.outbox.length ? task.outbox[$ - 1].seq : task.sending.get.seq);
+			const previous = lifecycle.owed.length ? lifecycle.owed[$ - 1].throughSeq : 0;
+			if ((task.sending.get.seq > previous && task.sending.get.seq <= cutoff)
+				|| task.outbox.any!(item => item.seq > previous && item.seq <= cutoff))
+				lifecycle.owed ~= typeof(lifecycle.owed[0])(owner, cause, cutoff);
+			return;
+		}
+		returnQueued(task, cause, throughSeq);
 	}
 
-	private void returnOutbox(ref TaskData task, string reason, bool includeSending, bool startup = false,
-		long throughSeq = long.max)
+	private void settleOwed(ref TaskData task)
 	{
-		const returnSending = includeSending && !task.sending.isNull && !task.sendingReceiptAccepted;
-		size_t count;
+		auto obligations = task.outboxLifecycle.owed;
+		task.outboxLifecycle.owed = null;
+		// Each return prepends its text. Return the newest range first so the
+		// composer (including unsaved browser edits) ends in seal order.
+		foreach_reverse (index, obligation; obligations)
+		{
+			const previous = index ? obligations[index - 1].throughSeq : 0;
+			returnQueued(task, obligation.cause, obligation.throughSeq, previous);
+		}
+	}
+
+	private void returnQueued(ref TaskData task, ReturnCause cause, long throughSeq, long afterSeq = 0)
+	{
+		if (host.shuttingDown())
+			return;
+		size_t start, end;
 		foreach (ref item; task.outbox)
 		{
 			if (item.seq > throughSeq)
 				break;
-			++count;
+			++end;
+			if (item.seq <= afterSeq)
+				++start;
 		}
-		auto queuedItems = task.outbox[0 .. count];
-		auto items = returnSending ? [task.sending.get] ~ queuedItems : queuedItems;
+		auto items = task.outbox[start .. end];
 		if (!items.length)
 			return;
-		auto prefix = returnedPrefix(items);
-		returnItems(task, items, prefix, startup ? "startup-return" : "return");
-		task.mutateOutbox((ref queued, ref sending) {
-			if (returnSending)
-				sending.nullify();
-			queued = queued[count .. $];
-		});
-		if (!startup)
-			publish(task, DraftOperation.returned, null, prefix, reason);
-		host.diagnostic(task.tid, "Message returned to the composer", reason, !startup, null);
-		if (!startup)
+		publishReturn(task, items, returnedPrefix(items), cause, null);
+	}
+
+	private void publishReturn(ref TaskData task, const(OutboxItem)[] items, string prefix, ReturnCause cause, string raw)
+	{
+		string reason;
+		final switch (cause.kind)
+		{
+		case Cause.userStop: reason = "The task was stopped before the message was sent"; break;
+		case Cause.agentStopped: reason = "The agent stopped"; break;
+		case Cause.launchFailed: reason = cause.recorded ? null : cause.detail; break;
+		case Cause.imageRefused: break;
+		case Cause.refused: reason = cause.detail; break;
+		case Cause.unadmitted: reason = "Claude Code finished the command without adding the message to the conversation"; break;
+		case Cause.restart: reason = "The server restarted before the message was sent"; break;
+		}
+		const boot = cause.kind == Cause.restart;
+		returnItems(task, items, prefix,
+			boot ? "startup-return" : cause.kind == Cause.unadmitted ? "unadmitted-return" : "return");
+		if (items.length)
+		{
+			const first = items[0].seq;
+			const last = items[$ - 1].seq;
+			task.mutateOutbox((ref queued, ref sending) {
+				queued = queued.filter!(item => item.seq < first || item.seq > last).array;
+			});
+		}
+		if (!boot)
+			publish(task, DraftOperation.returned, null, nullable(prefix), reason);
+		host.diagnostic(task.tid, "Message returned to the composer", reason, !boot, raw);
+		if (!boot && cause.kind != Cause.unadmitted)
 			schedule(task.tid);
+	}
+
+	private void withdrawSending(ref TaskData task)
+	{
+		task.drainedOutboxIds.remove(task.sending.get.id);
+		task.mutateOutbox((ref queued, ref sending) {
+			queued = [sending.get] ~ queued;
+			sending.nullify();
+		});
 	}
 
 	private enum Phase { stopped, starting, open, ending }
@@ -190,28 +246,36 @@ final class Outbox
 		AgentSession session;
 	}
 
-	private Observation observe(ref TaskData task, bool removingSession = false)
+	private Observation observe(ref TaskData task)
 	{
 		auto lifecycle = &task.outboxLifecycle;
 		auto runner = host.runner();
-		auto session = runner.sessionForTask(task.tid);
+		auto binding = runner.sessionBinding(task.tid);
+		auto session = binding is null ? null : binding.session;
 		if (session is null)
 		{
-			lifecycle.owned = lifecycle.ending = null;
+			lifecycle.owned = null;
 			return Observation(lifecycle.starting || task.processQueue.alivePending
 				? Phase.starting : Phase.stopped);
 		}
 
 		if (lifecycle.owned !is session)
 			lifecycle.owned = null;
-		const open = !removingSession && runner.canWrite(task.tid, session)
-			&& !task.turns.endRequested && !task.sessionKilled;
-		if (lifecycle.ending !is session && !open)
+		const open = runner.canWrite(task.tid, session) && !task.turns.endRequested && !task.sessionKilled;
+		if (open)
+			return Observation(Phase.open, session);
+
+		// A draft can still acquire a catalog launch error even after the
+		// initial handshake. Leave that return to the exit classifier.
+		const deliberate = task.exitRequested || task.turns.endRequested || task.sessionKilled;
+		if (lifecycle.ending !is session && task.sending.isNull
+			&& (deliberate || (session.startupSettled && !session.startupFailure.length && task.firstSubmissionAccepted)))
 		{
 			lifecycle.ending = session;
-			cancelQueuedForStop(task);
+			owe(task, ReturnCause(Cause.agentStopped), long.max, session);
 		}
-		return Observation(lifecycle.ending is session ? Phase.ending : Phase.open, session);
+
+		return Observation(Phase.ending, session);
 	}
 
 	void beforeSeal(ref TaskData task)
@@ -219,28 +283,38 @@ final class Outbox
 		observe(task);
 	}
 
-	private void cancelQueuedForStop(ref TaskData task)
-	{
-		++task.outboxLifecycle.stopEpoch;
-		returnOutbox(task, "The agent stopped", includeSending: false);
-	}
-
 	void stopRequested(int tid)
 	{
 		if (auto task = host.lookup(tid))
-			cancelQueuedForStop(*task);
+		{
+			auto session = host.runner().sessionForTask(tid);
+			if (session !is null && task.outboxLifecycle.ending is session)
+				return;
+			task.outboxLifecycle.ending = session;
+			owe(*task, ReturnCause(Cause.userStop), long.max, session);
+		}
 	}
 
-	void sessionRemoving(int tid)
+	void sessionEnded(int tid, AgentSession session, ReturnCause cause)
 	{
-		if (auto task = host.lookup(tid))
-			observe(*task, removingSession: true);
+		auto task = host.lookup(tid);
+		if (task is null)
+			return;
+		if (task.outboxLifecycle.ending is session)
+			task.outboxLifecycle.ending = null;
+		else
+			owe(*task, cause, long.max, session);
 	}
 
-	void launchFailed(int tid, string reason)
+	void launchFailed(int tid, Exception failure)
 	{
 		if (auto task = host.lookup(tid))
-			returnAll(*task, reason);
+			returnLaunchFailure(*task, failure);
+	}
+
+	private void returnLaunchFailure(ref TaskData task, Exception failure)
+	{
+		owe(task, ReturnCause(Cause.launchFailed, failure.msg, startFailureReported(failure)));
 	}
 
 	void lifecycleChanged(int tid)
@@ -260,6 +334,8 @@ final class Outbox
 		task.sendingReceiptAccepted = false;
 		task.mutateOutbox((ref queued, ref sending) { sending.nullify(); });
 		publish(task, DraftOperation.sent, null);
+		if (task.outboxLifecycle.owed.length)
+			settleOwed(task);
 		schedule(task.tid);
 	}
 
@@ -278,42 +354,54 @@ final class Outbox
 		});
 	}
 
-	private string admissionRefusal(int tid)
+	private static ReturnCause refused(Exception error)
+	{
+		return startFailureReported(error)
+			? ReturnCause(Cause.launchFailed, null, true)
+			: ReturnCause(Cause.refused, error.msg);
+	}
+
+	private static bool wakeCancelled(Exception error)
+	{
+		return cast(SessionSubmissionCancelled) error !is null || cast(TaskWakeFailed) error !is null;
+	}
+
+	private Nullable!ReturnCause admissionRefusal(int tid)
 	{
 		auto refusal = host.refusal(tid);
-		if (refusal.admission.kind == TaskRefusal.Kind.unavailableAgent)
-			host.reportUnavailable(tid, new TaskAgentUnavailable(refusal.admission.agentState, refusal.reason));
-		return refusal.reason;
+		if (refusal.reason is null)
+			return typeof(return).init;
+		if (refusal.admission.kind == TaskRefusal.Kind.unavailableAgent
+			&& host.reportUnavailable(tid, new TaskAgentUnavailable(refusal.admission.agentState, refusal.reason)))
+			return nullable(ReturnCause(Cause.launchFailed, null, true));
+		return nullable(ReturnCause(Cause.refused, refusal.reason));
 	}
 
-	private static string archiveTransitionRefusal(const TaskData* task)
+	private static Nullable!ReturnCause archiveTransitionRefusal(const TaskData* task)
 	{
 		return task.archiving
-			? refusalText(TaskRefusal(TaskRefusal.Kind.archiving), TaskAction.send, task.resource.isVirtual) : null;
+			? nullable(ReturnCause(Cause.refused, refusalText(TaskRefusal(TaskRefusal.Kind.archiving), TaskAction.send, task.resource.isVirtual)))
+			: typeof(return).init;
 	}
 
-	private string drainRefusal(int tid)
+	private Nullable!ReturnCause drainRefusal(int tid)
 	{
-		if (auto reason = admissionRefusal(tid))
-			return reason;
-		return archiveTransitionRefusal(host.lookup(tid));
+		auto refusal = admissionRefusal(tid);
+		return refusal.isNull ? archiveTransitionRefusal(host.lookup(tid)) : refusal;
 	}
 
 	private void pump(ref TaskData task)
 	{
 		if (host.shuttingDown())
-		{
-			if (!task.outboxLifecycle.starting)
-				returnOutbox(task, "CyDo is shutting down", includeSending: false);
 			return;
-		}
 		const tid = task.tid;
 		if (task.resource.isVirtual)
 		{
 			if (!task.sending.isNull || !task.outbox.length)
 				return;
-			if (auto reason = drainRefusal(tid))
-				return returnAll(task, reason);
+			auto refusal = drainRefusal(tid);
+			if (!refusal.isNull)
+				return owe(task, refusal.get);
 			drain(task, null).except(host.failFast).ignoreResult();
 			return;
 		}
@@ -328,12 +416,12 @@ final class Outbox
 		case Phase.stopped:
 			if (!task.outbox.length)
 				return;
-			auto reason = admissionRefusal(tid);
-			if (reason is null && preparationEntry(&task) is null)
-				reason = archiveTransitionRefusal(&task);
-			if (reason !is null)
+			auto admission = admissionRefusal(tid);
+			if (admission.isNull && preparationEntry(&task) is null)
+				admission = archiveTransitionRefusal(&task);
+			if (!admission.isNull)
 			{
-				returnAll(task, reason);
+				owe(task, admission.get);
 				return;
 			}
 			start(tid, task);
@@ -349,9 +437,10 @@ final class Outbox
 					host.runner().requestDead(tid).ignoreResult();
 				return;
 			}
-			if (auto reason = drainRefusal(tid))
+			auto refusal = drainRefusal(tid);
+			if (!refusal.isNull)
 			{
-				returnAll(task, reason);
+				owe(task, refusal.get);
 				return;
 			}
 			if (session.inputState != InputState.ready || task.outboxLifecycle.wakePending
@@ -363,8 +452,10 @@ final class Outbox
 				{
 					current.outboxLifecycle.wakePending = false;
 					auto observed = observe(*current);
-					if (observed.phase == Phase.open && observed.session is session)
-						returnAll(*current, error.msg);
+					if (wakeCancelled(error))
+						schedule(tid);
+					else if (observed.phase == Phase.open && observed.session is session)
+						owe(*current, refused(error));
 				}
 			}, owner: session, userReopen: true).ignoreResult();
 		}
@@ -387,7 +478,7 @@ final class Outbox
 				{
 					observe(*current);
 					if (current.outboxLifecycle.stopEpoch == stopEpoch)
-						returnAll(*current, error.msg);
+						returnLaunchFailure(*current, error);
 				}
 				schedule(tid);
 			}
@@ -423,7 +514,7 @@ final class Outbox
 		if (preflightFailure !is null)
 		{
 			host.runner().reportLaunchFailure(tid, preflightFailure);
-			startupSettled(preflightFailure);
+			startupSettled(new ReportedStartFailure(preflightFailure));
 			return;
 		}
 
@@ -445,18 +536,16 @@ final class Outbox
 				return;
 			case PreparationOutcome.Kind.failed:
 				host.runner().reportLaunchFailure(tid, outcome.failure);
-				returnAll(*current, outcome.failure.msg);
+				owe(*current, ReturnCause(Cause.launchFailed, outcome.failure.msg, true));
 				break;
 			case PreparationOutcome.Kind.cancelled:
 				final switch (outcome.cancellation.cause)
 				{
 				case PreparationCause.stop, PreparationCause.recall:
-					break;
 				case PreparationCause.shutdown:
-					returnAll(*current, outcome.cancellation.reason);
 					break;
 				case PreparationCause.invalid:
-					returnOutbox(*current, outcome.cancellation.reason, includeSending: true, throughSeq: lastSeq);
+					owe(*current, ReturnCause(Cause.refused, outcome.cancellation.reason), lastSeq);
 					break;
 				case PreparationCause.resume, PreparationCause.hold:
 					assert(false, "Unexpected cancellation of a first send");
@@ -485,15 +574,17 @@ final class Outbox
 		}
 		if (host.runner().liveModelHoldsOutbox(tid))
 			return resolve();
-		if (auto reason = drainRefusal(tid))
+		auto refusal = drainRefusal(tid);
+		if (!refusal.isNull)
 		{
-			returnAll(*task, reason);
+			owe(*task, refusal.get);
 			return resolve();
 		}
 		if (task.outbox[0].images.length)
 			if (auto reason = target.imageInputRefusal)
 			{
-				returnAll(*task, reason);
+				host.runner().recordImageRefusal(tid, reason);
+				owe(*task, ReturnCause(Cause.imageRefused));
 				return resolve();
 			}
 		// Delivery refusals are SubmissionOutcomes. A rejected drain promise
@@ -517,7 +608,21 @@ final class Outbox
 				return;
 			if (outcome.rejection !is null)
 			{
-				returnAll(*current, outcome.rejection.msg);
+				auto imageRefused = cast(ImageInputRefused) outcome.rejection;
+				withdrawSending(*current);
+				if (current.outboxLifecycle.owed.length)
+					settleOwed(*current);
+				else if (imageRefused !is null)
+				{
+					if (!current.resource.isVirtual)
+						host.runner().recordImageRefusal(tid, imageRefused.msg);
+					owe(*current, ReturnCause(Cause.imageRefused));
+				}
+				else if (target !is null && wakeCancelled(outcome.rejection))
+					observe(*current);
+				else
+					owe(*current, refused(outcome.rejection));
+				schedule(tid);
 				return;
 			}
 
@@ -550,8 +655,9 @@ final class Outbox
 			}
 		}))
 		{
-			if (auto reason = archiveTransitionRefusal(host.lookup(tid)))
-				return resolve(SubmissionOutcome(new SessionSubmissionCancelled(reason)));
+			auto refusal = archiveTransitionRefusal(host.lookup(tid));
+			if (!refusal.isNull)
+				return resolve(SubmissionOutcome(new SessionSubmissionCancelled(refusal.get.detail)));
 			return start(false);
 		}
 		return result;
@@ -642,13 +748,28 @@ final class Outbox
 
 		auto prepared = prepareUserPrompt(task, blocks, item.text);
 		if (prepared.outcome.rejection !is null)
+		{
+			if (auto failure = cast(TaskAgentUnavailable) prepared.outcome.rejection)
+				if (host.reportUnavailable(tid, failure))
+					return resolve(SubmissionOutcome(new ReportedStartFailure(failure)));
 			return resolve(prepared.outcome);
+		}
 		auto claim = host.runner().claimTurn(tid, TurnPurpose.mainWork);
 		claim.bindPurpose(host.reopensForUser(task) ? TurnPurpose.userWork : TurnPurpose.mainWork);
 		prepared.beginDispatch(task, blocks);
-		return host.send(tid, owner, claim, prepared.message, blocks, prepared.meta, item.id,
-			prepared.meta.length > 0, accepted => commitAcceptedUserMessage(accepted, item.text, owner),
-			() => prepared.releaseSessionStart()).then((SubmissionOutcome outcome) {
+		Promise!SubmissionOutcome submission;
+		try
+			submission = host.send(tid, owner, claim, prepared.message, blocks, prepared.meta, item.id,
+				prepared.meta.length > 0, accepted => commitAcceptedUserMessage(accepted, item.text, owner),
+				() => prepared.releaseSessionStart());
+		catch (Exception error)
+		{
+			// A synchronous refusal before a receipt exists must settle the
+			// same turn claim and sending item as a rejected receipt.
+			assert(!claim.accepted);
+			submission = resolve(SubmissionOutcome(error));
+		}
+		return submission.then((SubmissionOutcome outcome) {
 			host.runner().settleClaim(tid, claim, outcome);
 			return outcome;
 		});
@@ -690,7 +811,7 @@ final class Outbox
 			return prepared;
 		const tid = td.tid;
 		try
-			prepared.outcome = host.prepareLaunchPrompt(tid, {
+			prepared.outcome = preparePrompt({
 				string entryPointTemplate;
 				if (td.entryPoint.length > 0)
 				{
@@ -769,15 +890,15 @@ final class Outbox
 	}
 
 	private void publish(ref TaskData task, DraftOperation op, string correlation,
-		string prefix = null, string reason = null)
+		Nullable!string prefix = Nullable!string.init, string reason = null)
 	{
 		auto message = DraftUpdatedMessage(tid: task.tid, rev: task.draftRev,
 			op: JSONFragment(toJson(cast(string) op)),
 			text: task.draft, reason: reason, outbox: nullable(task.outboxEntries()),
 			draft_images: nullable(DraftImageList(task.draftImages.dup, host.persistence.draftImageSequence())),
 			correlation_id: correlation);
-		if (op == DraftOperation.recall || op == DraftOperation.returned)
-			message.prefix = prefix;
+		if (!prefix.isNull)
+			message.prefix = prefix.get;
 		host.broadcast(toJson(message));
 	}
 }

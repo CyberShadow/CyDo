@@ -25,6 +25,8 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, 
 import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.domain.tasks.model : HistoryLeaseKind, HistoryReplayDelivery, PendingPermission, ProcessState, TaskData, TaskProcessQueue,
 	permissionPromptMessage;
+import cydo.protocol : KillScope;
+import cydo.agent.session : NativeResourceEndHost, NativeRunHost, NativeRunView, NativeRunWatch;
 import cydo.foundation.json : OwnedJSONFragment, JSONFragment, jsonParse, toJson;
 import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.protocol : ContentBlock, DraftUpdatedMessage, ErrorMessage, TaskWriteResultMessage,
@@ -57,7 +59,7 @@ private final class RouteTestAgent : CopilotAgent
 	}
 }
 
-private final class RouteTestOwner : GatedSubmissionSession
+private class RouteTestOwner : GatedSubmissionSession
 {
 	import cydo.agent.session : NativeRunHost;
 
@@ -77,6 +79,31 @@ private final class RouteTestOwner : GatedSubmissionSession
 	{
 		closed_ = true;
 		ending(EndingCause.lost, "owner input lost");
+	}
+}
+
+/// An owner that can End its Copilot subagents through a gated native control call.
+private final class EndingRouteTestOwner : RouteTestOwner, NativeResourceEndHost
+{
+	Promise!void[] ends;
+
+	override @property NativeRunHost resourceRunHost() { return this; }
+
+	NativeRunWatch watch(string id, void delegate(NativeRunView) push)
+	{
+		static final class Watch : NativeRunWatch
+		{
+			void cancel() {}
+		}
+		return new Watch;
+	}
+
+	Promise!void interruptThread(string id) { assert(false, "No interrupt in this fixture"); }
+
+	Promise!void endResource(string id)
+	{
+		ends ~= new Promise!void;
+		return ends[$ - 1];
 	}
 }
 
@@ -212,7 +239,7 @@ private final class VirtualRouteHistoryFixture
 	size_t before;
 
 	this(string root, OwnerKind ownerKind = OwnerKind.interactive, string ownerPermissionPolicy = null,
-		bool nativeHistory = false, CopilotSubagentRunFixture copilotRuns = null)
+		bool nativeHistory = false, CopilotSubagentRunFixture copilotRuns = null, RouteTestOwner owner_ = null)
 	{
 		if (ownerKind == OwnerKind.agy)
 		{
@@ -294,6 +321,7 @@ private final class VirtualRouteHistoryFixture
 			taskTypeCatalog: app.taskTypeCatalog,
 			appendResourceEvent: &pipeline.appendLive,
 			broadcastHistoryOperations: (int id) { historyOperationUpdates ~= id; },
+			taskStopRequested: &app.outbox.stopRequested,
 			shuttingDown: () => false,
 			catalogChanged: &app.taskList.catalogChanged,
 			resourceTids: &app.taskResources.tids,
@@ -332,7 +360,7 @@ private final class VirtualRouteHistoryFixture
 		}
 		else
 		{
-			ownerSession = new RouteTestOwner;
+			ownerSession = owner_ is null ? new RouteTestOwner : owner_;
 			if (copilotRuns !is null)
 				ownerSession.nativeRuns = copilotRuns.host;
 			app.taskSessionRunner.installResourceTestOwner(owner, ownerSession, agent,
@@ -1551,7 +1579,10 @@ unittest
 
 	assert(f.route.sendCalls == 0);
 	assert(f.returns.length == 1);
-	assert(f.returns[0].reason == "This agent does not support image attachments");
+	assert(f.returns[0].reason is null);
+	auto diagnostic = jsonParse!TaskDiagnosticEvent(jsonParse!TaskEventSeqEnvelope(f.historyFrames[0]).event.json);
+	assert(diagnostic.subject == "Message returned to the composer");
+	assert(!diagnostic.body.length);
 	assert(f.task.sending.isNull);
 	assert(f.task.draft == f.prompt && f.task.draftImages == [image.meta]);
 	assert(app.persistence.loadTasks().find!(row => row.tid == tid)[0].draft == f.prompt);
@@ -2018,6 +2049,73 @@ unittest
 		drainNextTicks();
 		assert(f.returns.length == 1 && f.returns[0].reason == expected);
 		assert(f.task.sending.isNull && f.task.draft == f.prompt);
+	}
+}
+
+@("Unsupported Kill and End on a virtual route leave the queued seal for delivery")
+unittest
+{
+	foreach (type; [WsRequestType.kill, WsRequestType.close_stdin])
+	{
+		auto scratch = TestDir("vr");
+		auto f = new VirtualRouteHistoryFixture(scratch.path);
+		scope (exit) f.close();
+		f.loadForSend();
+		f.submit();
+		enum queued = "00000000-0000-4000-8000-000000000210";
+		f.submit(null, queued);
+		assert(f.route.sendCalls == 1 && f.task.outbox.length == 1);
+
+		f.base.app.handleWsMessage(f.base.socket.client, toJson(WsMessage(type: type, tid: f.task.tid,
+			scope_: Nullable!KillScope(KillScope.task))));
+		drainNextTicks();
+
+		assert(f.publications("error").length == 1);
+		assert(f.task.outbox.length == 1);
+		f.route.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		assert(f.route.correlations == [f.nonce, queued]);
+		assert(!f.returns.length);
+	}
+}
+
+@("A native resource End returns the queued seal only when the owner accepts it")
+unittest
+{
+	foreach (accepted; [false, true])
+	{
+		auto scratch = TestDir("vr");
+		auto owner = new EndingRouteTestOwner;
+		auto f = new VirtualRouteHistoryFixture(scratch.path, owner_: owner);
+		scope (exit) f.close();
+		f.loadForSend();
+		f.submit();
+		enum queued = "00000000-0000-4000-8000-000000000210";
+		f.submit(null, queued);
+		f.task.resourceNativeRun = NativeRunView(acceptsInput: true);
+
+		f.base.app.handleWsMessage(f.base.socket.client, toJson(WsMessage(
+			type: WsRequestType.close_stdin, tid: f.task.tid)));
+		assert(owner.ends.length == 1);
+		if (accepted)
+			owner.ends[0].fulfill();
+		else
+			owner.ends[0].reject(new Exception("owner refused End"));
+		drainNextTicks();
+		f.route.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+
+		if (accepted)
+		{
+			assert(f.route.correlations == [f.nonce]);
+			assert(f.returns.length == 1 && f.returns[0].reason == "The task was stopped before the message was sent");
+		}
+		else
+		{
+			assert(f.publications("error").length == 1);
+			assert(f.route.correlations == [f.nonce, queued]);
+			assert(!f.returns.length);
+		}
 	}
 }
 

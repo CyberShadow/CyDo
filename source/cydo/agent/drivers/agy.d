@@ -1989,6 +1989,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	@property void onNativeSessionStarted(void delegate(string sessionId) callback) { onNativeSessionStarted_ = callback; }
 	@property void onOutput(void delegate(TranslatedEvent) dg) { output_.sink = dg; }
 	@property void onStderr(void delegate(string line) dg) { onStderr_ = dg; }
+	@property bool startupSettled() { return persistedSessionId_.length > 0; }
 	@property string startupFailure() { return startupFailure_; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	@property Nullable!ExecFailure execFailure() { return execFailure_; }
@@ -4422,13 +4423,15 @@ unittest
 	scope (exit) f.assertWritesComplete();
 	f.start();
 	socketManager.loop();
+	assert(!f.session.startupSettled);
 	f.reply(`{"sessionId":"X"}`);
-	assert(f.session.inputState == InputState.ready);
+	assert(f.session.inputState == InputState.ready && f.session.startupSettled);
 	f.session.sendMessage([ContentBlock("text", "first sealed prompt")], "probe-id").ignoreResult();
 	const writesAtReturn = f.methods.dup;
 	f.session.end(EndMode.finishTurn);
 	f.conn.feed(`{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}`);
 	f.finish();
+	assert(f.exits.length == 1 && f.session.startupSettled);
 	assert(writesAtReturn == ["session/new", "session/prompt"]);
 }
 

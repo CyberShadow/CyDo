@@ -1653,12 +1653,9 @@ unittest
 // Regression for review 34528 Issue A: when the resolution is `unavailable`
 // under both the live binding (B, from taskSessionRunner.resolveTaskHistory)
 // and current config (C, re-resolved by resetHistoryWatermark) — the
-// ordinary single-profile case where B == C — both post-exit reset entry
-// points (resetHistoryWatermarkAfterExit and resetHistoryWatermarkOnly) must
-// end with exactly one unavailable-history report/broadcast, regardless of
-// whether history was already loaded live before exit; ensureHistoryLoadedForExit
-// and finalReconcileJsonlIfPresent must both stay silent. Which of onExit's
-// three branches selects which entry point is covered by e2e, not here.
+// ordinary single-profile case where B == C — the post-exit reset must
+// report unavailable history once, whether history was already loaded or
+// still deferred. Exit loading and reconciliation remain silent.
 unittest
 {
 	App buildFixture(string dbPath, out int tid, out int* reloadCount,
@@ -1786,9 +1783,6 @@ unittest
 	// resetHistoryWatermarkAfterExit — the default onExit branch.
 	checkNeverLoaded((App app, int tid) => app.historyLineage.resetHistoryWatermarkAfterExit(tid), "after-exit");
 	checkAlreadyLoaded((App app, int tid) => app.historyLineage.resetHistoryWatermarkAfterExit(tid), "after-exit");
-	// resetHistoryWatermarkOnly — used on startup failure and during undo.
-	checkNeverLoaded((App app, int tid) => app.historyLineage.resetHistoryWatermarkOnly(tid), "only");
-	checkAlreadyLoaded((App app, int tid) => app.historyLineage.resetHistoryWatermarkOnly(tid), "only");
 }
 
 unittest

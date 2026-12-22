@@ -538,6 +538,7 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 	@property void onNativeSessionStarted(void delegate(string)) {}
 	@property void onNativeSessionPersisted(void delegate(string)) {}
 	@property void onStderr(void delegate(string)) {}
+	@property bool startupSettled() { return true; }
 	@property string startupFailure() { return null; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }

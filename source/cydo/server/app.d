@@ -43,7 +43,7 @@ import cydo.server.history_lineage : HistoryLineage, HistoryLineageHost, rebindU
 import cydo.server.task_status_files : TaskStatusFiles, TaskStatusFilesHost;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher, HistoryOperationsPublisherHost;
 import cydo.server.task_resources : TaskResources, TaskResourcesHost;
-import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
+import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost;
 import cydo.server.client_prompts : ClientPrompts;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.outbox : Outbox, OutboxHost, OutboxRefusal, restorePersistedTasks;
@@ -108,7 +108,7 @@ import cydo.protocol : BatchResultEnvelope,
 	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure;
-import cydo.agent.session : refuseUnacceptedImages, NativeUndoSubmissionRefusal, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt,
+import cydo.agent.session : refuseUnacceptedImages, NativeUndoSubmissionRefusal, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, ReturnCause, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt,
 	MessageSource, ReceiptDecisionSession, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
@@ -289,8 +289,9 @@ class App : CatalogObserver
 		outbox = new Outbox(OutboxHost(&persistence, &clientHub.broadcast,
 			&reportOutboxDiagnostic, tid => tid in tasks, cb => onNextTick(socketManager, cb),
 			&outboxRefusal, () => taskSessionRunner, &bindTaskAgent, () => worktreeAllocator, tid => sessionSteering.onResumeGranted(tid),
-			&prepareTaskLaunchPrompt, td => taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint),
-			() => taskPrompts, (tid, target, claim, content, broadcast, meta, itemId, isContextBootstrap, accepted, releaseSessionStart) =>
+			td => taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint),
+			() => taskPrompts,
+			(tid, target, claim, content, broadcast, meta, itemId, isContextBootstrap, accepted, releaseSessionStart) =>
 				sendTaskMessage(tid, target, claim, content, broadcast, meta, itemId,
 					isContextBootstrap, accepted, MessageSource.user, true, releaseSessionStart),
 			&activateRunningTurn, (tid, text) => derivedTextJobs.titleAcceptedSubmission(tid, text), &taskList.catalogChanged,
@@ -424,7 +425,6 @@ class App : CatalogObserver
 		historyLineage = new HistoryLineage(HistoryLineageHost(
 			clientHub: clientHub,
 			jsonlTracker: &jsonlTracker,
-			historyOperationsPublisher: historyOperationsPublisher,
 			taskSessionRunner: () => taskSessionRunner,
 			historyPipeline: () => historyPipeline,
 			getTask: &lookupTask,
@@ -947,7 +947,7 @@ class App : CatalogObserver
 			liveModelReady: &liveModelSync.reconcileReported,
 			taskLaunchFailed: &outbox.launchFailed,
 			taskStopRequested: &outbox.stopRequested,
-			sessionRemoving: &outbox.sessionRemoving,
+			sessionEnded: &outbox.sessionEnded,
 			onTaskTurnCompletedAlive: &workflowTools.onTaskTurnCompletedAlive,
 			sendBackgroundWorkReminder: &workflowTools.sendBackgroundWorkReminder,
 			pump: &workflowTools.pump,
@@ -969,7 +969,6 @@ class App : CatalogObserver
 			decidePreToolUse: &workflowTools.decidePreToolUse,
 			permissionPromptQueued: &workflowTools.permissionPromptQueued,
 			withdrawToolPermissionPrompt: &workflowTools.withdrawToolPermissionPrompt,
-			resetHistoryWatermarkOnly: &historyLineage.resetHistoryWatermarkOnly,
 			resetHistoryWatermarkAfterExit: &historyLineage.resetHistoryWatermarkAfterExit,
 			forgetClaudePromptVerdict: &jsonlTracker.forgetClaudePromptVerdict,
 			touchAndPersistLastActive: &touchAndPersistLastActive,
@@ -1312,7 +1311,7 @@ class App : CatalogObserver
 		}
 		taskResources.initializeLoaded();
 		foreach (tid; outboxItems.keys)
-			outbox.returnAll(tasks[tid], "The server restarted before the message was sent", true);
+			outbox.owe(tasks[tid], ReturnCause(ReturnCause.Kind.restart));
 	}
 
 	package(cydo.server) void recoverLastActive()
@@ -1431,12 +1430,12 @@ class App : CatalogObserver
 		auto task = json.tid in tasks;
 		if (task !is null && json.type == WsRequestType.kill)
 		{
-			// Kill cancels a queued seal even before there is a process to kill.
-			if (json.scope_.get == KillScope.task) outbox.stopRequested(json.tid);
 			string killScope;
 			if (!json.scope_.isNull && json.scope_.get == KillScope.task
 				&& !taskSessionRunner.taskCanKill(json.tid, killScope, userAdmission(*task).killDecision()))
 			{
+				if (!task.resource.isVirtual && sessionForTask(json.tid) is null)
+					outbox.stopRequested(json.tid);
 				auto reason = task.status == TaskStatus.importable
 					? importableTaskCommandRefusal : "This task does not support kill";
 				return clientHub.reply(ws, Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
@@ -1458,7 +1457,12 @@ class App : CatalogObserver
 					const refusal = decision.refusal.get;
 					auto reason = refusalText(refusal, decision.action, task.resource.isVirtual);
 					if (json.type == WsRequestType.resume && refusal.kind == TaskRefusal.Kind.retryableLaunch)
+					{
 						historyPipeline.appendTaskDiagnostic(json.tid, "Failed to resume session", reason);
+						if (json.correlation_id.length)
+							clientHub.finishTaskWrite(ws, json);
+						return;
+					}
 					if (json.type == WsRequestType.unsend_message)
 						return clientHub.reply(ws, SessionSteering.unsendError(json.tid, json.correlation_id, reason));
 					if (json.type == WsRequestType.seal_draft
@@ -1481,8 +1485,6 @@ class App : CatalogObserver
 			if (interceptTaskCommand !is null
 				&& interceptTaskCommand(json.type, gateDecision))
 				return;
-		if (task !is null && json.type == WsRequestType.close_stdin)
-			outbox.stopRequested(json.tid);
 		final switch (json.type)
 		{
 			case WsRequestType.request_disk_usage, WsRequestType.request_disk_cleanup: return diskInspections.handle(ws, json);
@@ -1742,6 +1744,8 @@ class App : CatalogObserver
 		{
 			if (prepared.outcome.rejection !is null)
 			{
+				if (auto failure = cast(TaskAgentUnavailable) prepared.outcome.rejection)
+					reportUnavailableTaskLaunch(tid, failure);
 				rejectInitialSubmission(prepared.outcome.rejection);
 				return resolve(prepared.outcome);
 			}
@@ -2324,17 +2328,11 @@ class App : CatalogObserver
 			throw e;
 		});
 	}
-	private SubmissionOutcome prepareTaskLaunchPrompt(int tid, scope void delegate() prepare)
+	private bool reportUnavailableTaskLaunch(int tid, TaskAgentUnavailable failure)
 	{
-		auto outcome = preparePrompt(prepare);
-		if (auto failure = cast(TaskAgentUnavailable) outcome.rejection)
-			reportUnavailableTaskLaunch(tid, failure);
-		return outcome;
-	}
-	private void reportUnavailableTaskLaunch(int tid, TaskAgentUnavailable failure)
-	{
-		if (!taskAlive(tid))
-			taskSessionRunner.reportLaunchFailure(tid, failure);
+		if (taskAlive(tid)) return false;
+		taskSessionRunner.reportLaunchFailure(tid, failure);
+		return true;
 	}
 
 	package(cydo.server) bool tryGetArchiveTask(int tid, out ArchiveTaskSnapshot task)

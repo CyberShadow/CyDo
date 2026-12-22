@@ -873,7 +873,7 @@ unittest
 			persistFailureText: &app.persistence.setFailureText,
 			persistResultText: &app.persistence.setResultText,
 			transitionTaskFrom: &app.transitionTask,
-			resetHistoryWatermarkOnly: (int) {},
+			resetHistoryWatermarkAfterExit: (int) {},
 
 			appendTaskDiagnostic: (int id, string subject, string body, TaskDiagnosticSeverity severity) {},
 			setAgentSessionId: (int id, string nativeId) {

@@ -42,8 +42,8 @@ import cydo.agent.process : ExecFailure;
 public import cydo.agent.process : SandboxedCommandResult;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
-import cydo.agent.session : unsupportedImageInput, InputState, AgentDialog, AgentDialogOutcome, ExtensionDialogSession, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, McpStatusSession, NativeHistoryMutationSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
-	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionStartSuperseded, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, ToolPermissionRequest, LiveSwitchSession, NativeModelRefusal;
+import cydo.agent.session : unsupportedImageInput, InputState, AgentDialog, AgentDialogOutcome, ExtensionDialogSession, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, ReturnCause, McpStatusSession, NativeHistoryMutationSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
+	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionStartSuperseded, SessionSubmissionCancelled, SubmissionOutcome, ReportedStartFailure, TaskWakeFailed, ToolPermissionRequest, LiveSwitchSession, NativeModelRefusal;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
 	checkToolDescriptionViolations;
@@ -1004,9 +1004,9 @@ struct TaskSessionRunnerHost
 	void delegate(int tid) catalogChanged;
 	void delegate(int tid, bool classifyOnly) liveModelReady;
 	void delegate(int tid, bool held) historyLeaseChanged;
-	void delegate(int tid, string reason) taskLaunchFailed;
+	void delegate(int tid, Exception failure) taskLaunchFailed;
 	void delegate(int tid) taskStopRequested;
-	void delegate(int tid) sessionRemoving;
+	void delegate(int tid, AgentSession session, ReturnCause cause) sessionEnded;
 	void delegate(int tid) pauseAvailabilityChanged;
 	void delegate(int tid) publishPauseChange;
 	void delegate(int tid) onTaskTurnCompletedAlive;
@@ -1038,7 +1038,6 @@ struct TaskSessionRunnerHost
 	/// The CLI cancelled a `can_use_tool` request it is no longer waiting on.
 	void delegate(int tid, string toolUseId) withdrawToolPermissionPrompt;
 	/// Reset the watermark and reload task history on subscribed clients.
-	void delegate(int tid) resetHistoryWatermarkOnly;
 	void delegate(int tid) resetHistoryWatermarkAfterExit;
 	void delegate(int tid) forgetClaudePromptVerdict;
 	void delegate(int tid) touchAndPersistLastActive;
@@ -1898,10 +1897,10 @@ class TaskSessionRunner
 				throw new TaskWakeFailed(new Exception("Task not found"));
 			if (current.treeKillGeneration != generation)
 				throw new SessionStartSuperseded("Task was killed");
-			auto session = sessionForTask(tid);
-			assert(session !is null);
 			if (owner !is null && !canWrite(tid, owner))
 				throw new SessionSubmissionCancelled("End gate lost its session");
+			auto session = sessionForTask(tid);
+			assert(session !is null);
 			if (current.treeKilled)
 			{
 				if (!userReopen || !canWrite(tid, session))
@@ -2533,14 +2532,18 @@ class TaskSessionRunner
 		if (auto live = tid in liveUsageBindings_)
 			return usageModelKey(live.driver, live.model).get(null);
 		assert(tid !in sessions_, "Live usage agent has no launch binding");
+		auto model = stoppedLaunchModel(td);
+		return model.isNull ? null : usageModelKey(host_.taskAgent(td).agent.driver, model.get).get(null);
+	}
+
+	private Nullable!string stoppedLaunchModel(const TaskData* task)
+	{
 		try
-		{
-			return usageModelKey(host_.taskAgent(td).agent.driver, launchModelSpec(td).model).get(null);
-		}
+			return Nullable!string(launchModelSpec(task).model);
 		catch (Exception)
 		{
 			// A model resolution error belongs to the task's launch, not its snapshot.
-			return null;
+			return typeof(return).init;
 		}
 	}
 
@@ -2574,6 +2577,8 @@ class TaskSessionRunner
 			auto task = host_.getTask(tid);
 			if (task is null)
 				return;
+			const started = !task.sessionEndPending
+				&& session.publishedInputState != InputState.starting && !session.inputClosed;
 			host_.catalogChanged(tid);
 			if (ownerInputClosed != session.inputClosed)
 			{
@@ -2585,8 +2590,7 @@ class TaskSessionRunner
 						host_.catalogChanged(child);
 				}
 			}
-			if (!task.sessionEndPending && binding.startup !is null && session.publishedInputState != InputState.starting
-				&& !session.inputClosed)
+			if (started && binding.startup !is null)
 			{
 				auto startup = binding.startup;
 				binding.startup = null;
@@ -2663,26 +2667,14 @@ class TaskSessionRunner
 			host_.catalogChanged(tid);
 	}
 
-	private void removeSession(int tid, bool resourcesReleased = false, string startupStderr = null)
+	private void removeSession(int tid, bool resourcesReleased = false)
 	{
 		scope(exit) completeSessionDrain();
 		auto binding = sessions_[tid];
 		auto task = host_.getTask(tid);
-		// Read before anything below can change the retiring incarnation's flags.
-		const requested = task !is null && exitWasRequested(*task);
-		scope (exit)
-			if (binding.startup !is null)
-			{
-				auto reason = startupExitReason(binding.session, startupStderr);
-				binding.startup.reject(requested
-					? new SessionStartSuperseded(reason)
-					: new SessionSubmissionCancelled(reason));
-			}
 		const publish = !host_.shuttingDown() && task !is null;
 		auto previous = publish && host_.actionRefusals !is null
 			? host_.actionRefusals(*task) : TaskActionRefusals.init;
-		if (publish && host_.sessionRemoving !is null)
-			host_.sessionRemoving(tid);
 		removeLiveHistoryBinding(tid);
 		if (task !is null && task.nativeIdOnStartOwner is binding.session)
 			task.nativeIdOnStartOwner = null;
@@ -2816,7 +2808,7 @@ class TaskSessionRunner
 		assert(task.resource.kind == TaskResourceKind.copilot_subagent);
 		auto host = cast(NativeResourceEndHost) runHosts_[ownerTid(*task, host_.getTask)].host;
 		assert(host !is null);
-		return host.endResource(task.resource.id);
+		return host.endResource(task.resource.id).then(() => notifyOutboxStop(tid));
 	}
 
 	private void releaseSessionResources(int owner)
@@ -3573,15 +3565,22 @@ public:
 			requestDead(task.tid, mode: EndMode.terminate).ignoreResult();
 	}
 
+	private void notifyOutboxStop(int tid)
+	{
+		if (host_.taskStopRequested !is null)
+			host_.taskStopRequested(tid);
+	}
+
 	/// Plain End waits for settlement. A repeated End starts closing.
 	void requestTaskEnd(int tid)
 	{
 		auto task = requireTask(tid, "End requires a live task");
-		if (host_.taskStopRequested !is null)
-			host_.taskStopRequested(tid);
 		if (task.status == TaskStatus.sleeping)
 		{
 			auto session = sessionForTask(tid);
+			if (session !is null)
+				task.exitRequested = true;
+			notifyOutboxStop(tid);
 			if (session !is null || task.processQueue.alivePending)
 				requestSleepTermination(task);
 			if (session !is null)
@@ -3595,6 +3594,9 @@ public:
 		}
 		if (task.hasPendingWait)
 		{
+			if (sessionForTask(tid) !is null)
+				task.exitRequested = true;
+			notifyOutboxStop(tid);
 			requestDead(tid, userEnd: true).ignoreResult();
 			if (task.paused)
 				if (auto reason = unpauseTask(tid))
@@ -3611,6 +3613,7 @@ public:
 		auto session = writableSession(tid);
 		if (session is null)
 		{
+			notifyOutboxStop(tid);
 			if (sessionForTask(tid) !is null && queue.mergePendingDeadIntent(task.sessionIncarnation,
 				TaskProcessQueue.DeadIntent(EndMode.finishTurn, true)))
 				task.exitRequested = true;
@@ -3620,6 +3623,7 @@ public:
 		}
 
 		task.requestTurnEnd();
+		notifyOutboxStop(tid);
 		queue.supersedeQueuedUserWakes();
 		if (auto dialogs = cast(ExtensionDialogSession) session)
 			dialogs.cancelDialogsForEnd();
@@ -3665,25 +3669,37 @@ public:
 		return status == TaskStatus.active || status == TaskStatus.alive || status == TaskStatus.waiting;
 	}
 
+	package(cydo) void recordImageRefusal(int tid, string reason)
+	{
+		auto task = requireTask(tid, "Image refusal requires an existing task");
+		task.recordedImageRefusal = typeof(task.recordedImageRefusal)(
+			reason, task.agentName, sessions_[tid].sessionConfig.model);
+	}
+
 	string imageInputRefusal(ref TaskData task, AgentSession liveSession)
 	{
-		Agent agent;
 		if (task.resource.isVirtual)
 		{
 			if (auto route = resourceSessionForTask(task))
 				return route.imageInputRefusal;
-			agent = taskAgent(task.tid);
+			auto agent = taskAgent(task.tid);
+			return agent is null ? null : agent.imageInputRefusal(task.resource.kind);
 		}
-		else
+		if (liveSession !is null)
+			return liveSession.imageInputRefusal;
+		auto selected = host_.taskAgent(&task);
+		if (selected.name.state == TaskAgentState.unallocatedPool || selected.agent is null)
+			return null;
+		if (auto reason = selected.agent.imageInputRefusal(task.resource.kind))
+			return reason;
+		const recorded = task.recordedImageRefusal;
+		if (recorded.reason.length && recorded.agentName == task.agentName)
 		{
-			if (liveSession !is null)
-				return liveSession.imageInputRefusal;
-			auto selected = host_.taskAgent(&task);
-			if (selected.name.state == TaskAgentState.unallocatedPool)
-				return null;
-			agent = selected.agent;
+			auto model = stoppedLaunchModel(&task);
+			if (!model.isNull && model.get == recorded.model)
+				return recorded.reason;
 		}
-		return agent is null ? null : agent.imageInputRefusal(task.resource.kind);
+		return null;
 	}
 
 	string pauseUnavailable(const TaskData* task, string hostReason)
@@ -3850,8 +3866,6 @@ public:
 			requireTask(tid, "Task tree member must exist").fenceTree();
 		foreach (tid; members)
 		{
-			if (host_.taskStopRequested !is null)
-				host_.taskStopRequested(tid);
 			endSessionToolCalls(tid, sessionForTask(tid));
 			host_.abandonTreeWork(tid);
 		}
@@ -3863,8 +3877,12 @@ public:
 			auto session = sessionForTask(tid);
 			auto plan = killPlan(task, session, stopSupported(tid), subtree: true);
 			if (plan.any)
+			{
 				if (auto error = executeKill(task, session, plan, subtree: true))
 					errors ~= error;
+			}
+			else if (session is null && !task.resource.isVirtual)
+				notifyOutboxStop(tid);
 		}
 		return errors;
 	}
@@ -3872,8 +3890,6 @@ public:
 	string killTask(int tid, bool stopSupported)
 	{
 		auto task = requireTask(tid, "Task must exist to kill");
-		if (host_.taskStopRequested !is null)
-			host_.taskStopRequested(tid);
 		auto session = sessionForTask(tid);
 		return executeKill(task, session, killPlan(task, session, stopSupported));
 	}
@@ -3888,10 +3904,7 @@ public:
 			try
 				session.signalScopeKill();
 			catch (Exception e)
-			{
-				task.processQueue.supersedeQueuedWakes();
 				return e.msg;
-			}
 		}
 		if (plan.clearsPause)
 			setTaskPaused(task, false);
@@ -3902,6 +3915,7 @@ public:
 			const armedWait = task.hasPendingWait || task.status == TaskStatus.sleeping;
 			task.wasKilledByUser = true;
 			task.sessionKilled = true;
+			notifyOutboxStop(tid);
 			const sleeping = task.status == TaskStatus.sleeping;
 			if (sleeping)
 			{
@@ -3922,15 +3936,18 @@ public:
 				endSessionToolCalls(tid, session);
 			break;
 		case KillAction.settleDiskExit:
+			notifyOutboxStop(tid);
 			requestDead(tid).ignoreResult();
 			settlePendingExit(tid);
 			break;
 		case KillAction.closeForkSource:
 			task.processQueue.supersedeQueuedWakes();
 			forkSourceOperations_[tid].closeByUser();
+			notifyOutboxStop(tid);
 			break;
 		case KillAction.failWithoutProcess:
 			task.dropPendingWait();
+			notifyOutboxStop(tid);
 			if (auto operation = tid in forkSourceOperations_)
 				(*operation).closeStdin();
 			requestDead(tid).ignoreResult();
@@ -3938,7 +3955,10 @@ public:
 			break;
 		case KillAction.cancelQueuedWake:
 			if (session is null)
+			{
 				requestDead(tid).ignoreResult();
+				notifyOutboxStop(tid);
+			}
 			else
 				task.processQueue.supersedeQueuedWakes();
 			break;
@@ -4647,6 +4667,7 @@ public:
 		}
 		if (tid in sessions_)
 			releaseSessionResources(tid);
+		td.recordedImageRefusal = typeof(td.recordedImageRefusal).init;
 		liveUsageBindings_.remove(tid);
 		if (cast(PlanUsageSource) session !is null)
 			liveUsageBindings_[tid] = LiveUsageBinding(td.agentName, taskAgent.driver, launch.sessionConfig.model);
@@ -5050,6 +5071,23 @@ public:
 			if (stored is null || stored.session !is session)
 				return;
 			const provisional = stored.provisionalWake;
+			const exiting = host_.getTask(tid);
+			const requested = exiting !is null && exitWasRequested(*exiting);
+			auto startup = stored.startup;
+			auto cause = ReturnCause(ReturnCause.Kind.agentStopped);
+			scope (success)
+			{
+				if (!host_.shuttingDown() && host_.getTask(tid) !is null && host_.sessionEnded !is null)
+					host_.sessionEnded(tid, session, cause);
+				if (startup !is null)
+				{
+					auto reason = startupExitReason(session, lastStderr);
+					auto reported = cause.recorded ? new ReportedStartFailure(reason) : null;
+					startup.reject(requested
+						? new SessionStartSuperseded(reason)
+						: new SessionSubmissionCancelled(reason, reported));
+				}
+			}
 			scope (exit)
 				if (tid !in sessions_)
 					sharedTmpBaselines_.remove(tid);
@@ -5077,7 +5115,7 @@ public:
 				scope(failure)
 				{
 					host_.stopJsonlWatch(tid);
-					removeSession(tid, resourcesReleased: true, startupStderr: lastStderr);
+					removeSession(tid, resourcesReleased: true);
 				}
 				auto historyResolution = host_.ensureHistoryLoadedForExit(tid);
 				host_.finalReconcileJsonlIfPresent(tid, historyResolution);
@@ -5096,7 +5134,7 @@ public:
 				host_.stopJsonlWatch(tid);
 				if (current !is null)
 					repairShutdownToolResultsOnExit(tid, current);
-				removeSession(tid, resourcesReleased: true, startupStderr: lastStderr);
+				removeSession(tid, resourcesReleased: true);
 				if (current !is null)
 				{
 					releaseTaskLaunch(current);
@@ -5120,19 +5158,20 @@ public:
 
 			if (provisional)
 			{
+				reconcileExitHistory();
+				host_.stopJsonlWatch(tid);
+				removeSession(tid, resourcesReleased: true);
+				releaseTaskLaunch(current);
+				host_.failSessionQuestionsOnExit(tid, false);
+				host_.resetHistoryWatermarkAfterExit(tid);
 				if (failedStartup)
 				{
 					if (!execFailure.isNull)
 						publishLaunchFailure(tid, "Failed to resume session", buildExecFailureBody(tid, execFailure.get, taskAgent));
 					else
 						publishLaunchFailure(tid, startupSubject, markdownLiteral(failureNote(startupFailure, startupSubject)));
+					cause = ReturnCause(ReturnCause.Kind.launchFailed, null, true);
 				}
-				reconcileExitHistory();
-				host_.stopJsonlWatch(tid);
-				removeSession(tid, resourcesReleased: true, startupStderr: lastStderr);
-				releaseTaskLaunch(current);
-				host_.failSessionQuestionsOnExit(tid, false);
-				host_.resetHistoryWatermarkAfterExit(tid);
 				current.clearSubmissionCorrelationState();
 				settleProcessExit(tid, current);
 				return;
@@ -5160,17 +5199,13 @@ public:
 			if (current is null)
 			{
 				host_.stopJsonlWatch(tid);
-				removeSession(tid, resourcesReleased: true, startupStderr: lastStderr);
+				removeSession(tid, resourcesReleased: true);
 				return;
 			}
 
 			reconcileExitHistory();
 			host_.stopJsonlWatch(tid);
 			repairInterruptedContinuationOnExit(tid, current, cleanExit);
-			removeSession(tid, resourcesReleased: true, startupStderr: lastStderr);
-			current = host_.getTask(tid);
-			if (current is null)
-				return;
 			auto memoryKill = session.memoryKill;
 			bool memoryInterrupted = !explicitExit && !memoryKill.isNull
 				&& current.agentSessionId.length > 0
@@ -5179,6 +5214,10 @@ public:
 			// A handshake interrupted by an attributed kill can report a
 			// startup error even though the task has a resumable session.
 			bool reportStartupFailure = failedStartup && !memoryInterrupted;
+			removeSession(tid, resourcesReleased: true);
+			current = host_.getTask(tid);
+			if (current is null)
+				return;
 			bool memoryRecovers = memoryInterrupted && !current.treeKilled
 				&& current.memoryKillResumes < maxMemoryKillResumes;
 			MemoryKillNotice notice;
@@ -5203,9 +5242,7 @@ public:
 			// if the app-server exits before the request callback runs.
 			bool revertOwnsHistory = cast(NativeHistoryMutationSession) session !is null
 				&& (current.undoStopInProgress || current.nativeUndoState == NativeUndoState.inFlight);
-			if (reportStartupFailure)
-				resetFailedStartupHistory(tid);
-			else if (!revertOwnsHistory && !current.undoStopInProgress)
+			if (reportStartupFailure || (!revertOwnsHistory && !current.undoStopInProgress))
 				host_.resetHistoryWatermarkAfterExit(tid);
 
 			current = host_.getTask(tid);
@@ -5228,6 +5265,7 @@ public:
 					finalizeLaunchFailure(tid, reason,
 						startupSubject, markdownLiteral(reason), session.startupFailureReport);
 				}
+				cause = ReturnCause(ReturnCause.Kind.launchFailed, null, true);
 				return;
 			}
 
@@ -5286,6 +5324,8 @@ public:
 					? (current.treeKilled ? notice.reason() : memoryKillLimitError(notice))
 					: stderr;
 				current.recordFailure(reason, unexpectedExitSubject);
+				if (!session.startupSettled || !current.firstSubmissionAccepted)
+					cause = ReturnCause(ReturnCause.Kind.launchFailed, null, true);
 				if (!current.firstSubmissionAccepted && current.status == TaskStatus.pending)
 				{
 					host_.persistFailureText(tid, current.failureText);
@@ -5444,11 +5484,6 @@ public:
 			assert(task.processQueue.deadPending);
 	}
 
-	private void resetFailedStartupHistory(int tid)
-	{
-		host_.resetHistoryWatermarkOnly(tid);
-	}
-
 	private Promise!ProcessState aliveRefusal(int tid)
 	{
 		auto td = host_.getTask(tid);
@@ -5545,9 +5580,9 @@ public:
 	private Promise!ProcessState failStart(int tid, Exception failure)
 	{
 		if (requireTask(tid, "Task must exist when launch fails").status != TaskStatus.sleeping)
-			resetFailedStartupHistory(tid);
+			host_.resetHistoryWatermarkAfterExit(tid);
 		reportLaunchFailure(tid, failure);
-		return reject!ProcessState(failure);
+		return reject!(ProcessState, Exception)(new ReportedStartFailure(failure));
 	}
 
 	private Promise!ProcessState transitionToAlive(int tid)
@@ -5615,7 +5650,7 @@ public:
 			if (cast(SessionSubmissionCancelled) e)
 				throw e;
 			if (goal == ProcessState.Alive && host_.taskLaunchFailed !is null)
-				host_.taskLaunchFailed(tid, e.msg);
+				host_.taskLaunchFailed(tid, e);
 			throw new TaskWakeFailed(e);
 		});
 	}
@@ -7771,7 +7806,6 @@ unittest
 				assert(tid == 1 && subject == "Agent startup failed" && body == markdownLiteral(session.startupFailure));
 				++diagnostics;
 			};
-			runner.host_.resetHistoryWatermarkOnly = runner.host_.resetHistoryWatermarkAfterExit;
 			bool publishedEnding;
 			runner.host_.catalogChanged = (int tid) { publishedEnding |= task.ending; };
 			auto ending = __traits(getMember, session, "ending_").handler;
@@ -8128,6 +8162,8 @@ SCRIPT");
 @("Codex thread setup failure settles a queued wake without a replacement")
 unittest
 {
+	import cydo.agent.session : startFailureReported;
+
 	auto gitEnv = testGitEnvironment();
 	import ae.net.asockets : socketManager;
 
@@ -8140,12 +8176,12 @@ unittest
 			auto ending = __traits(getMember, session, "ending_").handler;
 			enum failure = "thread setup rejected";
 			int diagnostics;
-			Exception rejection;
+			Exception rejection, startRejection;
+			runner.startTask(1).except((Exception error) { startRejection = error; }).ignoreResult();
 			runner.host_.appendTaskDiagnostic = (int tid, string subject, string body, TaskDiagnosticSeverity severity) {
-				assert(subject == "Agent startup failed" && body == failure);
+				assert(tid == 1 && subject == "Agent startup failed" && body == failure);
 				++diagnostics;
 			};
-			runner.host_.resetHistoryWatermarkOnly = runner.host_.resetHistoryWatermarkAfterExit;
 			session.onEnding = (EndingCause cause, string reason) {
 				assert(cause == EndingCause.startupFailed && reason == failure);
 				runner.wakeSession(1, (AgentSession) {
@@ -8155,7 +8191,9 @@ unittest
 				ending(cause, reason);
 			};
 			socketManager.loop();
-			assert(cast(SessionSubmissionCancelled) rejection && diagnostics == 1);
+			assert(cast(SessionSubmissionCancelled) rejection);
+			assert(cast(SessionSubmissionCancelled) startRejection);
+			assert(startFailureReported(startRejection) && diagnostics == 1);
 			assert(!cast(SessionStartSuperseded) rejection);
 			assert(runner.sessionForTask(1) is null && task.sessionIncarnation == 1);
 			assert(task.status == TaskStatus.pending && task.failureText == failure);
@@ -9666,6 +9704,61 @@ unittest
 	assert(runner.imageInputRefusal(task, runner.sessionForTask(task.tid)) == unsupportedImageInput);
 }
 
+@("A stopped task projects the last image refusal for its configured agent and launch model")
+unittest
+{
+	auto scratch = TestDir("tr");
+	auto packaged = repositoryTestPath("defs/task-types.yaml");
+	auto catalog = new TaskTypeCatalog(scratch.path, dirName(packaged), packaged, name => [name]);
+	catalog.reloadGlobal();
+	auto task = TaskData(1, "local", scratch.path);
+	task.agentName = "copilot";
+	task.overrides = TaskOverrides(model_class: Nullable!string("small"));
+	auto agent = new CopilotAgent;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int) => &task,
+		taskTypeCatalog: catalog,
+		agentForTask: (int) => agent,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
+	));
+	enum reason = "The launch model refused the attached image";
+	auto config = SessionConfig(model: agent.resolveModelSpec("small").model);
+	auto session = new YieldGateTestSession;
+	runner.mapTestSession(task.tid, session, agent, sessionConfig: config);
+	runner.recordImageRefusal(task.tid, reason);
+	assert(runner.imageInputRefusal(task, runner.sessionForTask(task.tid)) == unsupportedImageInput);
+
+	runner.unmapTestSession(task.tid);
+	assert(runner.imageInputRefusal(task, null) == reason);
+	task.overrides = TaskOverrides(model_class: Nullable!string("medium"));
+	assert(runner.imageInputRefusal(task, null) is null);
+	task.overrides = TaskOverrides(model_class: Nullable!string("small"));
+	task.agentName = "other-copilot";
+	assert(runner.imageInputRefusal(task, null) is null);
+	task.agentName = "copilot";
+	assert(runner.imageInputRefusal(task, null) == reason);
+
+}
+
+@("Starting a new session clears the last recorded image refusal")
+unittest
+{
+	auto scratch = TestDir("start-after-image-refusal");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, startSession: false);
+	auto task = fixture.task;
+	auto runner = fixture.runner;
+	auto model = runner.launchModelSpec(task).model;
+	task.recordedImageRefusal = typeof(task.recordedImageRefusal)("Image refused", task.agentName, model);
+	assert(runner.imageInputRefusal(*task, null) == "Image refused");
+
+	runner.startTask(task.tid).ignoreResult();
+	drainNextTicks();
+	assert(runner.sessionForTask(task.tid) !is null);
+	fixture.exit(false);
+	assert(runner.sessionForTask(task.tid) is null);
+	assert(runner.imageInputRefusal(*task, null) is null);
+}
+
 @("A virtual task uses the attached route's image acceptance")
 unittest
 {
@@ -9738,6 +9831,7 @@ version (unittest) class YieldGateTestSession : AgentSession
 	mixin ResourceSessionCallbacks;
 
 	@property void onOutput(void delegate(TranslatedEvent) callback) { onOutput_ = callback; }
+	@property bool startupSettled() { return true; }
 	@property string startupFailure() { return null; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	Nullable!MemoryKill memoryKillAtExit;
@@ -10922,7 +11016,7 @@ version (unittest) package(cydo) final class DeferredExitTestSession : YieldGate
 	void delegate(string) nativeSessionStarted;
 	void delegate() publishedStateChanged;
 
-	bool starting;
+	bool starting, startupUnsettledForTest;
 	Promise!AgentSubmissionReceipt delegate(const(ContentBlock)[], string) submit;
 	override @property InputState inputState()
 	{
@@ -10949,6 +11043,7 @@ version (unittest) package(cydo) final class DeferredExitTestSession : YieldGate
 	override @property void onNativeSessionStarted(void delegate(string) callback) { nativeSessionStarted = callback; }
 	void emit(TranslatedEvent event) { outputCallback(event); }
 	Nullable!ExecFailure execFailureAtExit;
+	override @property bool startupSettled() { return !starting && !startupUnsettledForTest; }
 	override @property string startupFailure() { return failureAtExit; }
 	override @property TranslatedEvent startupFailureReport() { return reportAtExit; }
 	override @property Nullable!ExecFailure execFailure() { return execFailureAtExit; }
@@ -11481,7 +11576,6 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 					++failedStatusWrites;
 			},
 		);
-		int startupResets;
 		int exitResets;
 		int terminalCalls;
 		string[] diagnosticSubjects;
@@ -11519,10 +11613,6 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 			stopJsonlWatch = (int tid) {};
 			failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {};
 			failPendingPermissionPromptOnExit = (int tid) {};
-			resetHistoryWatermarkOnly = (int tid) {
-				++startupResets;
-				tasks[tid].history.reset(Watermark.init);
-			};
 			resetHistoryWatermarkAfterExit = (int tid) {
 				++exitResets;
 				tasks[tid].history.reset(Watermark.init);
@@ -11582,12 +11672,11 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 			assert(diagnosticSubjects == ["Agent startup failed"]);
 			assert(diagnosticBodies.length == 1 && diagnosticBodies[0].canFind("143"));
 			assert(task.resultText == "" && markdownLiteral(task.failureText) == diagnosticBodies[0]);
-			assert(startupResets == 1 && exitResets == 0);
+			assert(exitResets == 1);
 		}
 		else
 		{
 			assert(diagnosticSubjects.length == 0);
-			assert(startupResets == 0);
 			assert(task.resultText == "" && task.failureText == (killing ? "Killed by the user" : "Process exited unexpectedly"));
 		}
 	});
@@ -11778,7 +11867,7 @@ unittest
 					persistResultText = (int tid, string result) {
 						assert(false, "Unexpected separate result write");
 					};
-					resetHistoryWatermarkOnly = (int tid) {};
+					resetHistoryWatermarkAfterExit = (int tid) {};
 					transitionTaskFrom = (int tid, TaskStatus[] from, TaskStatus to,
 						TaskNotificationChange notification) {
 						assert(failsDuringFinalization && to == TaskStatus.failed);
@@ -12740,7 +12829,6 @@ version (unittest) package(cydo) final class MemoryExitFixture
 			};
 			failPendingPermissionPromptOnExit = (int tid) {};
 			resetHistoryWatermarkAfterExit = (int tid) {};
-			resetHistoryWatermarkOnly = (int tid) {};
 			persistResultText = (int tid, string result) {};
 			persistYieldedOutcome = (int tid, string result) {};
 			transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange change) {
@@ -12816,6 +12904,33 @@ version (unittest) package(cydo) final class MemoryExitFixture
 		session.exit(-9);
 		drainNextTicks();
 	}
+}
+
+@("Explicit End during startup rejects Start without a reported startup failure")
+unittest
+{
+	import cydo.agent.session : startFailureReported;
+
+	auto scratch = TestDir("end-during-startup");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.alive);
+	fixture.runner.host_.hasLiveBatchOwner = (int) => false;
+	auto session = fixture.agent.sessions[0];
+	session.starting = true;
+	Exception rejection;
+	fixture.runner.startTask(1).then({
+		assert(false, "Start succeeded before the session became ready");
+	}, (Exception error) { rejection = error; }).ignoreResult();
+
+	fixture.runner.endTask(1);
+	drainNextTicks();
+	assert(session.endModes == [EndMode.finishTurn] && rejection is null);
+	session.failureAtExit = "Startup interrupted";
+	session.exit(0);
+	drainNextTicks();
+
+	assert(cast(SessionSubmissionCancelled) rejection && rejection.msg == "Startup interrupted");
+	assert(!startFailureReported(rejection));
+	assert(fixture.diagnostics.length == 0);
 }
 
 @("Requested exit stores the turn failure or stderr separately from output")
@@ -13329,7 +13444,7 @@ unittest // Launch failures preserve the stored agent and existing native histor
 			},
 			persistFailureText: &persistence.setFailureText,
 			persistResultText: &persistence.setResultText,
-			resetHistoryWatermarkOnly: (int id) {},
+			resetHistoryWatermarkAfterExit: (int id) {},
 			transitionTaskFrom: (int id, TaskStatus[] from, TaskStatus to, TaskNotificationChange notification) {
 				assert(from.canFind(task.status));
 				task.status = to;
@@ -14169,7 +14284,7 @@ version (unittest) private final class LaunchProbeFixture
 		host.worktreePath = (const TaskData*) => worktree;
 		host.effectiveCwd = (const TaskData*) => worktree;
 		host.snapshotTaskIds = () => [task.tid];
-		host.resetHistoryWatermarkOnly = (int tid) { ++historyResets; };
+		host.resetHistoryWatermarkAfterExit = (int tid) { ++historyResets; };
 		if (realWorker)
 			host.runLaunchProbe = null;
 		else
@@ -14668,7 +14783,7 @@ version (unittest) private void checkKilledForkSourceProbe(bool retry)
 		runner.host_.taskAgent = (const TaskData* td) => testTaskAgent(td.agentName, agent);
 		runner.host_.broadcastHistoryOperations = (int) {};
 		int launchFailures;
-		runner.host_.taskLaunchFailed = (int, string) { ++launchFailures; };
+		runner.host_.taskLaunchFailed = (int, Exception) { ++launchFailures; };
 		fixture.holdWake();
 
 		auto releaseLease = runner.beginHistoryOperation(tid, HistoryLeaseKind.mutation);
@@ -14806,8 +14921,8 @@ unittest
 	withGitMetadataLaunchFixture(gitEnv, "launch-probe-shutdown", (GitMetadataLaunchFixture git) {
 		auto fixture = new LaunchProbeFixture(git);
 		string[] transitionFailures;
-		fixture.runner.host_.taskLaunchFailed = (int tid, string reason) {
-			transitionFailures ~= reason;
+		fixture.runner.host_.taskLaunchFailed = (int tid, Exception failure) {
+			transitionFailures ~= failure.msg;
 		};
 		fixture.holdWake();
 		fixture.lifecycle.shuttingDown = true;
@@ -15772,6 +15887,10 @@ unittest
 			f.message((target, claim) => rejection);
 		drainNextTicks();
 		assert(f.task.processQueue.deadPending);
+		f.runner.host_.resetHistoryWatermarkAfterExit = (id) {
+			assert(!f.waits.waking(id));
+			assert(f.diagnostics.length == (condition ? 1 : 0));
+		};
 		f.agent.sessions[0].exit(0);
 		drainNextTicks();
 		assert(f.runner.sessionForTask(1) is null && f.terminalResults.length == 0);
@@ -15842,6 +15961,10 @@ unittest
 		auto target = f.agent.sessions[0];
 		target.failureAtExit = "App-server startup failed";
 		f.shuttingDown = shutdown;
+		enum wakeFailure = "Wait ended, but the agent could not be resumed\ntimeout marker previous output";
+		f.runner.host_.resetHistoryWatermarkAfterExit = (id) {
+			assert(!f.waits.waking(id) && f.diagnostics == [wakeFailure]);
+		};
 		target.exit(127);
 		receipt.fulfill(SubmissionOutcome(new SessionSubmissionCancelled("Session closed")));
 		drainNextTicks();
@@ -15854,8 +15977,8 @@ unittest
 		else
 		{
 			assert(f.task.status == TaskStatus.waiting && f.database.loadConditionWaits().length == 0);
-			assert(f.diagnostics == ["Agent startup failed\n" ~ markdownLiteral("App-server startup failed"),
-				"Wait ended, but the agent could not be resumed\ntimeout marker previous output"]);
+			assert(f.diagnostics == [wakeFailure,
+				"Agent startup failed\n" ~ markdownLiteral("App-server startup failed")]);
 		}
 	}
 }
@@ -16079,7 +16202,7 @@ unittest
 			f.runner.host_.worktreePath = (const TaskData*) => git.linkedCheckout;
 			f.runner.host_.effectiveCwd = (const TaskData*) => git.linkedCheckout;
 			int historyResets;
-			f.runner.host_.resetHistoryWatermarkOnly = (int) { ++historyResets; };
+			f.runner.host_.resetHistoryWatermarkAfterExit = (int) { ++historyResets; };
 			LaunchGitProbes delegate() job;
 			auto pendingProbe = new Promise!LaunchGitProbes;
 			f.runner.host_.runLaunchProbe = (LaunchGitProbes delegate() probe) {

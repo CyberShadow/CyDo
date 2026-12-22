@@ -11,7 +11,6 @@ import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.domain.tasks.model : historyWatermark, TaskData, Watermark;
 import cydo.protocol : TaskReloadReason;
 import cydo.server.app : App;
-import cydo.server.history_operations_publisher : HistoryOperationsPublisher;
 import cydo.web.client_hub : ClientHub;
 import cydo.workflow.history.jsonl_tracker : JsonlTracker;
 import cydo.workflow.history.native_history : unavailableHistoryBody;
@@ -43,7 +42,6 @@ struct HistoryLineageHost
 {
 	ClientHub clientHub;
 	JsonlTracker* jsonlTracker;
-	HistoryOperationsPublisher historyOperationsPublisher;
 	TaskSessionRunner delegate() taskSessionRunner;
 	HistoryEventPipeline delegate() historyPipeline;
 	TaskData* delegate(int tid) getTask;
@@ -134,16 +132,6 @@ final class HistoryLineage
 		host.historyPipeline().appendTaskDiagnostic(tid, "Failed to load session history", body);
 	}
 
-	void resetHistoryWatermarkAfterExit(int tid)
-	{
-		resetHistoryWatermark(tid, true);
-	}
-
-	void resetHistoryWatermarkOnly(int tid)
-	{
-		resetHistoryWatermark(tid, false);
-	}
-
 	void handleHistoryLineageInvalidated(int tid)
 	{
 		auto td = host.getTask(tid);
@@ -204,37 +192,26 @@ final class HistoryLineage
 		task.history.reload(watermark);
 	}
 
-	private void resetHistoryWatermark(int tid, bool continuingLineage)
+	void resetHistoryWatermarkAfterExit(int tid)
 	{
 		auto task = host.getTask(tid);
 		if (task is null)
 			return;
 		assert(!task.resource.isVirtual, "The pipeline owns virtual history invalidation");
-		auto previousHistoryMode = host.historyOperationsPublisher.servedHistoryMode(tid);
 		host.jsonlTracker.invalidateLineage(tid);
 		auto resolution = host.resolveTaskHistory(tid);
 		if (resolution.kind == TaskHistoryResolutionKind.unavailable)
 		{
-			if (continuingLineage)
-				task.clearSubmissionCorrelationState();
-			handleUnavailableHistory(tid, resolution, continuingLineage);
+			task.clearSubmissionCorrelationState();
+			handleUnavailableHistory(tid, resolution, true);
+			return;
 		}
-		else
-		{
-			Watermark wm;
-			if (resolution.kind == TaskHistoryResolutionKind.access)
-				wm = historyWatermark(resolution.requireAccess());
-			else if (resolution.kind == TaskHistoryResolutionKind.orphanAgent)
-				wm = Watermark.unreadable();
-			if (continuingLineage)
-			{
-				deferLoadedHistory(task, wm);
-				host.emitTaskReload(tid, TaskReloadReason.exit, null);
-			}
-			else
-				resetSubmissionLineage(tid, wm, TaskReloadReason.exit);
-		}
-		if (!continuingLineage && previousHistoryMode != host.historyOperationsPublisher.servedHistoryMode(tid))
-			host.historyOperationsPublisher.schedule(tid);
+		Watermark wm;
+		if (resolution.kind == TaskHistoryResolutionKind.access)
+			wm = historyWatermark(resolution.requireAccess());
+		else if (resolution.kind == TaskHistoryResolutionKind.orphanAgent)
+			wm = Watermark.unreadable();
+		deferLoadedHistory(task, wm);
+		host.emitTaskReload(tid, TaskReloadReason.exit, null);
 	}
 }

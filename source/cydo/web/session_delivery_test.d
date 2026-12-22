@@ -1306,17 +1306,20 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	addTestClient(hub, ws);
 	hub.subscribe(ws.client, 1, Nullable!HistoryOperations.init, task.history.generation);
-	int startupHistoryResets;
 	int historyUnsubscriptions;
 	int historyReloads;
 	auto historyResolution = TaskHistoryResolution.noSession();
+	string resumedPath;
 	if (resumeId.length && startupReport.translated.length)
 	{
-		auto path = buildPath(root, "resumed.jsonl");
-		write(path, "");
+		resumedPath = buildPath(root, "resumed.jsonl");
+		write(resumedPath,
+			`{"type":"user","uuid":"00000000-0000-4000-8000-000000000001","timestamp":"2026-11-25T14:19:39.312Z","message":{"role":"user","content":"reply with text 1"},"promptId":"5715c8e6-89b0-4f7f-b1fb-a0538039204c","promptSource":"sdk","turnOrigin":"sdk","turnPosition":{"promptIndex":0,"turnIndex":1},"turnAttributionKey":"00000000-0000-4000-8000-000000000001"}` ~ "\n");
 		historyResolution = TaskHistoryResolution.access(
-			HistoryAccess(agent, NativeHistoryProfile(agent.driver, root), resumeId, path));
+			HistoryAccess(agent, NativeHistoryProfile(agent.driver, root), resumeId, resumedPath));
 	}
+	const exitWatermark = resumedPath.length ? watermarkFromPath(resumedPath)
+		: deferredReset ? Watermark.atBytes(42) : Watermark.none();
 	import cydo.workflow.history.native_history : prepareHistoryIndexForTest;
 	prepareHistoryIndexForTest(agent, NativeHistoryProfile(agent.driver, buildPath(fixture.root, "claude-profile")));
 	task.history.reset(Watermark.none());
@@ -1355,16 +1358,9 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		stopJsonlWatch = (int tid) {};
 		failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {};
 		failPendingPermissionPromptOnExit = (int tid) {};
-		resetHistoryWatermarkOnly = (int tid) {
-			startupHistoryResets++;
-			task.history.reset(deferredReset ? Watermark.atBytes(42) : Watermark.none());
-			historyUnsubscriptions++;
-			hub.unsubscribeAll(tid);
-			historyReloads++;
-			hub.broadcast(toJson(TaskReloadMessage(tid: tid, reason: TaskReloadReason.exit)));
-		};
 		resetHistoryWatermarkAfterExit = (int tid) {
-			task.history.reset(Watermark.none());
+			task.history.reload(exitWatermark);
+			historyUnsubscriptions++;
 			hub.unsubscribeAll(tid);
 			historyReloads++;
 			hub.broadcast(toJson(TaskReloadMessage(tid: tid, reason: TaskReloadReason.exit)));
@@ -1468,9 +1464,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		assert(!task.ending);
 		drainNextTicks();
 		assert(task.history.generation > generation);
-		assert(task.history.watermark == (deferredReset ? Watermark.atBytes(42) : Watermark.none()));
-		assert(startupHistoryResets == (genericExit ? 0 : 1));
-		assert(historyUnsubscriptions == (genericExit ? 0 : 1));
+		assert(task.history.watermark == exitWatermark);
+		assert(historyUnsubscriptions == 1);
 		if (genericExit)
 			failure = stoppedByUser ? (draft ? null : "The shared Codex app-server was killed")
 				: "Process exited unexpectedly";
@@ -1493,7 +1488,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		format!"Expected publications %s, got %s"(expectedPublications, publications));
 	assert(terminalOutcomes == (draft && genericExit && !failDuringCreate && !missingCredential && !stoppedByUser
 		? [] : [statusAfterExit]));
-	assert(historyReloads == 1 && historyUnsubscriptions == (genericExit ? 0 : 1));
+	assert(historyReloads == 1 && historyUnsubscriptions == 1);
 	assert(ws.sent.length == 1);
 	assert(jsonParse!TaskReloadMessage(ws.sent[0]).reason == TaskReloadReason.exit);
 	if (genericExit)
@@ -1501,31 +1496,34 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		assert(task.history.length == 0);
 		return;
 	}
-	string replayOnlyEvent()
+	const priorCount = resumedPath.length ? 1 : 0;
+	string replayFailure()
 	{
 		auto start = ws.sent.length;
 		historyPipeline.handleRequestHistory(ws.client, 1);
 		auto frames = ws.sent[start .. $];
-		assert(frames.length == 5);
+		assert(frames.length == 5 + priorCount);
 		assert(jsonParse!TaskHistoryStartMessage(frames[1]).type == "task_history_start");
 		assert(jsonParse!TaskHistoryEndMessage(frames[$ - 1]).type == "task_history_end");
-		assert(task.history.length == 1);
-		auto event = parseRawTaskEnvelope(frames[2]).event;
-		assert(event == parseRawTaskEnvelope(cast(string) task.history[0].toGC()).event);
+		assert(task.history.length == 1 + priorCount);
+		if (priorCount)
+			assert(parseRawTaskEnvelope(frames[2]).event.canFind("reply with text 1"));
+		auto event = parseRawTaskEnvelope(frames[2 + priorCount]).event;
+		assert(event == parseRawTaskEnvelope(cast(string) task.history[priorCount].toGC()).event);
 		return event;
 	}
-	auto replayEvent = replayOnlyEvent();
+	auto replayEvent = replayFailure();
 	if (startupReport.translated.length)
 	{
 		assert(replayEvent == startupReport.translated);
-		assert(task.history.rawAt(0) == startupReport.raw);
+		assert(task.history.rawAt(priorCount) == startupReport.raw);
 		if (resumeId.length)
 		{
 			task.history.reload(watermarkFromPath(historyResolution.requireAccess().path));
 			assert(!task.history.isLoaded);
 			hub.unsubscribeAll(1);
-			assert(replayOnlyEvent() == startupReport.translated);
-			assert(task.history.rawAt(0) == startupReport.raw);
+			assert(replayFailure() == startupReport.translated);
+			assert(task.history.rawAt(priorCount) == startupReport.raw);
 		}
 		return;
 	}
@@ -1736,7 +1734,6 @@ unittest
 				persistedResult = result;
 			},
 		);
-		int watermarkOnlyResets;
 		int fullHistoryResets;
 		int reloads;
 		int[] exitCodes;
@@ -1771,12 +1768,6 @@ unittest
 			stopJsonlWatch = (int tid) {};
 			failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {};
 			failPendingPermissionPromptOnExit = (int tid) {};
-			resetHistoryWatermarkOnly = (int tid) {
-				++watermarkOnlyResets;
-				task.history.reset(Watermark.init);
-				hub.unsubscribeAll(tid);
-				++reloads;
-			};
 			resetHistoryWatermarkAfterExit = (int tid) {
 				++fullHistoryResets;
 				task.history.reset(Watermark.init);
@@ -1828,12 +1819,12 @@ unittest
 			"The old subscription must survive until undo finalization");
 		if (agent.driver == AgentDriver.claude)
 		{
-			assert(watermarkOnlyResets == 0 && task.history.generation == generation);
+			assert(task.history.generation == generation);
 			assert(exitCodes == [0]);
 		}
 		else
 		{
-			assert(watermarkOnlyResets == 0 && task.history.generation == generation,
+			assert(task.history.generation == generation,
 				"Codex busy undo must preserve history until the revert settles");
 			assert(exitCodes == [0], "Codex undo stop must publish one session exit");
 			if (settledFailure)

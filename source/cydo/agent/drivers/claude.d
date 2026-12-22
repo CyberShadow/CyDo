@@ -3543,6 +3543,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	private string lastPluginErrors_, lastPluginWarnings_;
 	private string startupFailure_;
 	private TranslatedEvent startupFailureResult_;
+	@property bool startupSettled() { return controlInitialized && nativeStartupComplete; }
 	@property string startupFailure() { return startupFailure_; }
 	@property TranslatedEvent startupFailureReport() { return startupFailureResult_; }
 	@property Nullable!ExecFailure execFailure() { return process.execFailure; }
@@ -4794,6 +4795,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 					: "Claude refused to resume";
 				startupFailure_ = reason ~ ": " ~ result.errors.join("\n\n");
 				startupFailureResult_ = TranslatedEvent(translated, rawLine, lineReceiptTs_);
+				startupFailureResult_.retainAcrossReload = true;
 				beginEnding(EndingCause.startupFailed, startupFailure_);
 				return;
 			}
@@ -16813,17 +16815,22 @@ unittest
 	InputState startupInputState, controlInputState;
 	string startupReason, controlReadyReason, afterInitReason;
 	size_t publishCount, publishCountAfterControl, publishCountAfterInit;
-	bool readyPublished;
+	bool readyPublished, settledAtStart, settledAfterControl, settledAfterInit, settledAfterExit;
 	session.onPublishedStateChanged = {
 		publishCount++;
 		readyPublished |= session.pauseUnavailable is null;
 	};
-	session.onExit = (int status) { guard.cancel(); };
+	session.onExit = (int status) {
+		settledAfterExit = session.startupSettled;
+		guard.cancel();
+	};
 	attachMemoryScopeFixture(session.process, scratch.path, scopePath, {
 		startupInputState = session.inputState;
+		settledAtStart = session.startupSettled;
 		startupReason = session.pauseUnavailable;
 		session.initialized_.then(() {
 			controlInputState = session.inputState;
+			settledAfterControl = session.startupSettled;
 			controlReadyReason = session.pauseUnavailable;
 			publishCountAfterControl = publishCount;
 			if (controlReadyReason is null)
@@ -16832,6 +16839,7 @@ unittest
 				session.setFrozen(false);
 				session.translateLiveLine(`{"type":"system","subtype":"init","session_id":"fixture-resumed-session","cwd":"/tmp","model":"fixture","claude_code_version":"fixture"}`);
 				afterInitReason = session.pauseUnavailable;
+				settledAfterInit = session.startupSettled;
 				publishCountAfterInit = publishCount;
 				session.end(EndMode.finishTurn);
 			}
@@ -16846,6 +16854,7 @@ unittest
 	guard.assertNotFired();
 	assert(startupInputState == InputState.starting);
 	assert(controlInputState == InputState.ready);
+	assert(!settledAtStart && !settledAfterControl && settledAfterInit && settledAfterExit);
 	assert(startupReason == "Task is starting", startupReason);
 	assert(controlReadyReason is null, controlReadyReason);
 	assert(afterInitReason is null, afterInitReason);

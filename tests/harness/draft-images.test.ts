@@ -179,16 +179,22 @@ async function expectImageReturn(
   reason: string,
 ) {
   const returned = await expectSealedPromptReturn(client, tid, cursor, prompt);
-  assert.equal(returned.reason, reason);
+  assert.equal(returned.reason, undefined);
   await client.waitFor("attachment return diagnostic", () =>
-    client.frames.slice(cursor).some(
-      (frame) =>
-        "event" in frame &&
-        frame.tid === tid &&
-        frame.event.type === "cydo/task_diagnostic" &&
-        frame.event.subject === "Message returned to the composer" &&
-        frame.event.body === reason,
-    ),
+    client.frames
+      .slice(cursor)
+      .some(
+        (frame) =>
+          "event" in frame &&
+          frame.tid === tid &&
+          frame.event.type === "cydo/task_diagnostic" &&
+          frame.event.subject === "Message returned to the composer" &&
+          !frame.event.body,
+      ),
+  );
+  await client.waitFor(
+    "the composer advertises the attachment refusal",
+    () => client.tasks.get(tid)?.imageInputUnavailable === reason,
   );
 }
 
@@ -304,6 +310,54 @@ for (const model of [haiku, opus]) {
   );
 }
 
+async function waitForCopilotStopped(client: HarnessClient, tid: number) {
+  return client.waitFor("Copilot stopped", () => {
+    const task = client.tasks.get(tid);
+    return task?.inputState === "stopped" && !task.alive ? task : undefined;
+  });
+}
+
+// Copilot image acceptance depends on the catalog's vision flag.
+harnessTest(
+  "Copilot retains a first-send image refusal until the vision model is selected",
+  {
+    only: ["copilot"],
+    because: visionFlag,
+    cydoConfig: copilotConfig(sonnet, haiku),
+  },
+  async ({ client }) => {
+    const tid = await client.createTask("copilot");
+    assert.equal(
+      (await client.setTaskOverrides(tid, { model_class: "small" })).error,
+      undefined,
+    );
+    const image = await uploadImage(client, tid);
+    const prompt = "Describe this image";
+    const cursor = client.frames.length;
+    const reason = `The current Copilot model (${haiku}) does not support image input`;
+
+    client.seal(tid, client.tasks.get(tid)!.draftRev, prompt, [image.id]);
+    await expectImageReturn(client, tid, cursor, prompt, reason);
+    const stopped = await waitForCopilotStopped(client, tid);
+    assert.equal(stopped.imageInputUnavailable, reason);
+    assert.equal(stopped.serverDraft, prompt);
+    assert.deepEqual(stopped.serverDraftImages.images, [image]);
+
+    assert.equal(
+      (await client.setTaskOverrides(tid, { model_class: "medium" })).error,
+      undefined,
+    );
+    await client.waitFor(
+      "image refusal clears for the selected vision model",
+      () => client.tasks.get(tid)?.imageInputUnavailable === undefined,
+    );
+    client.seal(tid, client.tasks.get(tid)!.draftRev, prompt, [image.id]);
+    await expect(
+      assistantText(await messageListView(client, tid), imageReply),
+    ).toBeVisible();
+  },
+);
+
 // Copilot image acceptance depends on the catalog's vision flag.
 harnessTest(
   "Copilot rechecks image acceptance after each resume",
@@ -326,19 +380,12 @@ harnessTest(
     await expect(imageReplies).toHaveCount(1);
     await client.waitForTurnIdle(tid);
 
-    async function stopAndSelect(model_class: "small" | "medium") {
-      client.closeStdin(tid);
-      await client.waitFor("Copilot stopped", () => {
-        const task = client.tasks.get(tid);
-        return task?.inputState === "stopped" && !task.alive;
-      });
-      assert.equal(
-        (await client.setTaskOverrides(tid, { model_class })).error,
-        undefined,
-      );
-    }
-
-    await stopAndSelect("small");
+    client.closeStdin(tid);
+    await waitForCopilotStopped(client, tid);
+    assert.equal(
+      (await client.setTaskOverrides(tid, { model_class: "small" })).error,
+      undefined,
+    );
     const prompt = "Describe the next image";
     client.saveDraft(tid, prompt);
     await client.waitFor(
@@ -350,14 +397,18 @@ harnessTest(
     const reason = `The current Copilot model (${haiku}) does not support image input`;
     client.seal(tid, client.tasks.get(tid)!.draftRev, prompt, [next.id]);
     await expectImageReturn(client, tid, cursor, prompt, reason);
-    await client.waitFor(
-      "resumed Haiku advertises the image refusal",
-      () => client.tasks.get(tid)?.imageInputUnavailable === reason,
-    );
     assert.equal(client.tasks.get(tid)?.serverDraft, prompt);
     assert.deepEqual(client.tasks.get(tid)?.serverDraftImages.images, [next]);
 
-    await stopAndSelect("medium");
+    client.closeStdin(tid);
+    assert.equal(
+      (await waitForCopilotStopped(client, tid)).imageInputUnavailable,
+      reason,
+    );
+    assert.equal(
+      (await client.setTaskOverrides(tid, { model_class: "medium" })).error,
+      undefined,
+    );
     client.seal(tid, client.tasks.get(tid)!.draftRev, prompt, [next.id]);
     await expect(imageReplies).toHaveCount(2);
     await client.waitForTurnIdle(tid);

@@ -742,8 +742,9 @@ unittest
 	f.completePreparation();
 
 	auto returns = testOutboxReturns(f.fixture.socket.sent);
-	assert(returns.length == 1 && returns[0].reason.canFind("Failed to create required worktree"));
+	assert(returns.length == 1 && returns[0].reason is null);
 	auto task = f.tid in f.app.tasks;
+	assert(task.failureText.canFind("Failed to create required worktree"));
 	assert(task.status == TaskStatus.pending && task.worktreeTid == 0);
 	assert(task.sending.isNull && task.draft == message.text ~ "\n\n" ~ second.text);
 	assert(f.app.persistence.loadOutbox().length == 0);
@@ -1160,7 +1161,7 @@ unittest
 		{
 		case Change.stop:
 			f.send(WsMessage(type: WsRequestType.close_stdin, tid: f.tid));
-			reason = sealed ? "The agent stopped" : "The task was stopped before it started";
+			reason = sealed ? "The task was stopped before the message was sent" : "The task was stopped before it started";
 			break;
 		case Change.invalid:
 			write(f.definitions, readText(f.definitions).replace("worktree: require", "worktree: inherit"));
@@ -1188,22 +1189,13 @@ unittest
 
 		f.completePreparation();
 		assert(f.rollingBack() && f.turns.held(f.tid));
-		if (sealed)
-		{
-			if (change == Change.shutdown)
-			{
-				auto task = f.tid in f.app.tasks;
-				assert(task.draft == first.text ~ "\n\n" ~ laterText && f.app.persistence.loadOutbox().length == 0);
-				assert(task.draftRev == shutdownRev + 1);
-			}
-			else
-			{
-				auto returns = testOutboxReturns(f.fixture.socket.sent);
-				assert(returns.length == 1 && returns[0].reason == reason);
-			}
-		}
-		else
+		if (!sealed)
 			assert(cast(SessionSubmissionCancelled) cancellation && cancellation.msg == reason);
+		else if (change != Change.shutdown)
+		{
+			auto returns = testOutboxReturns(f.fixture.socket.sent);
+			assert(returns.length == 1 && returns[0].reason == reason);
+		}
 
 		f.completeRollback();
 		assert(!exists(f.worktreePath()));
@@ -1217,7 +1209,16 @@ unittest
 		}
 		else
 			f.assertWaiting();
-		assert(f.app.persistence.loadOutbox().length == 0);
+		if (sealed && change == Change.shutdown)
+		{
+			auto task = f.tid in f.app.tasks;
+			assert(task.draft == "" && task.draftRev == shutdownRev);
+			assert(!testOutboxReturns(f.fixture.socket.sent).length);
+			auto saved = f.app.persistence.loadOutbox().get(f.tid, null);
+			assert(saved.length == 2 && saved[0].text == first.text && saved[1].text == laterText);
+		}
+		else
+			assert(f.app.persistence.loadOutbox().length == 0);
 	});
 }
 
@@ -1547,7 +1548,7 @@ unittest
 			},
 			appendTaskDiagnostic: &fixture.app.historyPipeline.appendTaskDiagnostic,
 			recordChildTerminal: (int tid) => false,
-			resetHistoryWatermarkOnly: &fixture.app.historyLineage.resetHistoryWatermarkOnly,
+			resetHistoryWatermarkAfterExit: &fixture.app.historyLineage.resetHistoryWatermarkAfterExit,
 		));
 		fixture.app.taskSessionRunner = failingRunner;
 		fixture.app.taskList.publisher.taskChangedAll();
@@ -1578,7 +1579,7 @@ unittest
 			(cast(const(char)[]) task.history[i].unsafeContents).canFind(`"subject":"Failed to resume session"`)));
 		assert(failingRunner.launchAttempts == 1 && fixture.session.sendCalls == sends);
 		auto returns = testOutboxReturns(fixture.socket.sent);
-		assert(returns.length == 1 && returns[0].tid == tid && returns[0].reason == launchFailure);
+		assert(returns.length == 1 && returns[0].tid == tid && returns[0].reason is null);
 		assert(task.draft == message.text);
 	}
 
@@ -2465,7 +2466,8 @@ unittest
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(fixture.app, tid, "first request", "10000000-0000-4000-8000-00000000020a")));
 		drainNextTicks();
 		auto returns = testOutboxReturns(fixture.socket.sent);
-		assert(returns.length == 1 && returns[0].reason.canFind(gateKey));
+		assert(returns.length == 1 && returns[0].reason is null);
+		assert(task.failureText.canFind(gateKey));
 		assert(task.status == TaskStatus.pending && rowFor(tid).status == TaskStatus.pending);
 		assert(task.worktreeTid == 0 && !exists(path) && fixture.session.sendCalls == sends,
 			"A refused stored first-prompt override must not create a worktree");
@@ -2701,10 +2703,18 @@ unittest
 			assert(!task.processQueue.alivePending && !task.processQueue.deadPending && rowFor(tid).overrides == toJson(overrides));
 			if (launchPath == LaunchPath.resume)
 			{
-				auto result = jsonParse!TaskWriteResultMessage(socket.sent[$ - 1]);
-				assert(result.error.canFind(taskOverrideLabel(field)) && result.error.canFind(gateKey));
-				assertTaskWriteResult(socket.sent[$ - 1], resume, result.error);
-				assert(task.history.lastEventContents().canFind(taskOverrideLabel(field)) && task.history.lastEventContents().canFind(gateKey));
+				assertTaskWriteResult(socket.sent[$ - 1], resume);
+				size_t diagnostics;
+				foreach (ref const(Data) entry; task.history)
+				{
+					auto event = cast(const(char)[]) entry.unsafeContents;
+					if (event.canFind(`"subject":"Failed to resume session"`))
+					{
+						assert(event.canFind(taskOverrideLabel(field)) && event.canFind(gateKey));
+						++diagnostics;
+					}
+				}
+				assert(diagnostics == 1);
 			}
 			else
 			{
@@ -2712,8 +2722,8 @@ unittest
 				if (launchPath == LaunchPath.queuedSend)
 				{
 					auto returns = testOutboxReturns(socket.sent);
-					assert(returns.length == 1 && returns[0].reason.canFind(taskOverrideLabel(field))
-						&& returns[0].reason.canFind(gateKey));
+					assert(returns.length == 1 && returns[0].reason is null);
+					assert(task.failureText.canFind(taskOverrideLabel(field)) && task.failureText.canFind(gateKey));
 				}
 				else
 				{

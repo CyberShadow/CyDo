@@ -142,7 +142,7 @@ struct TaskWriteResultMessage
 	string type = "task_write_result";
 	int tid;
 	string correlation_id;
-	@WireSemantics("A failed correlated create reports tid -1 (no task created), error and optional error_field. Draft writes can fail with draft_conflict, validation or already_returned. Seal refused by admission carries the action_refusals.send text. already_sent is reserved for an item that has begun draining. A prompt answer can report Question is no longer active, Permission prompt is no longer active, Task does not exist, or the task's admission refusal.")
+	@WireSemantics("A failed correlated create reports tid -1 (no task created), error and optional error_field. Draft writes can fail with draft_conflict, validation or already_returned. Seal refused by admission carries the action_refusals.send text. already_sent is reserved for an item with an outstanding or accepted write that has not been returned. A prompt answer can report Question is no longer active, Permission prompt is no longer active, Task does not exist, or the task's admission refusal. A resume reports no error if the user stopped it or if a task diagnostic or catalog error records the failed launch or privileged override refusal.")
 	@JSONOptional string error;
 	@JSONOptional string error_field;
 	@JSONOptional string notice;
@@ -371,7 +371,7 @@ enum TaskResourceKind : string
 	opencode_session = "opencode_session",
 }
 
-@WireSemantics("Null means the action is currently available; otherwise the user-facing reason it is unavailable. Browser actions rejected by the shared admission gate receive the same text. MCP ask_target and command-specific configuration checks have their own refusals.")
+@WireSemantics("Null means the action is currently available; otherwise the user-facing reason it is unavailable. Browser actions rejected by the shared admission gate receive the same text, except for Resume when the launch refusal is recorded in task history. MCP ask_target and command-specific configuration checks have their own refusals.")
 @WireSemantics("A missing member and a null member both mean the action is admitted. Non-null members give the current task-wide refusal.")
 struct TaskActionRefusals
 {
@@ -1134,6 +1134,7 @@ struct TaskDiagnosticEvent
 	string type = "cydo/task_diagnostic";
 	TaskDiagnosticSeverity severity;
 	string subject;
+	@WireSemantics("A returned message has no detail here when a launch diagnostic, catalog error, or image_input_unavailable explains the failure.")
 	string body;
 }
 
@@ -1845,7 +1846,7 @@ enum WsRequestType : string
  It is ignored if the socket holds no active subscription. A later
  request_history on the same socket can resume from the client's checkpoint.`)
 	unsubscribe_history = "unsubscribe_history",
-	@WireSemantics("A resume request with correlation_id receives one task_write_result. Success follows startup readiness of the joined or newly launched session and the task_updated or row-only task_catalog_updated frame publishing the started state when it changes, or a requested End, Kill or Undo that cancelled the start. In the second case the task snapshot shows the resulting state. Refusals and startup failures return an error.")
+	@WireSemantics("A resume request with correlation_id receives one task_write_result. Success follows startup readiness of the joined or newly launched session and the task_updated or row-only task_catalog_updated frame publishing the started state when it changes. A requested End, Kill or Undo that cancelled startup returns no error and the task snapshot shows the resulting state. Other refusals and startup failures return an error unless a task diagnostic or catalog error records the failed launch.")
 	resume = "resume",
 	@WireSemantics("Runs the sleeping task's WaitUntil check now. Refused with error when the task is not sleeping, is paused, is already waking, or a check is already running. Exit 0 wakes the task.")
 	check_condition_wait = "check_condition_wait",
@@ -1865,12 +1866,13 @@ enum WsRequestType : string
 	@WireSemantics("For Codex, Compact leaves any task-mode reminder pending for steering into the next turn started by another submission.")
 	@WireSemantics("A Copilot owner cannot compact while a native subagent may be running.")
 	compact_task = "compact_task",
-	@WireSemantics("An admitted End cancels queued user wakes from Resume and returns queued outbox items. Plain End allows a claimed turn to reach its result before closing.")
+	@WireSemantics("An admitted End cancels queued user wakes from Resume and returns items sealed before the first return claim for that session, after any outstanding write settles. Later stop requests do not move the cutoff. Plain End allows a claimed turn to reach its result before closing.")
 	@WireSemantics("End on an idle Copilot subagent cancels that subagent permanently without closing the owner session.")
 	@WireSemantics("End requests graceful completion. Repeating End before closing starts escalates to End now. Once the session is ending, another request returns the published stop refusal without returning queued messages.")
 	close_stdin = "close_stdin",
-	@WireSemantics("Kill remains available on a task with its own pause flag set. It clears pause, then kills or settles the session when there is one. A failed thaw sends error and leaves the task paused.")
+	@WireSemantics("Kill remains available on a task with its own pause flag set. If a scope signal is required, it precedes clearing pause and claiming the outbox return. A refused signal sends error and leaves the session and its queued input available.")
 	@WireSemantics("Task-scope Kill can cancel a pending user wake from the current subtree-Kill generation when there is no process to signal. Cancelling only a wake preserves the task status and prior session exit classification.")
+	@WireSemantics("On an unmapped native task, task-scope Kill returns pending seals even if no process is available and the command replies with an error.")
 	kill = "kill",
 	dismiss_attention = "dismiss_attention",
 	@WireSemantics("A Copilot owner cannot fork while a native subagent may be running.")
@@ -2137,7 +2139,7 @@ unittest
 	@JSONRequired string correlation_id;
 }
 
-@WireSemantics("Remove a queued item, prepend its text, move its images back in upload order and increment the composer revision. Recall does not require agent capability. An item that began draining returns already_sent. Any other absent item returns already_returned.")
+@WireSemantics("Remove a queued item, prepend its text, move its images back in upload order and increment the composer revision. Recall does not require agent capability. An item with an outstanding or accepted write that has not been returned gives already_sent. A rejected write is recallable while queued. An absent or already returned item gives already_returned.")
 @JSONPartial struct RecallOutboxItemRequest
 {
 	@JSONRequired string type = "recall_outbox_item";
@@ -2493,7 +2495,7 @@ struct TaskCatalogRow
 	@JSONOptional string agent_name;
 	@WireSemantics("Omitted while the task names a pool.")
 	@JSONOptional string driver;
-	@WireSemantics("The reason the task currently refuses image attachments. Omitted when accepted or unknown until the session reports its model. For Copilot it reflects the current model. The server re-checks at dispatch.")
+	@WireSemantics("Why the task currently refuses image attachments. Omitted when accepted or unknown. A live session reports its current state, including Copilot's current model. A stopped task reports the agent's refusal or the refusal recorded when its last session returned an image, while the agent and launch model still match. The record is cleared on session start and is not retained across server restarts. The server re-checks at dispatch.")
 	@JSONOptional string image_input_unavailable;
 	@JSONOptional TaskOverrides overrides;
 	@WireSemantics("The running model and effort become available after the driver reports opening, or at launch for Copilot. The row carries the phase for its saved overrides. Identical catalog rows are coalesced.")
@@ -2751,6 +2753,7 @@ enum DraftOperation : string
 	set = "set",
 	seal = "seal",
 	recall = "recall",
+	@WireSemantics("A session end returns its undelivered outbox items together after any outstanding write settles. During server shutdown undelivered items stay in the outbox and are restored on restart, with a history diagnostic instead of a live draft_updated return.")
 	returned = "return",
 	drain = "drain",
 	sent = "sent",
@@ -2769,7 +2772,7 @@ struct DraftUpdatedMessage
 	string text;
 	@WireSemantics("The exact text prepended on recall or return, which can be whitespace-only. An image-only operation uses an empty string.")
 	@JSONOptional string prefix;
-	@WireSemantics("The cause on return. A return can follow an agent's refusal of an already sent message.")
+	@WireSemantics("The cause on return. A return can follow an agent's refusal of an already sent message. Omitted when a launch diagnostic, catalog error, or image_input_unavailable already explains the failure.")
 	@JSONOptional string reason;
 	@WireSemantics("The full list whenever the operation changes the outbox.")
 	@JSONOptional Nullable!(OutboxEntry[]) outbox;

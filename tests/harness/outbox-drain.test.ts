@@ -403,7 +403,8 @@ harnessTest(
                 frame.type === "draft_updated" &&
                 frame.tid === tid &&
                 frame.op === "return" &&
-                frame.reason === "The agent stopped" &&
+                frame.reason ===
+                  "The task was stopped before the message was sent" &&
                 frame.text === `${first}\n\n${second}`,
             ),
       );
@@ -462,6 +463,12 @@ harnessTest(
     );
     assert.deepEqual(result.serverDraftImages.images, [image]);
     assert.deepEqual(result.outbox, []);
+    await client.waitFor(
+      "Codex image refusal in the task projection",
+      () =>
+        client.tasks.get(tid)?.imageInputUnavailable ===
+        "This agent does not support image attachments",
+    );
     assert.deepEqual(requests(), []);
     assert.ok(
       client.frames
@@ -472,7 +479,7 @@ harnessTest(
             frame.type === "draft_updated" &&
             frame.tid === tid &&
             frame.op === "return" &&
-            frame.reason === "This agent does not support image attachments",
+            frame.reason === undefined,
         ),
     );
   },
@@ -521,7 +528,7 @@ harnessTest(
               frame.prefix === prompt,
           ),
         ),
-        /This agent does not support image attachments/,
+        { message: "This agent does not support image attachments" },
       );
     } finally {
       sender.close();

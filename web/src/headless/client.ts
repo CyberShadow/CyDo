@@ -12,6 +12,7 @@ import type {
   ErrorMessage,
   TaskOverrides,
   DraftImageUploadResponse,
+  DraftUpdatedMessage,
   RemoveDraftImagesRequest,
   SealDraftRequest,
   RecallOutboxItemRequest,
@@ -241,6 +242,16 @@ export class HarnessClient {
     };
   }
 
+  private outboxReturnError(frame: DraftUpdatedMessage) {
+    const task = this.tasks.get(frame.tid);
+    return new Error(
+      frame.reason ??
+        task?.imageInputUnavailable ??
+        task?.error ??
+        "Message returned to the composer",
+    );
+  }
+
   private control(msg: TaskControlFrame) {
     if (
       (msg.type === "tasks_list" || msg.type === "tasks_resume") &&
@@ -282,7 +293,7 @@ export class HarnessClient {
           this.ownOutboxItems.set(id, msg.tid);
         } else if (tid === msg.tid) {
           this.ownOutboxItems.delete(id);
-          if (msg.op === "return") this.failure ??= new Error(msg.reason);
+          if (msg.op === "return") this.failure ??= this.outboxReturnError(msg);
         }
       }
     }
@@ -480,7 +491,7 @@ export class HarnessClient {
             const present = frame.outbox.some((item) => item.id === itemId);
             if (inOutbox && !present) {
               if (frame.op === "sent") return true;
-              if (frame.op === "return") throw new Error(frame.reason);
+              if (frame.op === "return") throw this.outboxReturnError(frame);
             }
             inOutbox = present;
           }

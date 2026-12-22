@@ -441,6 +441,7 @@ package(cydo) final class OpencodeChildRoute : NativeHistoryMutationSession, Per
 	@property void onNativeSessionPersisted(void delegate(string) callback) {}
 	@property void onOutput(void delegate(TranslatedEvent) callback) { sink_ = callback; }
 	@property void onStderr(void delegate(string) callback) {}
+	@property bool startupSettled() { return true; }
 	@property string startupFailure() { return null; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }

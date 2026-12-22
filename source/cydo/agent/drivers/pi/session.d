@@ -90,6 +90,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	private string startupError, startupStderr;
 	private enum Phase { starting, running, retired }
 	private Phase phase;
+	private bool reachedRunning;
 	private string correction;
 	private Promise!void pendingCorrection;
 	private Exception correctionError;
@@ -384,6 +385,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 						requestedEffort = config.effort;
 					reportOpenedModel(explicitModel ? model : null, explicitEffort ? state.thinkingLevel : null);
 					phase = Phase.running;
+					reachedRunning = true;
 					if (unregisteredJournalPath.length && exists(unregisteredJournalPath))
 						registerFreshJournal();
 					if (!runActive)
@@ -2010,6 +2012,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	@property bool backgroundWorkObservable() { return false; }
 	@property const(BackgroundWork)[] backgroundWork() { return []; }
+	@property bool startupSettled() { return reachedRunning; }
 	@property string startupFailure() { return startupError; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	@property void onNativeSessionPersisted(void delegate(string) callback)
@@ -4297,6 +4300,7 @@ version (unittest)
 		assert(session.inputState == InputState.starting);
 		socketManager.loop();
 		guard.assertNotFired();
+		assert(!session.startupSettled);
 		assert(exited && session.inputState == InputState.busy && changes == [InputState.busy]);
 	}
 
@@ -4375,7 +4379,9 @@ PEER", "pi-peer", gate, state, unknownStatsReply]);
 	unittest
 	{
 		auto test = new FakePi;
+		assert(!test.session.startupSettled);
 		test.finishStartup();
+		assert(test.session.startupSettled);
 		test.session.interrupt();
 		assert(test.command.type == "abort");
 		auto barrier = new SessionOutput.Barrier;
@@ -4390,7 +4396,7 @@ PEER", "pi-peer", gate, state, unknownStatsReply]);
 		assert(!exited && test.countEvents("agent/notice") == 0);
 		test.session.output.commit(barrier);
 		drainNextTicks();
-		assert(exited);
+		assert(exited && test.session.startupSettled);
 	}
 
 	private string[] uiDialogCapture()

@@ -1,6 +1,6 @@
 module cydo.server.task_resume;
 
-import cydo.agent.session : SessionStartSuperseded;
+import cydo.agent.session : SessionStartSuperseded, startFailureReported;
 import cydo.domain.tasks.model : TaskData;
 import cydo.protocol : TaskStatus;
 import cydo.workflow.sessions.task_runner : TaskSessionRunner;
@@ -23,6 +23,6 @@ package(cydo.server) void resumeBrowserTask(int tid, TaskData* td, TaskSessionRu
 		onGrant();
 	}, userReopen: true);
 	start.then({ reply(null); }, (Exception e) {
-		reply(cast(SessionStartSuperseded) e ? null : e.msg);
+		reply(cast(SessionStartSuperseded) e || startFailureReported(e) ? null : e.msg);
 	}).ignoreResult();
 }

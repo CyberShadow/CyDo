@@ -406,6 +406,7 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 
 	@property void onOutput(void delegate(TranslatedEvent) dg) { outputHandler_ = dg; }
 	string startupFailure_;
+	@property bool startupSettled() { return !starting; }
 	@property string startupFailure() { return startupFailure_; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	Nullable!ExecFailure execFailureForTest;
@@ -574,6 +575,8 @@ version (unittest) package(cydo.server) final class GatedSubmissionRunner : Task
 			host.pump = (int tid) => false;
 		if (host.catalogChanged is null)
 			host.catalogChanged = (int tid) {};
+		if (host.taskStopRequested is null)
+			host.taskStopRequested = (int tid) { app.outbox.stopRequested(tid); };
 		if (host.taskAgent is null)
 			host.taskAgent = &app.taskAgent;
 		if (host.currentConfig is null)
@@ -1551,7 +1554,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		},
 		taskLaunchFailed: &fixture.app.outbox.launchFailed,
 		taskStopRequested: &fixture.app.outbox.stopRequested,
-		sessionRemoving: &fixture.app.outbox.sessionRemoving,
+		sessionEnded: &fixture.app.outbox.sessionEnded,
 		pump: (int tid) => fixture.app.workflowTools.pump(tid),
 		hasOutstandingWork: (int tid) => (endDiskProbe || mailboxWithdrawal) && fixture.app.workflowTools.hasOutstandingWork(tid),
 		hasLiveBatchOwner: (int tid) => ((gatePurpose || liveSubtaskSteering || diskGateAfterManual) && fixture.app.workflowTools.hasLiveBatchOwner(tid))
@@ -1622,9 +1625,6 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retry) {
 			++restartNudges;
 			return fixture.app.sendTaskMessage(tid, target, claim, [ContentBlock("text", "restart nudge")]);
-		},
-		resetHistoryWatermarkOnly: (int tid) {
-			fixture.app.tasks[tid].history.reset(Watermark.none());
 		},
 		resetHistoryWatermarkAfterExit: (int tid) {
 			fixture.app.tasks[tid].history.reload(Watermark.none());
@@ -1869,7 +1869,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		assert(task.outbox.length == 1);
 		exiting.deliverServerExit(143);
 		drainNextTicks();
-		assert(task.history.lineage != originalLineage && launchDiagnostics == ["Agent startup failed"],
+		assert(task.history.lineage == originalLineage && launchDiagnostics == ["Agent startup failed"],
 			"An ordinary Codex status 143 hid a thread startup failure");
 		assert(latestSession is exiting && exiting.sendCalls == 1);
 		assertReturned("queued during startup");
@@ -2486,6 +2486,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				result();
 				assertGateFailure();
 				assert(old.sendCalls == 2 && yieldWakes == 1);
+				// The first End predates the follow-up, so ending again keeps it
+				// for the replacement session.
 				end();
 				assert(jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]).message == "The session is already ending");
 				assert(task.draft.length == 0 && task.outbox.length == 1
@@ -2765,8 +2767,12 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				registerTestWebSocket(app, other);
 				app.handleWsMessage(other.client, wire);
 				assertClose();
-				assertReturned("queued");
-				assert(old.sendCalls == 1);
+				assert(old.sendCalls == 1 && task.outbox.length == 1 && task.draft.length == 0);
+				old.deliverServerExit(0);
+				drainNextTicks();
+				assert(latestSession !is old
+					&& latestSession.correlations == ["00000000-0000-4000-8000-000000000254"]);
+				assert(task.outbox.length == 0 && task.draft.length == 0);
 				break;
 			case "held End from two tabs":
 				old.surviveStdinClose = true;
@@ -3493,8 +3499,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			auto replies = resumeReplies(fixture.socket.sent[before .. $]);
 			assert(replies.length == 1, scenario);
 			assertTaskWriteResult(replies[0], resumeRequest, "This task has no saved session to resume");
-			assertReturned(followUp);
-			assert(latestSession is old && runner.sessionForTask(createdTid) is null && task.status != TaskStatus.alive);
+			// Retirement claimed the session's returns before the seal, so the later
+			// stop leaves the follow-up for a replacement.
+			assert(latestSession !is old && runner.sessionForTask(createdTid) is latestSession);
+			assert(latestSession.correlations == [followUpId]);
+			assert(task.draft.length == 0 && task.outbox.length == 0);
 			assert(!task.processQueue.alivePending && !task.processQueue.deadPending);
 			return;
 		}
@@ -3745,9 +3754,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			assert(fixture.socket.state == ConnectionState.connected);
 			auto replies = resumeReplies(fixture.socket.sent[replyStart .. $]);
 			assert(replies.length == 1);
-			auto result = jsonParse!TaskWriteResultMessage(replies[0]);
-			assert(result.error.canFind("unknown workspace 'test'"));
-			assertTaskWriteResult(replies[0], request, result.error);
+			assertTaskWriteResult(replies[0], request);
 			return;
 		}
 
@@ -5051,7 +5058,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		persistFailureText: &app.persistence.setFailureText,
 		persistResultText: &app.persistence.setResultText,
 		persistYieldedOutcome: &app.persistence.setYieldedOutcome,
-		resetHistoryWatermarkOnly: &app.historyLineage.resetHistoryWatermarkOnly,
+		resetHistoryWatermarkAfterExit: &app.historyLineage.resetHistoryWatermarkAfterExit,
 
 		transitionTaskFrom: &app.transitionTask,
 		appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
@@ -5315,7 +5322,9 @@ version (unittest) package(cydo.server) void assertLateBrowserReceipt(bool exits
 	enum nonce = "00000000-0000-4000-8000-000000000057";
 	if (exits)
 		fixture.session.onExit = (int status) {
+			import cydo.agent.session : ReturnCause;
 			app.taskSessionRunner = new GatedSubmissionRunner(app, null);
+			app.outbox.sessionEnded(tid, fixture.session, ReturnCause(ReturnCause.Kind.agentStopped));
 		};
 	else
 	{
@@ -6125,7 +6134,6 @@ version (unittest) private TaskSessionRunner reconfigureForResumeStart(GatedSubm
 		hasPendingChildQuestion: (int) => false,
 		recordChildTerminal: (int) => false,
 		transitionTaskFrom: &app.transitionTask,
-		resetHistoryWatermarkOnly: (int) {},
 		appendTaskDiagnostic: (int tid, string subject, string body, TaskDiagnosticSeverity severity) {},
 		persistFailureText: (int tid, string failureText) {},
 		persistResultText: (int, string) {},
@@ -6217,6 +6225,8 @@ unittest
 		assert((rejection is null) == started, testCase.name);
 		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
 		assert(replies.length == 3 && launches == 1);
+		if (testCase.error !is null)
+			assert(task.failureText == (session.startupFailure_.length ? testCase.error : "Process exited unexpectedly"));
 		foreach (request; [first, second, live])
 		{
 			import std.algorithm : filter;
@@ -6224,12 +6234,12 @@ unittest
 			auto matching = replies.filter!(frame =>
 				jsonParse!TaskWriteResultMessage(frame).correlation_id == request.correlation_id).array;
 			assert(matching.length == 1, request.correlation_id);
-			assertTaskWriteResult(matching[0], request, testCase.error);
+			assertTaskWriteResult(matching[0], request);
 		}
 	}
 }
 
-@("Concurrent Resumes report a live initialize refusal or the worker exit stderr")
+@("Concurrent Resumes omit errors already reported by a diagnostic or the catalog")
 unittest
 {
 	import cydo.foundation.testing : HangGuard;
@@ -6324,17 +6334,17 @@ SH", "resume-claude-initialize", release, mode, drain]);
 		socketManager.loop();
 		guard.assertNotFired();
 
-		auto reason = mode == "refuse"
+		assert(task.failureText == (mode == "refuse"
 			? "Claude did not register the permission policy hook: Claude refused the control request: hook refused"
-			: "worker startup stderr";
+			: "worker startup stderr"), mode ~ ": " ~ task.failureText);
 		auto replies = resumeReplies(requester.sent[before .. $]);
-		assert(replies.length == 2 && launches == 1, reason);
+		assert(replies.length == 2 && launches == 1);
 		foreach (request; [first, second])
 		{
 			auto matching = replies.filter!(frame =>
 				jsonParse!TaskWriteResultMessage(frame).correlation_id == request.correlation_id).array;
 			assert(matching.length == 1, request.correlation_id);
-			assertTaskWriteResult(matching[0], request, reason);
+			assertTaskWriteResult(matching[0], request);
 		}
 	}
 }
@@ -6467,6 +6477,8 @@ unittest
 @("two fresh Resumes share a failed start after a subtree Kill")
 unittest
 {
+	import std.algorithm : canFind;
+
 	foreach (treeFenced; [false, true])
 	{
 		auto scratch = TestDir("fresh-user-start");
@@ -6506,8 +6518,10 @@ unittest
 		drainNextTicks();
 		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
 		assert(replies.length == 2 && launches == 1);
-		assertTaskWriteResult(replies[0], first, "Handshake refused");
-		assertTaskWriteResult(replies[1], second, "Handshake refused");
+		assertTaskWriteResult(replies[0], first);
+		assertTaskWriteResult(replies[1], second);
+		assert(task.failureText == "Handshake refused" ||
+			task.history.lastEventContents().canFind("Handshake refused"));
 	}
 }
 

@@ -2295,6 +2295,7 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 			dg(row);
 		};
 	}
+	@property bool startupSettled() { return sessionReady_; }
 	@property string startupFailure() { return startupFailure_; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	@property Nullable!ExecFailure execFailure() { return execFailure_; }
@@ -4219,6 +4220,7 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 			import cydo.foundation.testing : drainNextTicks;
 			session = attachSession(server, 1, "echo-order", "echo-order", "model", "/work",
 				SessionConfig.init, systemKeyword);
+			assert(!session.startupSettled);
 			drainNextTicks();
 			connection.acceptAuthentication();
 			connection.respond(connection.takeRequest("session.resume"), success());
@@ -4229,7 +4231,7 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 			drainNextTicks();
 			connection.respondPersistedEvents(connection.takeRequest("sessions.readPersistedEvents"), resumeJournal);
 			drainNextTicks();
-			assert(session.sessionReady_);
+			assert(session.startupSettled);
 		}
 		else
 		{
@@ -10230,6 +10232,7 @@ unittest
 	{
 		test.confirmedExit(0);
 		drainNextTicksAndDueTimers();
+		assert(test.session.startupSettled);
 	}
 	assert(test.session.pauseReady_);
 }

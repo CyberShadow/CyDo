@@ -535,6 +535,7 @@ private final class CopilotSubagentRoute : AgentSession, LiveTurnSession
 	@property void onNativeSessionStarted(void delegate(string) callback) {}
 	@property void onNativeSessionPersisted(void delegate(string) callback) {}
 	@property void onStderr(void delegate(string) callback) {}
+	@property bool startupSettled() { return true; }
 	@property string startupFailure() { return null; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }

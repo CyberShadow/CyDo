@@ -354,7 +354,7 @@ unittest { testSubmissionThroughExit("held End with refused terminal delivery");
 @("held End with rejected wake")
 unittest { testSubmissionThroughExit("held End with rejected wake"); }
 
-@("End now returns a queued seal before it reaches the agent")
+@("End now keeps a seal made after End for the replacement session")
 unittest { testSubmissionThroughExit("held End with queued browser wake"); }
 
 @("held End from two tabs")
@@ -1316,7 +1316,7 @@ unittest
 	assert(fixture.app.tasks[fixture.tid].sending.get.id == browserNonce);
 
 	auto oldGeneration = fixture.app.tasks[fixture.tid].history.generation;
-	fixture.app.historyLineage.resetHistoryWatermarkOnly(fixture.tid);
+	fixture.app.historyLineage.resetSubmissionLineage(fixture.tid, Watermark.none(), TaskReloadReason.exit);
 	assert(fixture.app.tasks[fixture.tid].history.generation != oldGeneration);
 	assert(fixture.app.tasks[fixture.tid].history.length == 0);
 	// The old local echo record must not label the first native echo of the
@@ -1393,7 +1393,7 @@ unittest
 	app.sessionSteering.unsendMessage(fixture.socket.client,
 		WsMessage(type: WsRequestType.unsend_message, tid: fixture.tid, correlation_id: nonce));
 	assert(session.withdrawnUuid == uuid);
-	app.historyLineage.resetHistoryWatermarkOnly(fixture.tid);
+	app.historyLineage.resetSubmissionLineage(fixture.tid, Watermark.none(), TaskReloadReason.exit);
 	td.reserveNativeSubmission(uuid, true, td.history.generation, nonce);
 	auto frames = fixture.socket.sent.length;
 	session.withdrawal.fulfill(true);
