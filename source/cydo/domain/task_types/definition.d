@@ -416,13 +416,15 @@ string taskTypeChangeDestinationRefusal(const(TaskTypeDef)[] types, const(UserEn
 	return hasEntryPoint ? "Task type '" ~ destination ~ "' needs a worktree, and this task has none" : null;
 }
 
+/// `destinations` are the entry points available in the task's workspace. The
+/// source only has to be interactive somewhere, so that a task can leave a type
+/// its workspace no longer offers.
 string[] taskTypeChangeDestinations(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints,
-	string source, bool hasWorktree, string workspace = "")
+	const(UserEntryPointDef)[] destinations, string source, bool hasWorktree)
 {
 	auto sources = taskTypeChangeInteractiveSet(types, entryPoints);
 	if (source !in sources || types.byName(source) is null)
 		return null;
-	auto destinations = entryPoints.filter!(entry => entry.allowsWorkspace(workspace)).array;
 	auto interactive = taskTypeChangeInteractiveSet(types, destinations);
 	string[] options;
 	foreach (ref type; types)
@@ -435,11 +437,12 @@ string[] taskTypeChangeDestinations(const(TaskTypeDef)[] types, const(UserEntryP
 unittest // Shipped destinations follow YAML order and the task's worktree availability.
 {
 	auto config = loadTaskTypes(packagedTaskTypesPath());
+	auto available = config.entryPoints.filter!(entry => entry.allowsWorkspace("")).array;
 	auto destinations = ["blank", "conversation", "plan_mode", "bug_mode", "write_mode"];
-	assert(taskTypeChangeDestinations(config.types, config.entryPoints, "blank", false) == destinations);
-	assert(taskTypeChangeDestinations(config.types, config.entryPoints, "blank", true) == destinations ~ "isolated");
+	assert(taskTypeChangeDestinations(config.types, config.entryPoints, available, "blank", false) == destinations);
+	assert(taskTypeChangeDestinations(config.types, config.entryPoints, available, "blank", true) == destinations ~ "isolated");
 	foreach (source; ["plan", "integrator"])
-		assert(taskTypeChangeDestinations(config.types, config.entryPoints, source, true).length == 0);
+		assert(taskTypeChangeDestinations(config.types, config.entryPoints, available, source, true).length == 0);
 }
 
 @("The shipped Configure entry point is public and scoped to cydo-config")
@@ -518,12 +521,12 @@ unittest // Entry point worktree requirements and keep-context reachability dete
 		UserEntryPointDef(name: "forked", worktree: WorktreeMode.fork),
 		UserEntryPointDef(name: "internal", system: true),
 	];
-	assert(taskTypeChangeDestinations(types, entries, "start", false) == ["start", "mixed", "continuation"]);
-	assert(taskTypeChangeDestinations(types, entries, "start", true) == ["start", "mixed", "forked", "continuation"]);
-	assert(taskTypeChangeDestinations(types, entries, "forked", false)
+	assert(taskTypeChangeDestinations(types, entries, entries, "start", false) == ["start", "mixed", "continuation"]);
+	assert(taskTypeChangeDestinations(types, entries, entries, "start", true) == ["start", "mixed", "forked", "continuation"]);
+	assert(taskTypeChangeDestinations(types, entries, entries, "forked", false)
 		== ["start", "mixed", "forked", "continuation"]);
-	assert(taskTypeChangeDestinations(types, entries, "missing", false).length == 0);
-	assert(taskTypeChangeDestinations(types, entries, "internal", true).length == 0);
+	assert(taskTypeChangeDestinations(types, entries, entries, "missing", false).length == 0);
+	assert(taskTypeChangeDestinations(types, entries, entries, "internal", true).length == 0);
 	assert(taskTypeChangeDestinationRefusal(types, entries, taskTypeChangeInteractiveSet(types, entries),
 		"internal", true) == "Task type 'internal' is not interactive");
 }

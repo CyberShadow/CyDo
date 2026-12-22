@@ -342,6 +342,7 @@ struct WorkspaceConfig
 	@Optional SandboxConfig sandbox;
 	@Optional string default_agent;
 	@Optional SetInfo!(string[]) allowed_agents;
+	@Optional SetInfo!(string[]) allowed_entry_points;
 	@Optional string default_task_type;
 	@Optional PermissionsConfig permissions;
 	@Optional ProjectDiscoveryConfig project_discovery;
@@ -536,6 +537,8 @@ struct CydoConfig
 			validateSandbox(ws.sandbox, format("workspaces['%s'].sandbox", ws.name));
 			if (ws.allowed_agents.set && ws.allowed_agents.value.length == 0)
 				throw new Exception(format("workspaces['%s'].allowed_agents must list at least one agent; omit it to allow all", ws.name));
+			if (ws.allowed_entry_points.set && ws.allowed_entry_points.value.length == 0)
+				throw new Exception(format("workspaces['%s'].allowed_entry_points must list at least one entry point; omit it to allow all", ws.name));
 		}
 		foreach (name, ref ac; agents)
 		{

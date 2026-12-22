@@ -180,7 +180,20 @@ import cydo.server.app_test_support;
 @("Workspace-scoped entry points are offered and accepted only in the configured workspace")
 unittest
 {
-	auto scratch = TestDir("entry-workspaces");
+	testWorkspaceEntryPoints(false);
+}
+
+@("A workspace offers and accepts only its allowed entry points")
+unittest
+{
+	testWorkspaceEntryPoints(true);
+}
+
+/// Limits the `scoped` entry point to workspace `a`, through either the
+/// entry point's `workspaces` or workspace `b`'s `allowed_entry_points`.
+private void testWorkspaceEntryPoints(bool limitedByWorkspace)
+{
+	auto scratch = TestDir(limitedByWorkspace ? "workspace-entries" : "entry-workspaces");
 	auto fixture = new AgentChangeFixture(scratch.path);
 	scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
@@ -196,8 +209,7 @@ user_entry_points:
   scoped:
     description: Start a scoped task
     prompt_template: prompts/blank.md
-    workspaces: [a]
-EOS");
+EOS" ~ (limitedByWorkspace ? "" : "    workspaces: [a]\n"));
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
 		name => agentLeaves(app.config, name));
 	app.taskTypeCatalog.reloadGlobal();
@@ -210,6 +222,9 @@ EOS");
 		WorkspaceConfig(name: "a", root: projectA),
 		WorkspaceConfig(name: "b", root: projectB),
 	];
+	if (limitedByWorkspace)
+		app.runtimeState.testConfig.workspaces[1].allowed_entry_points =
+			SetInfo!(string[])(["general"], true);
 
 	app.projectRepos.admitBeforeLoop([canonicalProjectPath(projectA), canonicalProjectPath(projectB)]);
 	app.taskList.publisher.taskChangedAll();
@@ -261,6 +276,9 @@ EOS");
 	enum unknownScoped = "Unknown entry point: scoped";
 	create("a", projectA, "scoped");
 	create("b", projectB, "scoped", unknownScoped);
+	auto refusal = collectException(app.taskCreation.createUserTask(
+		UserTaskSpec("b", projectB, "scoped", "Scoped", "prompt", 0)));
+	assert(refusal !is null && refusal.msg == "Entry point 'scoped' is not available in workspace 'b'");
 	auto generalA = create("a", projectA, "general");
 	auto generalB = create("b", projectB, "general");
 

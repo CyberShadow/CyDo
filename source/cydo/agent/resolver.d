@@ -7,7 +7,7 @@ import std.array : join;
 import std.algorithm : canFind, sort;
 import std.exception : enforce;
 import std.format : format;
-import cydo.domain.task_types.definition : TaskTypeDef, resolveAgent;
+import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, resolveAgent;
 import configy.attributes : SetInfo;
 
 import cydo.agent.contract : Agent;
@@ -446,6 +446,18 @@ TaskAgentPolicy resolveTaskAgentPolicy(const ref CydoConfig config, const TaskTy
 			allowed ~= name;
 	allowed.sort();
 	return TaskAgentPolicy(allowed, type, workspace, workspaceAgents, &config, platform);
+}
+
+/// Whether both the entry point's `workspaces` and the workspace's
+/// `allowed_entry_points` permit starting tasks here.
+bool entryPointAllowed(const ref CydoConfig config, const ref UserEntryPointDef entry, string workspace)
+{
+	if (!entry.allowsWorkspace(workspace))
+		return false;
+	foreach (ref ws; config.workspaces)
+		if (ws.name == workspace)
+			return !ws.allowed_entry_points.set || ws.allowed_entry_points.value.canFind(entry.name);
+	return true;
 }
 
 string displayNameForDriver(AgentDriver driver)

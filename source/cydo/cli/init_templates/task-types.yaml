@@ -685,6 +685,7 @@ task_types: {}
 ## Purpose: Limits where the browser offers and accepts this entry point.
 ## Type: List of workspace names from config.yaml.
 ## Default: An empty or omitted list allows every workspace.
+## Notes: The workspace's allowed_entry_points in config.yaml also applies.
 # user_entry_points:
 #   start_research:
 #     workspaces: [research]

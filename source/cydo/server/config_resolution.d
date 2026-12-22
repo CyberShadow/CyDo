@@ -280,6 +280,7 @@ CydoConfig loadRuntimeConfig(string configDir, scope void delegate(string) onCus
 			config.workspaces ~= WorkspaceConfig(
 				name: configWorkspaceName,
 				root: bestEffortProjectPathIdentity(configDir),
+				allowed_entry_points: SetInfo!(string[])(["configure"], true),
 				default_task_type: "configure",
 				project_discovery: ProjectDiscoveryConfig("{{ depth == 0 }}", "{{ false }}"),
 			);
@@ -322,6 +323,7 @@ unittest
 		assert(workspaces.length == 1);
 		auto workspace = workspaces[0];
 		assert(workspace.root == expectedRoot);
+		assert(workspace.allowed_entry_points.value == ["configure"]);
 		auto projects = discoverProjects(workspace.root, workspace.name, workspace.exclude,
 			workspace.project_discovery);
 		assert(projects.length == 1);
@@ -842,7 +844,7 @@ unittest // Config reloads observe completed saves and settled removals.
 	assert(watcher.flush_ is null);
 }
 
-unittest // Workspace agent restrictions are checked against the resolved configuration.
+unittest // Workspace restrictions are checked against the resolved configuration.
 {
 	import std.algorithm : canFind;
 	import std.exception : collectException;
@@ -855,6 +857,7 @@ unittest // Workspace agent restrictions are checked against the resolved config
 		["allowed_agents: [codex]}}\n", "workspace 'client' allows [codex] but its default agent is 'claude'"],
 		["allowed_agents: [claude], default_agent: codex}}\n",
 			"workspace 'client' allows [claude] but its default agent is 'codex'"],
+		["allowed_entry_points: []}}\n", "must list at least one entry point; omit it to allow all"],
 	])
 	{
 		auto error = collectException({

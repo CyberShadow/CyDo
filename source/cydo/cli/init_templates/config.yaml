@@ -134,6 +134,18 @@ workspaces: {}
 #     default_agent: claude
 #     allowed_agents: [claude, codex]
 
+## allowed_entry_points
+## Purpose: Restricts how tasks can be started in this workspace.
+## Type: Nonempty list of entry keys from user_entry_points.
+## Default: All entry points.
+## Notes: Limits the new-task picker, drafts, CreateTask and the types a task
+##   can be changed to. An entry point's own workspaces list also applies.
+##   Unknown names match nothing. Sub-tasks and singletons are unaffected.
+# workspaces:
+#   example-project:
+#     root: ~/work/example-project
+#     allowed_entry_points: [direct, agentic]
+
 ## default_task_type
 ## Purpose: Preselects an entry in the new-task UI for this workspace.
 ## Type: Entry key from user_entry_points, or its target task-type name.
@@ -250,6 +262,7 @@ workspaces: {}
 #     exclude: [node_modules, .cache]
 #     default_agent: claude
 #     allowed_agents: [claude, custom-codex]
+#     allowed_entry_points: [direct, agentic]
 #     default_task_type: direct
 #     project_discovery:
 #       is_project: "{{ has_entry('.git') }}"

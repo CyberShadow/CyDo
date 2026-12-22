@@ -17,7 +17,7 @@ import cydo.agent.drivers.claude : normalizeClaudeEffort;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, isPoolName, resolveTaskAgentName,
 	PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent,
-	TaskAgentCheck, isSelectableAgentName, renderEntryDefaultAgent, resolveTaskAgentPolicy;
+	TaskAgentCheck, entryPointAllowed, isSelectableAgentName, renderEntryDefaultAgent, resolveTaskAgentPolicy;
 import cydo.agent.session : AgentSession, betweenTurnsRejection;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, SingletonDef, byName,
 	isInteractive, loadTaskTypeSystemPrompt, renderPromptSource, resolvePromptSource,
@@ -411,7 +411,7 @@ final class TaskSettings
 		if (source !in sources || previous is null)
 			return reject("Only interactive tasks can change type; '" ~ source ~ "' is not one");
 
-		auto destinations = entries.filter!(entry => entry.allowsWorkspace(td.workspace)).array;
+		auto destinations = availableEntryPoints(entries, td.workspace);
 		if (auto refusal = taskTypeChangeDestinationRefusal(types, destinations, taskTypeChangeInteractiveSet(types, destinations),
 			destination, td.hasWorktree))
 			return reject(refusal);
@@ -544,7 +544,7 @@ final class TaskSettings
 			auto entries = host.entryPointsForProject(task.projectPath);
 			auto entryPoint = requestedEntry.isNull ? task.entryPoint : requestedEntry.get;
 			auto entry = requestedEntry.isNull ? null : entries.byName(entryPoint);
-			if (!requestedEntry.isNull && (entry is null || !entry.allowsWorkspace(task.workspace)))
+			if (!requestedEntry.isNull && (entry is null || !entryPointAllowed(config, *entry, task.workspace)))
 				return DraftSelectionResult("Unknown entry point: " ~ entryPoint, "entry_point");
 
 			auto typeName = entry is null ? task.taskType : entry.resolvedType;
@@ -665,6 +665,11 @@ final class TaskSettings
 		return host.validateHistoryProfile(td.tid, context, null);
 	}
 
+	private const(UserEntryPointDef)[] availableEntryPoints(const(UserEntryPointDef)[] entries, string workspace)
+	{
+		return entries.filter!(entry => entryPointAllowed(config, entry, workspace)).array;
+	}
+
 	private TaskTypeChangeChoice taskTypeChangeChoice(const TaskData* td)
 	{
 		TaskTypeChangeChoice choice;
@@ -672,7 +677,8 @@ final class TaskSettings
 			return choice;
 		auto types = host.taskTypesForProject(td.projectPath);
 		auto entries = host.entryPointsForProject(td.projectPath);
-		choice.options = taskTypeChangeDestinations(types, entries, td.taskType, td.hasWorktree, td.workspace);
+		choice.options = taskTypeChangeDestinations(types, entries,
+			availableEntryPoints(entries, td.workspace), td.taskType, td.hasWorktree);
 		choice.refusal = taskTypeChangeAgentRefusal(td);
 		return choice;
 	}

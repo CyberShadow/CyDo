@@ -20,7 +20,7 @@ import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byNam
 import cydo.protocol : TaskLiveModel, TaskResourceKind, ConditionWaitView, EntryPointEntry, TaskSettingsDefaults, TypeInfoEntry, WorkspaceInfo, WorkspacesListMessage, AgentInfoEntry, AgentsListMessage, Notice, NoticesListMessage, ProjectTaskTypesListMessage, TaskCatalogRow, TaskDetails, TaskTypesListMessage, TasksListMessage, ImportUnavailableReason, TaskInputState, TaskStatus;
 import cydo.runtime.config : CydoConfig, configPath, configWorkspaceName;
 import cydo.agent.session : InputState;
-import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, resolveTaskAgentPolicy;
+import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, entryPointAllowed, resolveTaskAgentPolicy;
 import cydo.protocol.fingerprint : serverProtocolFingerprint;
 import cydo.protocol : HeicConversionStatus, ServerConfigEditorUi, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi, TaskCapabilities, serverPathPrefix;
 
@@ -586,7 +586,7 @@ private EntryPointEntry[] buildEntryPointEntries(
 	EntryPointEntry[] entries;
 	foreach (ref ep; entryPoints)
 	{
-		if (ep.system || !ep.allowsWorkspace(workspace))
+		if (ep.system || !entryPointAllowed(config, ep, workspace))
 			continue;
 		auto typeDef = types.byName(ep.resolvedType);
 		EntryPointEntry entry;

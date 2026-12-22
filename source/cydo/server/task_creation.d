@@ -11,7 +11,7 @@ import ae.sys.data : Data;
 import cydo.foundation.json : jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
-import cydo.agent.resolver : isSelectableAgentName, resolveTaskAgentPolicy;
+import cydo.agent.resolver : entryPointAllowed, isSelectableAgentName, resolveTaskAgentPolicy;
 import cydo.agent.session : SubmissionOutcome;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.task_types.definition : SingletonDef, TaskTypeDef, UserEntryPointDef, byName;
@@ -115,7 +115,7 @@ final class TaskCreation
 			return null;
 		}
 		auto ep = host.entryPointsForProject(projectPath).byName(entryPoint);
-		if (ep !is null && !ep.system && ep.allowsWorkspace(workspace))
+		if (ep !is null && !ep.system && entryPointAllowed(config, *ep, workspace))
 			return ep;
 
 		auto reason = "Unknown entry point: " ~ entryPoint;
@@ -203,6 +203,8 @@ final class TaskCreation
 	{
 		auto ep = host.entryPointsForProject(spec.projectPath).byName(spec.entryPoint);
 		assert(ep !is null && !ep.system, "CreateTask target must be a user entry point");
+		enforce(entryPointAllowed(config, *ep, spec.workspace),
+			"Entry point '" ~ ep.name ~ "' is not available in workspace '" ~ spec.workspace ~ "'");
 
 		auto type = host.taskTypesForProject(spec.projectPath).byName(ep.resolvedType);
 		assert(type !is null);
