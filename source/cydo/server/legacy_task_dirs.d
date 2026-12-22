@@ -83,33 +83,42 @@ version (Posix)
 		string symlinkTarget;
 	}
 
+	/// A command to paste into an interactive shell, so it must never exit it.
 	string legacyMigrationCommand(LegacyState state)
 	{
 		import std.algorithm : map;
-		import std.array : array;
+		import std.array : array, join;
 		import std.path : dirName;
 		import std.process : escapeShellFileName;
 
 		auto legacyRoot = escapeShellFileName(state.legacyRoot);
 		auto newRoots = state.newRoots.map!escapeShellFileName.array;
 		auto newRoot = newRoots[0];
-		auto tasksRoot = escapeShellFileName(dirName(state.newRoots[0]));
-		string command;
-		foreach (destination; newRoots)
-			command ~= "[ ! -e " ~ destination ~ " ] && [ ! -L " ~ destination ~ " ] && ";
+		auto checks = newRoots.map!(root => "[ -e " ~ root ~ " ] || [ -L " ~ root ~ " ]").join(" ||\n   ");
 		auto move = state.symlinkTarget.length == 0;
+
+		string[] steps = ["mkdir -p " ~ escapeShellFileName(dirName(state.newRoots[0]))];
 		if (move)
-			command ~= "( r=" ~ legacyRoot ~ "; n=" ~ newRoot
-				~ `; failed=0; set --; for wt in "$r"/*/worktree; do if [ -e "$wt/.git" ]; then if common=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir); then set -- "$@" "$common" "$n/${wt#"$r"/}"; else failed=1; fi; fi; done; `;
-		command ~= "mkdir -p " ~ tasksRoot ~ " && ";
-		if (move)
-			command ~= `mv "$r" "$n" && ln -s "$n" "$r"`;
+			steps ~= [
+				"mv " ~ legacyRoot ~ " " ~ newRoot,
+				"ln -s " ~ newRoot ~ " " ~ legacyRoot,
+			];
 		else
-			command ~= "ln -s " ~ escapeShellFileName(state.symlinkTarget) ~ " " ~ newRoot;
+			steps ~= "ln -s " ~ escapeShellFileName(state.symlinkTarget) ~ " " ~ newRoot;
 		foreach (aliasRoot; newRoots[1 .. $])
-			command ~= " && ln -s " ~ newRoot ~ " " ~ aliasRoot;
+			steps ~= "ln -s " ~ newRoot ~ " " ~ aliasRoot;
+		// Last, so that a failed repair cannot keep any link from being made.
 		if (move)
-			command ~= ` && { while [ "$#" -gt 0 ]; do git --git-dir="$1" worktree repair "$2" || failed=1; shift 2; done; exit "$failed"; }; )`;
-		return command;
+			steps ~= "for wt in " ~ newRoot ~ `/*/worktree; do
+    if [ -e "$wt/.git" ]; then
+      git -C "$wt" worktree repair || echo "Repair failed: $wt" >&2
+    fi
+  done`;
+
+		return "if " ~ checks ~ "; then\n"
+			~ "  echo 'Nothing changed: a destination already exists.' >&2\n"
+			~ "else\n"
+			~ "  " ~ steps.join(" &&\n  ") ~ "\n"
+			~ "fi";
 	}
 }

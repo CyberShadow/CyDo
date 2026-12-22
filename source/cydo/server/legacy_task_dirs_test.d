@@ -2,7 +2,7 @@ module cydo.server.legacy_task_dirs_test;
 
 version (unittest):
 
-import std.algorithm : any, canFind, endsWith, filter, map, startsWith;
+import std.algorithm : any, canFind, filter, map, startsWith;
 import std.array : array;
 import std.file : SpanMode, dirEntries, exists, mkdirRecurse, readText, write;
 import std.path : buildPath, dirName;
@@ -74,17 +74,51 @@ version (Posix)
 		}
 	}
 
-	@("Pure migration commands distinguish moves from links")
+	@("Pure migration commands print the exact move and link forms")
 	unittest
 	{
-		enum guards = "[ ! -e /data/tasks/local ] && [ ! -L /data/tasks/local ] && ";
-		auto move = legacyMigrationCommand(LegacyState("/ws/.cydo/tasks", ["/data/tasks/local"]));
-		assert(move.startsWith(guards ~ "( r=/ws/.cydo/tasks; n=/data/tasks/local; "));
-		assert(move.canFind(`git -C "$wt" rev-parse --path-format=absolute --git-common-dir`));
-		assert(move.canFind(`mkdir -p /data/tasks && mv "$r" "$n" && ln -s "$n" "$r"`));
-		assert(move.endsWith(`git --git-dir="$1" worktree repair "$2" || failed=1; shift 2; done; exit "$failed"; }; )`));
-		assert(legacyMigrationCommand(LegacyState("/ws/.cydo/tasks", ["/data/tasks/local"], "/volume/tasks"))
-			== guards ~ "mkdir -p /data/tasks && ln -s /volume/tasks /data/tasks/local");
+		assert(legacyMigrationCommand(LegacyState("/ws/.cydo/tasks", ["/data/tasks/local"]))
+			== `if [ -e /data/tasks/local ] || [ -L /data/tasks/local ]; then
+  echo 'Nothing changed: a destination already exists.' >&2
+else
+  mkdir -p /data/tasks &&
+  mv /ws/.cydo/tasks /data/tasks/local &&
+  ln -s /data/tasks/local /ws/.cydo/tasks &&
+  for wt in /data/tasks/local/*/worktree; do
+    if [ -e "$wt/.git" ]; then
+      git -C "$wt" worktree repair || echo "Repair failed: $wt" >&2
+    fi
+  done
+fi`);
+		assert(legacyMigrationCommand(
+				LegacyState("/ws/.cydo/tasks", ["/data/tasks/local"], "/volume/tasks"))
+			== `if [ -e /data/tasks/local ] || [ -L /data/tasks/local ]; then
+  echo 'Nothing changed: a destination already exists.' >&2
+else
+  mkdir -p /data/tasks &&
+  ln -s /volume/tasks /data/tasks/local
+fi`);
+	}
+
+	@("Pure migration commands check and link every alias root")
+	unittest
+	{
+		assert(legacyMigrationCommand(LegacyState("/ws/.cydo/tasks",
+				["/data/tasks/local", "/data/tasks/alias"]))
+			== `if [ -e /data/tasks/local ] || [ -L /data/tasks/local ] ||
+   [ -e /data/tasks/alias ] || [ -L /data/tasks/alias ]; then
+  echo 'Nothing changed: a destination already exists.' >&2
+else
+  mkdir -p /data/tasks &&
+  mv /ws/.cydo/tasks /data/tasks/local &&
+  ln -s /data/tasks/local /ws/.cydo/tasks &&
+  ln -s /data/tasks/local /data/tasks/alias &&
+  for wt in /data/tasks/local/*/worktree; do
+    if [ -e "$wt/.git" ]; then
+      git -C "$wt" worktree repair || echo "Repair failed: $wt" >&2
+    fi
+  done
+fi`);
 	}
 
 	@("Legacy detection consolidates shared destinations and checks conflicts")
@@ -96,12 +130,8 @@ version (Posix)
 		auto workspaces = [fixture.workspace, WorkspaceConfig(name: "alias", root: fixture.workspace.root)];
 		auto found = findLegacyTaskDirs(workspaces, fixture.data, tid => tid == 3);
 		assert(found.length == 1 && found[0].workspace == "local" && found[0].count == 1);
-		import std.process : escapeShellFileName;
-		auto quotedAlias = escapeShellFileName(aliasRoot);
-		assert(found[0].command.canFind(" && [ ! -e " ~ quotedAlias
-			~ " ] && [ ! -L " ~ quotedAlias ~ " ] && ( r="));
-		assert(found[0].command.canFind(" && ln -s "
-			~ escapeShellFileName(fixture.destination) ~ " " ~ quotedAlias ~ " && { while "));
+		assert(found[0].command == legacyMigrationCommand(
+				LegacyState(fixture.legacy, [fixture.destination, aliasRoot])));
 
 		mkdirRecurse(aliasRoot);
 		found = findLegacyTaskDirs(workspaces, fixture.data, tid => tid == 3);
@@ -151,7 +181,7 @@ version (Posix)
 				auto sentinel = buildPath(conflict, "sentinel");
 				write(sentinel, "existing");
 				auto result = execute(["sh", "-c", found[0].command]);
-				assert(result.status == 1 && result.output == "", result.output);
+				assert(result.status == 0 && result.output == nothingChanged, result.output);
 				assert(isSymlink(fixture.legacy) == linked);
 				if (linked)
 					assert(readLink(fixture.legacy) == "../../volume ' $");
@@ -184,7 +214,7 @@ version (Posix)
 				assert(blocked.length == 1 && blocked[0].command is null);
 				assert(blocked[0].conflictingRoot == conflict);
 				auto result = execute(["sh", "-c", found[0].command]);
-				assert(result.status == 1 && result.output == "", result.output);
+				assert(result.status == 0 && result.output == nothingChanged, result.output);
 				assert(isSymlink(fixture.legacy) == linked);
 				assert(realPath(fixture.legacy) == fixture.physical);
 				assert(readText(buildPath(fixture.legacy, "3", "output.md")) == "task output");
@@ -194,45 +224,28 @@ version (Posix)
 			}
 	}
 
-	@("Form A repairs relative Git worktrees and links aliases despite a missing repository")
+	@("A failed worktree repair is reported after every link is made")
 	unittest
 	{
 		import std.file : rename;
-		import std.path : isAbsolute;
 
 		auto gitEnv = testGitEnvironment();
 		auto scratch = TestDir("legacy");
 		auto fixture = LegacyFixture(scratch.path);
-		fixture.data = buildPath(fixture.data, "nested");
-		fixture.destination = buildPath(fixture.data, "tasks", "local");
-		auto repo = buildPath(scratch.path, "repo");
-		mkdirRecurse(repo);
-		initTestRepo(gitEnv, repo);
-		checkedTestGit(["-C", repo, "commit", "-qm", "seed", "--allow-empty"]);
-		checkedTestGit(["-C", repo, "worktree", "add", "--detach",
-			buildPath(fixture.legacy, "3", "worktree")]);
-		rename(repo, repo ~ "-moved");
-
-		auto healthyRepo = buildPath(scratch.path, "relative repo ' $");
-		mkdirRecurse(healthyRepo);
-		initTestRepo(gitEnv, healthyRepo);
-		checkedTestGit(["-C", healthyRepo, "commit", "-qm", "seed", "--allow-empty"]);
-		checkedTestGit(["-C", healthyRepo, "config", "worktree.useRelativePaths", "true"]);
-
-		// Git writes the relative link from the physical checkout, even through a symlink.
-		auto linkedTask = buildPath(fixture.legacy, "2");
-		mkdirRecurse(linkedTask);
-		auto taskLink = buildPath(scratch.path, "task-link");
-		symlink(linkedTask, taskLink);
-		foreach (taskDir; [taskLink, buildPath(fixture.legacy, "4")])
+		string addWorktree(string repoName, string tid)
 		{
-			auto worktree = buildPath(taskDir, "worktree");
-			checkedTestGit(["-C", healthyRepo, "worktree", "add", "--detach", worktree]);
-			enum prefix = "gitdir: ";
-			auto gitFile = readText(buildPath(worktree, ".git")).strip;
-			assert(gitFile.startsWith(prefix) && !isAbsolute(gitFile[prefix.length .. $]), gitFile);
+			auto repo = buildPath(scratch.path, repoName);
+			mkdirRecurse(repo);
+			initTestRepo(gitEnv, repo);
+			checkedTestGit(["-C", repo, "commit", "-qm", "seed", "--allow-empty"]);
+			checkedTestGit(["-C", repo, "worktree", "add", "--detach",
+				buildPath(fixture.legacy, tid, "worktree")]);
+			return repo;
 		}
-
+		// The broken worktree sorts first, so the healthy one is repaired after a failure.
+		auto missingRepo = addWorktree("missing repo ' $", "2");
+		auto healthyRepo = addWorktree("healthy repo ' $", "4");
+		rename(missingRepo, missingRepo ~ "-moved");
 
 		auto workspaces = [fixture.workspace,
 			WorkspaceConfig(name: "first-alias", root: fixture.workspace.root),
@@ -240,27 +253,52 @@ version (Posix)
 		auto found = findLegacyTaskDirs(workspaces, fixture.data, tid => tid == 3);
 		assert(found.length == 1 && found[0].command.length);
 		auto result = execute(["sh", "-c", found[0].command]);
-		assert(result.status == 1 && result.output.canFind("fatal:"), result.output);
+		assert(result.status == 0, result.output);
+		auto lines = result.output.splitLines;
+		assert(lines.any!(line => line.startsWith("fatal: ")), result.output);
+		assert(lines.filter!(line => line.startsWith("Repair failed: ")).array
+			== ["Repair failed: " ~ buildPath(fixture.destination, "2", "worktree")], result.output);
+
+		assert(realPath(fixture.legacy) == fixture.destination);
 		foreach (ref workspace; workspaces)
 		{
 			auto root = buildPath(fixture.data, "tasks", workspace.name);
 			assert(realPath(root) == fixture.destination);
 			assert(readText(buildPath(root, "3", "output.md")) == "task output");
 		}
-		assert(realPath(fixture.legacy) == fixture.destination);
 		auto registrations = checkedTestGit(["-C", healthyRepo, "worktree", "list", "--porcelain"]);
-		foreach (tid; ["2", "4"])
+		assert(registrations.splitLines.canFind(
+			"worktree " ~ realPath(buildPath(fixture.destination, "4", "worktree"))), registrations);
+	}
+
+	@("A failed move stops the migration without ending the shell")
+	unittest
+	{
+		// A cross-filesystem move can fail after copying part of the tree.
+		foreach (partialCopy; [false, true])
 		{
-			auto physical = realPath(buildPath(fixture.destination, tid, "worktree"));
-			foreach (root; [fixture.legacy, fixture.destination])
-			{
-				auto worktree = buildPath(root, tid, "worktree");
-				assert(checkedTestGit(["-C", worktree, "status", "--short"]).length == 0);
-				auto top = checkedTestGit(["-C", worktree, "rev-parse", "--show-toplevel"]).strip;
-				assert(top == physical && registrations.splitLines.canFind("worktree " ~ top), registrations);
-			}
+			auto scratch = TestDir("legacy");
+			auto fixture = LegacyFixture(scratch.path);
+			auto aliasRoot = buildPath(fixture.data, "tasks", "alias");
+			auto workspaces = [fixture.workspace, WorkspaceConfig(name: "alias", root: fixture.workspace.root)];
+			auto found = findLegacyTaskDirs(workspaces, fixture.data, tid => tid == 3);
+			assert(found.length == 1 && found[0].command.length);
+
+			auto copy = partialCopy ? `mkdir -p "$2/3/worktree"; : > "$2/3/worktree/.git"; ` : "";
+			auto script = "mv() { " ~ copy ~ "echo 'mv failed' >&2; return 1; };\n"
+				~ "git() { echo 'repair ran' >&2; };\n"
+				~ found[0].command ~ "\n"
+				~ "echo still-running";
+			auto result = execute(["sh", "-c", script]);
+			assert(result.status == 0 && result.output == "mv failed\nstill-running\n", result.output);
+
+			assert(!isSymlink(fixture.legacy));
+			assert(readText(buildPath(fixture.legacy, "3", "output.md")) == "task output");
+			assert(dirEntries(fixture.legacy, SpanMode.shallow).array.length == 1);
+			assert(partialCopy ? !isSymlink(fixture.destination) : !exists(fixture.destination));
+			PathMetadata metadata;
+			assert(inspectPathNoFollow(aliasRoot, metadata) != 0);
 		}
-		assert(checkedTestGit(["-C", healthyRepo, "worktree", "prune", "-n", "-v", "--expire=now"]).length == 0);
 	}
 
 	@("Printed migration commands preserve real Git worktrees and task data")
@@ -305,6 +343,8 @@ version (Posix)
 			assert(fixture.detect().length == 0);
 		}
 	}
+
+	private enum nothingChanged = "Nothing changed: a destination already exists.\n";
 
 	private enum pinTemplate = `task_dir: "{{ workspace_root }}/.cydo/tasks/{{ tid }}"`;
 
