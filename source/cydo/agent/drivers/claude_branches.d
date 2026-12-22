@@ -274,13 +274,13 @@ struct ClaudeAppendUndo
 
 	string marker(string sessionId) const
 	{
-		import cydo.foundation.json : toJson;
+		import cydo.foundation.json : JSONOptional, toJson;
 		import std.typecons : Nullable;
 
 		static struct Marker
 		{
 			string type = "last-prompt";
-			string lastPrompt;
+			@JSONOptional string lastPrompt;
 			Nullable!string leafUuid;
 			bool explicit = true;
 			bool rewound = true;
@@ -711,6 +711,19 @@ unittest
 	assert(marker["leafUuid"].type == JSONType.null_);
 	assert(marker["cutUuid"].str == undoFirstUser);
 	assert(marker["lastPrompt"].str == "first");
+}
+
+@("Claude append undo leaves out the prompt of an image-only cut")
+unittest
+{
+	enum image = `{"type":"user","uuid":"` ~ undoSecondUser ~ `","parentUuid":"` ~ undoFirstReply
+		~ `","message":{"role":"user","content":[{"type":"image","source":`
+		~ `{"type":"base64","media_type":"image/png","data":"AA=="}}]}}` ~ "\n";
+	auto undo = classifyClaudeUndo(undoPrompt ~ undoReply ~ image, 3, HistoryBoundaryKind.user);
+	assert(undo.append);
+	auto marker = parseJSON(undo.marker(undoSessionId));
+	assert(marker["cutUuid"].str == undoSecondUser);
+	assert("lastPrompt" !in marker);
 }
 
 @("Claude append undo uses the assistant row UUID and its actual attachment parent")
