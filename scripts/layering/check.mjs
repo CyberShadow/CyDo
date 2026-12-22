@@ -462,7 +462,7 @@ export function scanSource(path, source) {
   }
   const end = items(start, false);
   if (end < tokens.length) fail(end, "unbalanced }");
-  return { name, path, imports, externalImports, literalImports };
+  return { name, path, tokens, imports, externalImports, literalImports };
 }
 
 function configLines(text) {
@@ -490,6 +490,7 @@ function placeModules(modules, text) {
   const patterns = [];
   const restrictions = [];
   const restrictedSymbols = new Map();
+  const forbiddenIdentifiers = new Set();
   for (const { value, line } of configLines(text)) {
     const header = /^layer ([\w-]+)$/.exec(value);
     if (header) {
@@ -509,6 +510,14 @@ function placeModules(modules, text) {
         for (const symbol of symbols) denied.add(symbol);
         restrictedSymbols.set(target, denied);
       }
+      continue;
+    }
+    const forbidden = /^forbid-identifier\s+(\S+)$/.exec(value);
+    if (forbidden) {
+      if (!identifierSyntax.test(forbidden[1])) {
+        throw new Error("scripts/layering/layers.txt:" + line + ": invalid forbidden identifier");
+      }
+      forbiddenIdentifiers.add(forbidden[1]);
       continue;
     }
     const restriction = /^(restrict|restrict-selective)\s+(\S+(?:\s+\S+)*):\s+(\S+(?:\s+\S+)*)$/.exec(value);
@@ -556,7 +565,7 @@ function placeModules(modules, text) {
       throw new Error("scripts/layering/layers.txt:" + rule.line + ": unmatched pattern " + rule.pattern);
     }
   }
-  return { layers, placement, restrictions, restrictedSymbols };
+  return { layers, placement, restrictions, restrictedSymbols, forbiddenIdentifiers };
 }
 
 function allowedTargets(layer, layers) {
@@ -566,7 +575,7 @@ function allowedTargets(layer, layers) {
 }
 
 export function checkLayering(modules, layersText, allowlistText) {
-  const { layers, placement, restrictions, restrictedSymbols } = placeModules(modules, layersText);
+  const { layers, placement, restrictions, restrictedSymbols, forbiddenIdentifiers } = placeModules(modules, layersText);
   const entries = new Map();
   for (const { value, line } of configLines(allowlistText)) {
     const entry = entrySyntax.exec(value);
@@ -581,7 +590,12 @@ export function checkLayering(modules, layersText, allowlistText) {
   let newViolations = 0;
   let staleEntries = 0;
   const matchedRestrictions = new Set();
-  for (const { name, path, imports, externalImports, literalImports } of modules) {
+  for (const { name, path, tokens, imports, externalImports, literalImports } of modules) {
+    for (const { value, line } of tokens) {
+      if (!forbiddenIdentifiers.has(value)) continue;
+      diagnostics.push(path + ":" + line + ": layering: " + name + " uses forbidden identifier " + value);
+      newViolations++;
+    }
     for (const { target, line, symbols } of [...externalImports, ...literalImports]) {
       const denied = restrictedSymbols.get(target);
       if (!denied || !symbols) continue;

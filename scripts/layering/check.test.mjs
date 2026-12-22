@@ -30,7 +30,8 @@ for (const [description, fragment, containsLiteralImport] of ignored) {
     const literalImports = containsLiteralImport
       ? [{ target: "std.decoy", selective: false, line: 2 }]
       : [];
-    assert.deepEqual(scanSource(workerPath, source), {
+    const { tokens, ...scanned } = scanSource(workerPath, source);
+    assert.deepEqual(scanned, {
       name: "cydo.base.worker",
       path: workerPath,
       imports: [{ target: "cydo.base.real", line: fragment.split("\n").length + 2, kind: "prod" }],
@@ -826,4 +827,13 @@ test("allows safe RPC symbols and only checks their original names", () => {
     "import ae.utils.jsonrpc : parseRequest = JsonRpcRequest, formatBatch;\n" +
     "import ae.net.jsonrpc : Response = JsonRpcResponse;",
   ), []);
+});
+
+test("rejects a forbidden identifier in code and ignores it in comments and strings", () => {
+  const check = (body) => checkLayering([fixture("cydo.base.worker", body)],
+    "layer base\n  worker: cydo.base*\nforbid-identifier serveJson", "").diagnostics;
+  assert.deepEqual(check('// serveJson\nenum a = "serveJson";\nint serveJsonLater;'), []);
+  assert.deepEqual(check("void work() {\n  response.serveJson(1);\n}"), [
+    workerPath + ":3: layering: cydo.base.worker uses forbidden identifier serveJson",
+  ]);
 });

@@ -16,6 +16,7 @@ import cydo.auth : defaultLifetimeSeconds, randomToken, tokenHash;
 import cydo.auth.credential : PasswordCredential, verifyPassword;
 import cydo.auth.rate_limit : LoginRateLimiter;
 import cydo.auth.sessions : SessionStore;
+import cydo.foundation.json : toJson;
 import cydo.protocol : AuthMethod;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.protocol : serverPathPrefix;
@@ -315,7 +316,7 @@ final class AuthGate
 		}
 		if (request.method == "GET")
 		{
-			conn.sendResponse(response.serveJson(sessions.list(epoch, current.get)));
+			conn.sendResponse(response.serveData(toJson(sessions.list(epoch, current.get)), "application/json"));
 			return;
 		}
 		string id;

@@ -74,7 +74,7 @@ final class ControlServer
 					if (base is null)
 					{
 						response.setStatus(HttpStatusCode.Conflict);
-						response.serveJson(ErrorReply(unixSocketError));
+						response.serveData(toJson(ErrorReply(unixSocketError)), "application/json");
 						break;
 					}
 					string next;
@@ -83,20 +83,20 @@ final class ControlServer
 					catch (Exception)
 					{
 						response.setStatus(HttpStatusCode.BadRequest);
-						response.serveJson(ErrorReply("Invalid login link request."));
+						response.serveData(toJson(ErrorReply("Invalid login link request.")), "application/json");
 						break;
 					}
-					response.serveJson(LoginLinkReply(base ~ (auth.enabled
-						? serverPathPrefix ~ "/auth/link?token=" ~ auth.issueLink(next) : next)));
+					response.serveData(toJson(LoginLinkReply(base ~ (auth.enabled
+						? serverPathPrefix ~ "/auth/link?token=" ~ auth.issueLink(next) : next))), "application/json");
 					break;
 				case "POST /control/reload-credentials":
 					try
-						response.serveJson(ReloadReply(auth.enabled,
-							auth.enabled && auth.setCredential(loadCredential())));
+						response.serveData(toJson(ReloadReply(auth.enabled,
+							auth.enabled && auth.setCredential(loadCredential()))), "application/json");
 					catch (Exception e)
 					{
 						response.setStatus(HttpStatusCode.InternalServerError);
-						response.serveJson(ErrorReply(e.msg));
+						response.serveData(toJson(ErrorReply(e.msg)), "application/json");
 					}
 					break;
 				case "POST /control/shutdown":
@@ -110,17 +110,17 @@ final class ControlServer
 					catch (Exception)
 					{
 						response.setStatus(HttpStatusCode.BadRequest);
-						response.serveJson(ErrorReply("Invalid shutdown request."));
+						response.serveData(toJson(ErrorReply("Invalid shutdown request.")), "application/json");
 						break;
 					}
 					response.setStatus(HttpStatusCode.Accepted);
-					response.serveJson(ShutdownReply(shutdown.inProgress));
+					response.serveData(toJson(ShutdownReply(shutdown.inProgress)), "application/json");
 					conn.sendResponse(response);
 					onNextTick(socketManager, shutdownRequest.force ? &shutdown.requestForce : &shutdown.requestGraceful);
 					return;
 				default:
 					response.setStatus(HttpStatusCode.NotFound);
-					response.serveJson(ErrorReply("Unknown control endpoint."));
+					response.serveData(toJson(ErrorReply("Unknown control endpoint.")), "application/json");
 					break;
 			}
 			conn.sendResponse(response);

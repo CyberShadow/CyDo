@@ -104,6 +104,9 @@ layer json
 # Keep ae JSON parsing behind the CyDo wrapper.
 restrict ae.utils.json ae.utils.serialization*: cydo.foundation.json
 
+# HttpResponseEx.serveJson calls ae's serializer. Pass serveData the output of toJson.
+forbid-identifier serveJson
+
 # Bind individual symbols from ae modules that privately import JSON parsing.
 restrict-selective ae.utils.jsonrpc ae.net.jsonrpc* ae.net.http.responseex: cydo.foundation.json
 
