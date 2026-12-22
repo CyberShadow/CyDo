@@ -119,10 +119,12 @@ if (appServer) {
     }
     if (gatingCompaction && !interrupted) {
       beforeInterrupt.push(line);
+      // Codex drops a prompt it has not recorded when an interrupt lands, and
+      // records the carrier only after compaction finishes.
       if (
         frame.method === "item/completed" &&
         frame.params.turnId === carrierTurnId &&
-        frame.params.item.type === "contextCompaction"
+        frame.params.item.type === "userMessage"
       )
         writeFileSync(compactionGate, "ready");
       return;

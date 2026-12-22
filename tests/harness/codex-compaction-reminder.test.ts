@@ -177,7 +177,7 @@ harnessTest(
   "delivers one post-compaction reminder when interrupting its carrier",
   {
     only: ["codex"],
-    because: "interrupts the real Codex carrier while it finishes auto-compaction",
+    because: "interrupts the real Codex carrier before CyDo sees its auto-compaction",
     cydoConfig: () => relayConfig(true),
   },
   reminderScenario(true),
