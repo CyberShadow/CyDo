@@ -3089,28 +3089,17 @@ struct TaskEventEnvelope
 
 alias AskExtraFields = SerializedObject!(immutable(char));
 
-struct AskString
-{
-	string value;
-
-	JSONFragment toJSON() const
-	{
-		// The JSON writer uses null for a D string with no backing storage.
-		return JSONFragment(value.length ? toJson(value) : `""`);
-	}
-}
-
 struct AskOptionData
 {
-	AskString label;
-	@JSONOptional Nullable!AskString description;
+	string label;
+	@JSONOptional Nullable!string description;
 	@JSONOptional AskExtraFields extra;
 }
 
 struct AskQuestionData
 {
-	AskString question;
-	@JSONOptional Nullable!AskString header;
+	string question;
+	@JSONOptional Nullable!string header;
 	AskOptionData[] options;
 	@JSONOptional Nullable!bool multiSelect;
 	@JSONOptional AskExtraFields extra;
@@ -3118,10 +3107,10 @@ struct AskQuestionData
 
 struct AskAnswerData
 {
-	@JSONOptional Nullable!AskString joined;
-	@JSONOptional Nullable!AskString question;
-	@JSONOptional Nullable!(AskString[]) selectedOptions;
-	@JSONOptional Nullable!AskString customText;
+	@JSONOptional Nullable!string joined;
+	@JSONOptional Nullable!string question;
+	@JSONOptional Nullable!(string[]) selectedOptions;
+	@JSONOptional Nullable!string customText;
 	@JSONOptional AskExtraFields extra;
 }
 
@@ -3130,7 +3119,7 @@ struct AskData
 	@JSONOptional Nullable!(AskQuestionData[]) questions;
 	@JSONOptional Nullable!(Nullable!AskAnswerData[]) answers;
 	@WireSemantics("A string comment from a valid structured CyDo answer result. Absent for legacy and native results or when the structured result has no comment.")
-	@JSONOptional Nullable!AskString comment;
+	@JSONOptional Nullable!string comment;
 }
 
 struct Base

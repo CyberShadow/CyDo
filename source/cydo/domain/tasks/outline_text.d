@@ -3,7 +3,6 @@ module cydo.domain.tasks.outline_text;
 import cydo.foundation.system.known_messages : systemMessageLabelWithTid;
 import cydo.foundation.json : JSONFragment, JSONPartial, isOwnedJson, jsonParse;
 import cydo.protocol.user_event : UserEventInput;
-import ae.utils.array : nonNull;
 import std.typecons : Nullable;
 
 package(cydo):
@@ -13,12 +12,8 @@ package(cydo):
 struct TextPrefix
 {
 	enum limit = 512;
-	private string stored;
+	string text;
 	size_t points;
-
-	// toJson writes a null string as null. A `= ""` field initializer is not
-	// enough, as default-initialized structs still get a null string.
-	string text() const { return stored.nonNull; }
 
 	void append(string value)
 	{
@@ -33,7 +28,7 @@ struct TextPrefix
 			points++;
 		}
 		if (end)
-			stored ~= end == value.length ? value : value[0 .. end].idup;
+			text ~= end == value.length ? value : value[0 .. end].idup;
 	}
 }
 

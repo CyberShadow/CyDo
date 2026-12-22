@@ -2,7 +2,7 @@ module cydo.protocol.references;
 
 import cydo.foundation.json : JSONFragment, JsonKind, JsonReader, JsonReaderValue, JsonView, OwnedJSONFragment, isOwnedJson, storable, toJson;
 version (unittest) import cydo.foundation.json : JSONPartial, jsonParse;
-import cydo.protocol : AskData, AskString, AskQuestionData, Base;
+import cydo.protocol : AskData, AskQuestionData, Base;
 import cydo.protocol.ask_user_question : AskTool, askTool, decodeAskAnswers, decodeAskQuestions;
 import ae.utils.aa : HashSet;
 import std.algorithm : canFind, startsWith;
@@ -892,7 +892,7 @@ struct ReferenceIndex
                 {
                     if (!item.questions.isNull && !e.is_error)
                     {
-                        Nullable!AskString comment;
+                        Nullable!string comment;
                         auto answers = decodeAskAnswers(item.ask, item.questions.get,
                             readFragment(e.content), readFragment(e.tool_result), comment);
                         base.ask = OwnedJSONFragment(toJson(AskData(answers: nullable(answers), comment: comment)));

@@ -2686,11 +2686,6 @@ private:
 		td.setLastSessionStatus(translated, ts);
 	}
 
-	private static string jsonString(string content)
-	{
-		return content.length ? toJson(content) : `""`;
-	}
-
 	@JSONPartial private static struct DeltaHead
 	{
 		string type;
@@ -2739,7 +2734,7 @@ private:
 
 	private static string spliceDeltaContent(string event, DeltaContentSpan span, string decoded)
 	{
-		return event[0 .. span.start] ~ jsonString(decoded) ~ event[span.end .. $];
+		return event[0 .. span.start] ~ toJson(decoded) ~ event[span.end .. $];
 	}
 
 	private bool mergeStreamingDelta(ref TaskData td, string itemId, string deltaType, string incoming,
@@ -8597,8 +8592,8 @@ unittest
 		])
 		{
 			task.history.reset(watermark);
-			auto first = prefix ~ HistoryEventPipeline.jsonString(chunks[0]) ~ suffix;
-			auto second = prefix ~ HistoryEventPipeline.jsonString(chunks[1]) ~ suffix;
+			auto first = prefix ~ toJson(chunks[0]) ~ suffix;
+			auto second = prefix ~ toJson(chunks[1]) ~ suffix;
 			pipeline.appendAndBroadcastTaskEvent(1, TranslatedEvent(first, null, AbsTime(123)));
 			pipeline.appendAndBroadcastTaskEvent(1, TranslatedEvent(second, null, AbsTime(456)));
 			auto stored = parseRawTaskEnvelope(task.history.lastEventContents());

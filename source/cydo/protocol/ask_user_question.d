@@ -2,7 +2,7 @@ module cydo.protocol.ask_user_question;
 
 import cydo.foundation.json : JSONFragment, jsonParse;
 import cydo.foundation.json : SerializedObject;
-import cydo.protocol : AskAnswerData, AskOptionData, AskQuestionData, AskString;
+import cydo.protocol : AskAnswerData, AskOptionData, AskQuestionData;
 import std.algorithm : countUntil, startsWith;
 import std.utf : byCodeUnit;
 import std.typecons : Nullable, nullable;
@@ -46,9 +46,9 @@ private string asString(Value value)
     return value.type == Value.Type.string_ ? value.deserializeTo!string() : null;
 }
 
-private Nullable!AskString optionalString(Value value)
+private Nullable!string optionalString(Value value)
 {
-    return value.type == Value.Type.string_ ? nullable(AskString(asString(value))) : Nullable!AskString.init;
+    return value.type == Value.Type.string_ ? nullable(asString(value)) : Nullable!string.init;
 }
 
 private Value extraFields(Value value, string[] consumed)
@@ -79,7 +79,7 @@ Nullable!(AskQuestionData[]) decodeAskQuestions(JSONFragment input)
             auto label = field(entry, "label");
             if (label.type != Value.Type.string_) return typeof(return).init;
             auto description = optionalString(field(entry, "description"));
-            decodedOptions ~= AskOptionData(AskString(asString(label)), description,
+            decodedOptions ~= AskOptionData(asString(label), description,
                 extraFields(entry, description.isNull ? ["label"] : ["label", "description"]));
         }
         auto multi = field(value, "multiSelect");
@@ -89,7 +89,7 @@ Nullable!(AskQuestionData[]) decodeAskQuestions(JSONFragment input)
         auto consumed = ["question", "options"];
         if (!header.isNull) consumed ~= "header";
         if (!multiSelect.isNull) consumed ~= "multiSelect";
-        questions ~= AskQuestionData(AskString(asString(question)), header, decodedOptions, multiSelect,
+        questions ~= AskQuestionData(asString(question), header, decodedOptions, multiSelect,
             extraFields(value, consumed));
     }
     return nullable(questions);
@@ -108,12 +108,12 @@ private string[string] legacyAnswers(const(AskQuestionData)[] questions, string 
     string[string] answers;
     foreach (question; questions)
     {
-        auto marker = "\"" ~ question.question.value ~ "\"=\"";
+        auto marker = "\"" ~ question.question ~ "\"=\"";
         auto start = countUntil(body.byCodeUnit, marker.byCodeUnit);
         if (start < 0) continue;
         auto valueStart = start + marker.length;
         auto end = legacyValueEnd(body, valueStart);
-        if (end >= 0) answers[question.question.value] = body[valueStart .. end];
+        if (end >= 0) answers[question.question] = body[valueStart .. end];
     }
     if (answers.length) return answers;
 
@@ -157,7 +157,7 @@ private string resultText(Value content)
 }
 
 Nullable!AskAnswerData[] decodeAskAnswers(AskTool tool, const(AskQuestionData)[] questions,
-    JSONFragment content, JSONFragment toolResult, out Nullable!AskString comment)
+    JSONFragment content, JSONFragment toolResult, out Nullable!string comment)
 {
     Nullable!AskAnswerData[] answers;
     if (tool == AskTool.native)
@@ -167,9 +167,9 @@ Nullable!AskAnswerData[] decodeAskAnswers(AskTool tool, const(AskQuestionData)[]
         if (nativeAnswers.type != Value.Type.object) return answers;
         foreach (question; questions)
         {
-            auto answer = field(nativeAnswers, question.question.value);
+            auto answer = field(nativeAnswers, question.question);
             answers ~= answer.type == Value.Type.string_
-                ? nullable(AskAnswerData(joined: nullable(AskString(asString(answer))))) : Nullable!AskAnswerData.init;
+                ? nullable(AskAnswerData(joined: nullable(asString(answer)))) : Nullable!AskAnswerData.init;
         }
         return answers;
     }
@@ -181,8 +181,8 @@ Nullable!AskAnswerData[] decodeAskAnswers(AskTool tool, const(AskQuestionData)[]
         auto legacy = legacyAnswers(questions, text[prefix.length .. $]);
         foreach (question; questions)
         {
-            auto joined = question.question.value in legacy;
-            answers ~= joined ? nullable(AskAnswerData(joined: nullable(AskString(*joined)))) : Nullable!AskAnswerData.init;
+            auto joined = question.question in legacy;
+            answers ~= joined ? nullable(AskAnswerData(joined: nullable(*joined))) : Nullable!AskAnswerData.init;
         }
         return answers;
     }
@@ -201,19 +201,19 @@ Nullable!AskAnswerData[] decodeAskAnswers(AskTool tool, const(AskQuestionData)[]
         auto question = field(value, "question");
         auto options = field(value, "selectedOptions");
         auto custom = field(value, "customText");
-        if (question.type != Value.Type.string_ || asString(question) != questions[i].question.value
+        if (question.type != Value.Type.string_ || asString(question) != questions[i].question
             || options.type != Value.Type.array
             || ("customText" in value && custom.type != Value.Type.string_))
             return null;
 
-        AskString[] selected;
+        string[] selected;
         foreach (j; 0 .. options.length)
         {
             auto option = options[j];
             if (option.type != Value.Type.string_) return null;
-            selected ~= AskString(asString(option));
+            selected ~= asString(option);
         }
-        answers ~= nullable(AskAnswerData(question: nullable(AskString(asString(question))),
+        answers ~= nullable(AskAnswerData(question: nullable(asString(question)),
             selectedOptions: nullable(selected), customText: optionalString(custom),
             extra: extraFields(value, ["question", "selectedOptions", "customText"])));
     }

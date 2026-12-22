@@ -17,7 +17,7 @@ import cydo.protocol;
 
 template tsTypeName(T)
 {
-	static if (is(Unqual!T == string) || is(T == AskString))
+	static if (is(Unqual!T == string))
 		enum tsTypeName = "string";
 	else static if (is(T == bool))
 		enum tsTypeName = "boolean";
@@ -261,7 +261,7 @@ template collectDependencies(Structs...)
 {
 	template needsStruct(T)
 	{
-		enum needsStruct = !is(T == TaskPromptPreview) && !is(T == AskString)
+		enum needsStruct = !is(T == TaskPromptPreview)
 			&& !is(T == AskExtraFields) && staticIndexOf!(T, Structs) < 0
 			&& dependencyFilter!Structs.matches!T;
 	}
@@ -316,7 +316,7 @@ alias EmittedEnums = AliasSeq!(Filter!(isDependencyEnum, allProtocolEnums),
 
 alias NonWireProtocolDecls = AliasSeq!(
 	TSType, WireSemantics, ProtocolRules, CatalogBase, Description, TranslatedEventHead, TranslatedEvent, Base,
-	TaskPromptOutcome, WorkspaceRouteSegment, AskString, AskExtraFields,
+	TaskPromptOutcome, WorkspaceRouteSegment, AskExtraFields,
 	PermissionAllow, PermissionDeny, QuestionResult, AnswerResult, BatchResultEnvelope);
 
 private template protocolDeclsCovered(Decls...)
