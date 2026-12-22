@@ -36,8 +36,7 @@ test("first message renders as collapsed system-user-message with entry point la
     .first();
   await expect(userMsg).toBeVisible();
 
-  const headerText = await userMsg.locator(".system-user-header").innerText();
-  expect(headerText.trim().length).toBeGreaterThan(0);
+  await expect(userMsg.locator(".system-user-header")).toHaveText(/\S/);
 
   const body = userMsg.locator(".system-user-body, .user-text");
   await expect(body.first()).toContainText(messageText);
@@ -78,8 +77,7 @@ test("system-user-message persists after agent confirms the message", { tag: "@n
     .first();
   await expect(userMsg).toBeVisible();
 
-  const headerText = await userMsg.locator(".system-user-header").innerText();
-  expect(headerText.trim().length).toBeGreaterThan(0);
+  await expect(userMsg.locator(".system-user-header")).toHaveText(/\S/);
 
   const body = userMsg.locator(".system-user-body, .user-text");
   await expect(body.first()).toContainText(messageText);

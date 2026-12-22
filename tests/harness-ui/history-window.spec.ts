@@ -70,7 +70,7 @@ test(
     const replies = page.locator('[data-testid="assistant-text"]').filter({
       hasText: /window-turn-/,
     });
-    const anchorText = await replies.first().innerText();
+    const anchorText = (await replies.first().textContent())!.trim();
     const anchor = assistantText(page, anchorText);
     await expect(anchor).toBeInViewport();
     const before = await replies.count();

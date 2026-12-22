@@ -83,7 +83,7 @@ codex(
       await completion.getByRole("button", { name: "Raw", exact: true }).click();
       await expect(async () => {
         const raw = JSON.parse(
-          await completion.locator("pre").first().innerText(),
+          (await completion.locator("pre").first().textContent())!,
         );
         expect(raw).toMatchObject({
           method: "turn/completed",

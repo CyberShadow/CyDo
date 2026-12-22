@@ -86,7 +86,7 @@ async function openUndoMenuForUserMessage(
     .not.toBe("pending");
   if ((await commandError.count()) > 0)
     throw new Error(
-      `Unexpected undo command error: ${await commandError.innerText()}`,
+      `Unexpected undo command error: ${await commandError.textContent()}`,
     );
 }
 
@@ -597,8 +597,7 @@ test(
     // Only interrupt-undo-two, the probe, and the interrupted prompt are
     // active user turns, so the correct rollback count is three.
     const secondUndoCount = page.locator(".undo-menu-count:visible");
-    await expect(secondUndoCount).toContainText("whole turns will be removed.");
-    const secondUndoPreview = await secondUndoCount.innerText();
+    await expect(secondUndoCount).toHaveText("3 whole turns will be removed.");
     await chooseUndo(page, "Undo conversation");
 
     await expect(activeUsers).toHaveCount(1);
@@ -618,18 +617,8 @@ test(
     ]);
 
     await sendMessage(page, retainedContextProbe);
-    const contextProbe = assistantText(
-      page,
-      /context-check-(?:passed|failed)/,
-    ).last();
-    await expect(contextProbe).toBeVisible();
-    expect({
-      secondUndoPreview,
-      retainedContext: await contextProbe.innerText(),
-    }).toEqual({
-      secondUndoPreview: "3 whole turns will be removed.",
-      retainedContext: "context-check-passed",
-    });
+    const probes = assistantText(page, /context-check-(?:passed|failed)/);
+    await expect(probes).toHaveText(["context-check-passed"]);
   },
 );
 
@@ -719,14 +708,8 @@ test(
     await expectReturnedPrompts(page, ['Please reply with "dup-marker"']);
     const probeMarker = Buffer.from("dup-first").toString("base64");
     await sendMessage(page, `check context contains ${probeMarker}`);
-    await expect(
-      assistantText(page, /context-check-(?:passed|failed)/).last(),
-    ).toBeVisible();
-    expect(
-      await assistantText(page, /context-check-(?:passed|failed)/)
-        .last()
-        .innerText(),
-    ).toBe("context-check-passed");
+    const probes = assistantText(page, /context-check-(?:passed|failed)/);
+    await expect(probes).toHaveText(["context-check-passed"]);
   },
 );
 
@@ -779,25 +762,15 @@ test(
 
     const sleepProbe = Buffer.from("run command sleep 5").toString("base64");
     await sendMessage(page, `check context contains ${sleepProbe}`);
-    await expect(
-      assistantText(page, /context-check-(?:passed|failed)/).last(),
-    ).toBeVisible();
-    expect(
-      await assistantText(page, /context-check-(?:passed|failed)/)
-        .last()
-        .innerText(),
-    ).toBe("context-check-passed");
+    const probes = assistantText(page, /context-check-(?:passed|failed)/);
+    await expect(probes).toHaveText(["context-check-passed"]);
 
     const steerProbe = Buffer.from("steer-marker").toString("base64");
     await sendMessage(page, `check context contains ${steerProbe}`);
-    await expect(
-      assistantText(page, /context-check-(?:passed|failed)/).last(),
-    ).toBeVisible();
-    expect(
-      await assistantText(page, /context-check-(?:passed|failed)/)
-        .last()
-        .innerText(),
-    ).toBe("context-check-passed");
+    await expect(probes).toHaveText([
+      "context-check-passed",
+      "context-check-passed",
+    ]);
 
     await sendMessage(page, 'Please reply with "steer-final"');
     await expect(assistantText(page, "steer-final")).toBeVisible();

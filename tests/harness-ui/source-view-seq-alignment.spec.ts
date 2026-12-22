@@ -72,7 +72,9 @@ test("source view abstract/raw events stay aligned across multi-turn streaming",
   // and verify consistency.
   for (let i = 0; i < eventCount; i++) {
     const header = eventHeaders.nth(i);
-    const abstractType = await header.locator(".source-event-type").innerText();
+    const abstractType = (await header
+      .locator(".source-event-type")
+      .textContent())!;
 
     // Expand the event
     await header.click();
@@ -93,7 +95,7 @@ test("source view abstract/raw events stay aligned across multi-turn streaming",
       const rawBlock = eventBody.locator(".code-pre-wrap").first();
       await expect(rawBlock).toBeVisible();
 
-      const rawText = await rawBlock.locator("pre").innerText();
+      const rawText = (await rawBlock.locator("pre").textContent())!;
 
       let rawObj: Record<string, unknown>;
       try {

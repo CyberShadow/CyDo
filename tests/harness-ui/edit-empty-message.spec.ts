@@ -82,7 +82,7 @@ test(
       .poll(
         async () => {
           if (await historyReplacementError.isVisible()) {
-            return historyReplacementError.innerText();
+            return historyReplacementError.textContent();
           }
           const pageError = replacementErrors.at(reloadErrorStart);
           if (pageError) return pageError;

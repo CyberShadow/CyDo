@@ -423,8 +423,7 @@ test("semantic shell: rg structured output keeps per-line prefixes and independe
   await expect(prefixes.first()).toBeVisible({ timeout });
   const count = await prefixes.count();
   expect(count).toBeGreaterThanOrEqual(2);
-  const first = (await prefixes.first().innerText()).trim();
-  expect(first).toMatch(/^\d+:/);
+  await expect(prefixes.first()).toHaveText(/^\s*\d+:/);
 });
 
 test("semantic shell: unsupported rg fallback stays raw", async ({

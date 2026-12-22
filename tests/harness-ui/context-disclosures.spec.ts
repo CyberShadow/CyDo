@@ -567,7 +567,7 @@ test(
       );
       await expect(setup).toHaveClass(/context-disclosure-setup/, { timeout });
       const before = await disclosureSnapshot(page);
-      const setupSummary = await setup.locator("summary").innerText();
+      const setupSummary = (await setup.locator("summary").textContent())!;
 
       await sendMessage(page, undonePrompt);
       await expect(lastAssistantText(page, undone)).toBeVisible({ timeout });

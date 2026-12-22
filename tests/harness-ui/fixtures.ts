@@ -383,7 +383,7 @@ export async function expectNoUnknownAgentData(page: Page) {
   const collect = async (label: string, selector: string, hasText?: RegExp) => {
     const nodes = page.locator(selector, hasText ? { hasText } : {});
     const texts = new Set(
-      (await nodes.allInnerTexts()).map((text) =>
+      (await nodes.allTextContents()).map((text) =>
         text.replace(/\s+/g, " ").trim().slice(0, 400),
       ),
     );

@@ -130,7 +130,7 @@ async function expectWaitingAfterSteering(
     await source.locator(".source-event-header").click();
     await source.getByRole("button", { name: "Raw", exact: true }).click();
     await expect(async () => {
-      const raw = JSON.parse(await source.locator("pre").innerText());
+      const raw = JSON.parse((await source.locator("pre").textContent())!);
       expect(raw).toMatchObject([
         {
           jsonrpc: "2.0",

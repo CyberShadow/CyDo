@@ -1045,10 +1045,8 @@ codexProfileTest(
     const childDiagnostics = page.locator(
       "[style*='display: contents'] .diagnostic-message.diagnostic-error",
     );
-    await expect
-      .poll(() => childDiagnostics.allInnerTexts())
-      .toHaveLength(1);
-    const childDiagText = await childDiagnostics.first().innerText();
+    await expect(childDiagnostics).toHaveCount(1);
+    const childDiagText = await childDiagnostics.first().textContent();
     expect(childDiagText).toContain("Failed to load session history");
     // Deterministic, not a race: the fork-materialization callback writes
     // the child's agentSessionId to the fork-time thread ID before the child
@@ -1100,7 +1098,7 @@ codexProfileTest(
       "[style*='display: contents'] .diagnostic-message.diagnostic-error",
     );
     await expect(parentDiagnostics).toHaveCount(1);
-    const parentDiagText = await parentDiagnostics.first().innerText();
+    const parentDiagText = await parentDiagnostics.first().textContent();
     expect(parentDiagText).toContain("Failed to load session history");
     expect(parentDiagText).toContain(parentSessionId);
     expect(parentDiagText).toContain(profileBackend.profileC);
@@ -1131,7 +1129,7 @@ codexProfileTest(
     await expect(childDiagnosticsAfterReload).toHaveCount(1);
     const childDiagTextAfterReload = await childDiagnosticsAfterReload
       .first()
-      .innerText();
+      .textContent();
     expect(childDiagTextAfterReload).toContain(
       "Failed to load session history",
     );

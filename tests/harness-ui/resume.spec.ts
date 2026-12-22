@@ -112,7 +112,7 @@ delayedSubmissionTest(
     await expect(submitted).toHaveCount(1);
     await expect(composer).toHaveValue("");
     const expectTranscriptOrder = async () => {
-      const text = await transcript.innerText();
+      const text = (await transcript.textContent())!;
       const carrierIndex = text.indexOf("original steer turn completed");
       const followUpIndex = text.indexOf(followUp);
       const replyIndex = text.indexOf("manual steer retry reached model");

@@ -337,7 +337,7 @@ test("Idle waiting row shows its event in View source", async ({
     await entry.getByText("cydo/task_waiting", { exact: true }).click();
     await entry.getByRole("button", { name: "Abstract" }).click();
     await expect
-      .poll(async () => JSON.parse(await entry.locator("pre").innerText()))
+      .poll(async () => JSON.parse((await entry.locator("pre").textContent())!))
       .toEqual(event);
   } finally {
     writeFileSync(releasePath, "");

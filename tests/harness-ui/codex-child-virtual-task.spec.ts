@@ -84,8 +84,8 @@ v2(
       await expect(child.locator(".fork-btn")).toHaveCount(0);
       await expect(async () => {
         const [noticeTitle, sidebarTitle] = await Promise.all([
-          ownerLink.locator(".task-link-title").innerText(),
-          ownerRow.locator(".sidebar-label").innerText(),
+          ownerLink.locator(".task-link-title").textContent(),
+          ownerRow.locator(".sidebar-label").textContent(),
         ]);
         expect(noticeTitle).toBe(sidebarTitle);
       }).toPass({ timeout });

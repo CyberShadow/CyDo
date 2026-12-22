@@ -613,7 +613,7 @@ profiledTest(
       ".diagnostic-message.diagnostic-error:visible",
     );
     await expect(diagnostics).toHaveCount(1);
-    const diagText = await diagnostics.first().innerText();
+    const diagText = await diagnostics.first().textContent();
     expect(diagText).toContain("Failed to load session history");
     expect(diagText).toContain(sessionId);
     expect(diagText).toContain(profileBackend.profileC);

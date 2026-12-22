@@ -123,8 +123,7 @@ test(
       has: page.locator(".tool-name", { hasText: "Task" }),
     });
     await expect(taskTool).toContainText(toolError);
-    const taskText = await taskTool.innerText();
-    expect(taskText).not.toContain("0: T");
+    await expect(taskTool).not.toContainText("0: T");
 
     const invalidTaskOutput = await waitForTaskOutput(
       currentTaskTid(page),

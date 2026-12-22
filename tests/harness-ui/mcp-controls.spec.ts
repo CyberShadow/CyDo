@@ -114,7 +114,7 @@ test(
     await expect(fixture.getByText("Connected", { exact: true })).toBeVisible();
 
     const checked = mcp.getByText(/^Live · checked /);
-    const previous = await checked.innerText();
+    const previous = await checked.textContent();
     // The label displays time only to the second.
     const displayedSecond = await page.evaluate(() =>
       Math.floor(Date.now() / 1000),
@@ -133,7 +133,7 @@ test(
       ).toBe(true);
     }).toPass();
     await expect(async () => {
-      expect(await checked.innerText()).not.toBe(previous);
+      expect(await checked.textContent()).not.toBe(previous);
     }).toPass();
   },
 );

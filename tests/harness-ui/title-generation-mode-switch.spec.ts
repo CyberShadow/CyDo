@@ -61,7 +61,7 @@ test(
     const outcome = await Promise.race([
       generatedTitle.waitFor({ state: "visible", timeout }).then(async () => ({
         kind: "title",
-        text: await generatedTitle.innerText(),
+        text: await generatedTitle.textContent(),
       })),
       titleFailureEvent.then((text) => ({
         kind: "failure",
