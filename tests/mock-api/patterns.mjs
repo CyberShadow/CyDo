@@ -48,6 +48,11 @@ export const stallBeforeHeaders = "stall session before response headers";
 // question). Tests use it to hold a resumed turn open while they observe it.
 export const stallOnFollowupMarker = "stall-on-followup";
 
+// The mock fails the test on an error result from a CyDo tool. A prompt
+// containing `expectToolErrorMarker` allows such results during its turn, for
+// tests that provoke a refusal on purpose.
+export const expectToolErrorMarker = "expect-tool-error";
+
 const copilotDatetime = /^<current_datetime>[^<]*<\/current_datetime>\n\n/;
 const taskFraming =
   /\[SYSTEM: (?:(?:Task prompt|Session start|Mode switch|Handoff)(?:: [^\]\n]+)?)\]\n\n([\s\S]*)\n{2,}\[\/SYSTEM\]/;

@@ -29,7 +29,7 @@ harnessTest(
       await gate.waitForStart(client);
       await client.waitForTurnIdle(parent, (task) => task.status === "waiting");
 
-      client.sendMessage(parent, prompt);
+      client.sendMessage(parent, `expect-tool-error\n${prompt}`);
       const refused = await client.waitFor(
         "Task refuses while the native job is running",
         () => client.toolBlocks(parent, "cydo:Task")[0]?.result,

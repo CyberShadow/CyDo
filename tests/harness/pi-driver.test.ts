@@ -726,7 +726,7 @@ harnessTest(
     const beforeAnswer = client.frames.length;
     const answerCorrelation = client.sendMessage(
       parent,
-      `call answer ${qid} late-answer-after-stop`,
+      `call answer ${qid} late-answer-after-stop expect-tool-error`,
     );
     await client.waitFor("terminal cleanup cancels the child's question", () =>
       client
@@ -739,7 +739,7 @@ harnessTest(
     );
     await client.waitForTurnIdle(parent);
     expectLiveSequence(client, parent, beforeAnswer, client.frames.length, [
-      `user start: call answer ${qid} late-answer-after-stop`,
+      `user start: call answer ${qid} late-answer-after-stop expect-tool-error`,
       "assistant: Done.",
       "turn stop",
       "result: completed",

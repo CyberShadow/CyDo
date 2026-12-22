@@ -19,6 +19,7 @@ import {
   holdHistoryResume,
   holdResponseUntilFile,
   stallOnFollowupMarker,
+  expectToolErrorMarker,
   waitForBackgroundCommandsRelease,
 } from "./patterns.mjs";
 import { monitorEventLoop } from "./loop-monitor.mjs";
@@ -65,6 +66,8 @@ function splitResponsesFunctionName(name) {
 
 // SSE helpers
 function sseEvent(res, event, data) {
+  if (data.content_block?.type === "tool_use")
+    checkAnthropicTool(res, data.content_block.name);
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
@@ -363,6 +366,14 @@ function streamRefusalResponse(res, text, model) {
 
 function isOpencodeRequest(res) {
   return opencodeServer !== undefined && res.socket?.server === opencodeServer;
+}
+
+// Claude Code accepts some tool names it does not declare, such as `Task` for
+// `Agent` and deferred tools, so only CyDo tools are checked on its listener.
+function checkAnthropicTool(res, name) {
+  const request = res.anthropicTools;
+  if ((request.strict || name.startsWith("mcp__cydo__")) && !request.names.includes(name))
+    throw new Error(`Anthropic mock emitted undeclared tool ${name}. Declared tools: ${JSON.stringify(request.names)}`);
 }
 
 function anthropicTool(res, name, input) {
@@ -1898,6 +1909,41 @@ function hasToolResult(messages) {
   return false;
 }
 
+function newAnthropicToolResults(messages) {
+  const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
+  const results = messages.slice(lastAssistant + 1)
+    .filter((message) => message.role === "user" && Array.isArray(message.content))
+    .flatMap((message) => message.content.filter((block) => block.type === "tool_result"));
+  if (!results.length) return [];
+
+  const calls = new Map(messages.slice(0, lastAssistant + 1)
+    .filter((message) => message.role === "assistant" && Array.isArray(message.content))
+    .flatMap((message) => message.content)
+    .filter((block) => block.type === "tool_use")
+    .map((block) => [block.id, block]));
+  return results.map((result) => ({ result, call: calls.get(result.tool_use_id) }));
+}
+
+function parseToolResultJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+}
+
+// A result with an `incoming_event` comes from a call that worked: its error
+// describes a killed child or an unanswered question.
+function carriesIncomingEvent(content, openCode) {
+  const text = Array.isArray(content)
+    ? content.filter((part) => part.type === "text").map((part) => part.text).join("")
+    : content;
+  let payload = parseToolResultJson(text);
+  if (openCode && typeof payload?.error?.message === "string")
+    payload = parseToolResultJson(payload.error.message);
+  return payload !== null && typeof payload === "object" && Object.hasOwn(payload, "incoming_event");
+}
+
 function pendingUserTextBlocks(messages) {
   return messages
     .slice(messages.findLastIndex((message) => message.role === "assistant") + 1)
@@ -2091,6 +2137,30 @@ function handleMessages(req, res) {
     }
     const requestedModel = parsed.model || "unknown";
     const isToolResult = hasToolResult(messages);
+    const openCode = isOpencodeRequest(res);
+    const listener = openCode ? "opencode" : piServer && res.socket?.server === piServer ? "pi" : "default";
+    const names = (parsed.tools ?? []).map((tool) => tool.name);
+    res.anthropicTools = { names, strict: listener !== "default" };
+
+    const results = newAnthropicToolResults(messages);
+    for (const { result, call } of results) {
+      const body = JSON.stringify(result.content);
+      log(`[messages:${listener}] tool_result name=${call?.name ?? "unknown"} id=${result.tool_use_id} is_error=${result.is_error ?? false} body=${body?.slice(0, 2000)}`);
+    }
+    // Requests with user text are resumed or interrupted turns, where an aborted
+    // call is normal. Native tools are not checked: many tests cause non-zero
+    // shell exits and permission denials on purpose.
+    if (isToolResult) {
+      const prompt = messages.findLast((message) =>
+        message.role === "user" && userPromptText(message.content) !== undefined);
+      if (!userPromptText(prompt?.content)?.includes(expectToolErrorMarker)) {
+        for (const { result, call } of results) {
+          if (result.is_error === true && call?.name.startsWith("mcp__cydo__") &&
+              !carriesIncomingEvent(result.content, openCode))
+            throw new Error(`Anthropic mock received error for ${call.name}. Input: ${JSON.stringify(call.input)}. Result: ${JSON.stringify(result.content)}. Declared tools: ${JSON.stringify(names)}`);
+        }
+      }
+    }
     const images = lastUserImages(messages);
     if (images.length) {
       log(`image content detected`);

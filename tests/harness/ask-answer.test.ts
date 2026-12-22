@@ -688,7 +688,7 @@ harnessTest(
   async ({ client, agentType }) => {
     const parent = await client.createTask(
       agentType,
-      "call task invalid_type reproduce the bug",
+      "call task invalid_type reproduce the bug expect-tool-error",
     );
     const { match } = await waitForItem(client, parent, "cydo:Task", {
       status: "error",
@@ -1374,7 +1374,7 @@ harnessTest(
   async ({ client, agentType }) => {
     const parent = await client.createTask(
       agentType,
-      "call task test_handoff_with_children handoff while child asks",
+      "call task test_handoff_with_children handoff while child asks expect-tool-error",
     );
     const child = await client.waitFor(
       "child",
