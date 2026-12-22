@@ -118,7 +118,7 @@ import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, renderResolvedEnv
 version (unittest) import cydo.workflow.tools.backend : RecordingEnricher, awaitTestMailboxEvent, makeTestWorkflowToolsBackend;
 import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
-import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
+import cydo.runtime.launch.sandbox : resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : copyTaskTypeDefinition, DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
@@ -2876,7 +2876,7 @@ unittest
 	runner.host_.catalogChanged = (int) {};
 	app.taskSessionRunner = runner;
 	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
-	scope (exit) runner.cleanupTaskLaunch(task);
+	scope (exit) task.releaseLaunch();
 
 	void writeOverrides(string id, TaskOverrides overrides)
 	{

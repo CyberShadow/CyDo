@@ -18,7 +18,7 @@ import cydo.foundation.platform.process : EnvironmentEntry, ProcessSpec;
 import cydo.runtime.config : PathMode;
 import cydo.runtime.launch.control_directory : prepareControlDirectory;
 version (linux) import cydo.runtime.launch.sandbox_materialization : createGitConfigOverlay, createGroupTempFile,
-	createPasswdTempFile, cleanup, emptyFilePath, globalGitConfigSources;
+	createPasswdTempFile, emptyFilePath, globalGitConfigSources;
 import cydo.runtime.launch.environment : effectiveChildEnvValue,
 	isolatedChildHomeBaseline, resolveNativeHistoryProfile, effectiveNativeProfileHome;
 import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxMount, PlannedSandboxSymlink,
@@ -26,7 +26,7 @@ import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxMount, Plan
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath;
 version (linux) import cydo.runtime.launch.sandbox_resolver : planMounts;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule,
-	NativeProfileSupportGrant, NativeProfileSupportRequirement, NativeProfileSupportScope, LinuxLaunchRecipe, ProcessLaunch, ResolvedSandbox;
+	NativeProfileSupportGrant, NativeProfileSupportRequirement, NativeProfileSupportScope, LinuxLaunchRecipe, LaunchArtifacts, LaunchLease, ProcessLaunch, ResolvedSandbox;
 
 /// Look up an env value from the prepared launch environment, falling back to
 /// the backend process environment when the sandbox did not override it.
@@ -71,20 +71,25 @@ string[] executableMountPaths(string executablePath)
 }
 
 /// Prepare command resources before handing the launch to a process owner.
-ProcessLaunch prepareCommandLaunch(ref ResolvedSandbox sandbox, string workDir,
+LaunchLease prepareCommandLaunch(ref ResolvedSandbox sandbox, string workDir,
 	lazy string prefixTempDir = tempDir())
 {
 	ProcessLaunch launch;
 	launch.core = childSpec(sandbox, workDir);
-	launch.recipe = prepareLinuxRecipe(sandbox, prefixTempDir);
+	auto scratch = launch.ownArtifacts();
+	scope (exit) scratch.release();
+	launch.recipe = prepareLinuxRecipe(sandbox, launch.artifacts, prefixTempDir);
 	launch.prepared = true;
-	return launch;
+	return launch.hold();
 }
 
 version (linux) version (unittest)
-string[] buildCommandPrefix(ref ResolvedSandbox sandbox, string workDir)
+string[] buildCommandPrefix(LaunchArtifacts artifacts, ref ResolvedSandbox sandbox, string workDir)
 {
-	auto launch = prepareCommandLaunch(sandbox, workDir);
+	ProcessLaunch launch;
+	launch.core = childSpec(sandbox, workDir);
+	launch.recipe = prepareLinuxRecipe(sandbox, artifacts);
+	launch.prepared = true;
 	return renderCommand(launch, launch.core).argv;
 }
 
@@ -153,11 +158,11 @@ private ProcessSpec childSpec(ref ResolvedSandbox sandbox, string workDir)
 	return spec;
 }
 
-LinuxLaunchRecipe prepareLinuxRecipe(ref ResolvedSandbox sandbox,
+LinuxLaunchRecipe prepareLinuxRecipe(ref ResolvedSandbox sandbox, LaunchArtifacts artifacts,
 	lazy string prefixTempDir = tempDir())
 {
 	version (linux)
-		return materializeLinuxRecipe(sandbox, resolveNixCurrentSystem(), prefixTempDir);
+		return materializeLinuxRecipe(sandbox, artifacts, resolveNixCurrentSystem(), prefixTempDir);
 	else
 	{
 		assert(!sandbox.useBwrap);
@@ -166,22 +171,13 @@ LinuxLaunchRecipe prepareLinuxRecipe(ref ResolvedSandbox sandbox,
 }
 
 version (linux)
-private LinuxLaunchRecipe materializeLinuxRecipe(ref ResolvedSandbox sandbox,
+private LinuxLaunchRecipe materializeLinuxRecipe(ref ResolvedSandbox sandbox, LaunchArtifacts artifacts,
 	string currentSystem, lazy string prefixTempDir = tempDir())
 {
 	LinuxLaunchRecipe recipe;
 	recipe.scopeArgs = buildScopePrefix(sandbox);
 	if (!sandbox.useBwrap)
 		return recipe;
-
-	auto originalTemps = sandbox.tempFiles;
-	scope (failure)
-	{
-		ResolvedSandbox prefixTemps;
-		prefixTemps.tempFiles = sandbox.tempFiles[originalTemps.length .. $];
-		cleanup(prefixTemps);
-		sandbox.tempFiles = originalTemps;
-	}
 
 	string[] args;
 
@@ -312,7 +308,7 @@ private LinuxLaunchRecipe materializeLinuxRecipe(ref ResolvedSandbox sandbox,
 		auto passwdTmp = createPasswdTempFile(sandbox.accountDir, prefixTempDir);
 		if (passwdTmp.length > 0)
 		{
-			sandbox.tempFiles ~= passwdTmp;
+			artifacts.adopt(passwdTmp);
 			args ~= ["--ro-bind", passwdTmp, "/etc/passwd"];
 		}
 
@@ -320,13 +316,13 @@ private LinuxLaunchRecipe materializeLinuxRecipe(ref ResolvedSandbox sandbox,
 		auto groupTmp = createGroupTempFile(sandbox.accountDir, prefixTempDir);
 		if (groupTmp.length > 0)
 		{
-			sandbox.tempFiles ~= groupTmp;
+			artifacts.adopt(groupTmp);
 			args ~= ["--ro-bind", groupTmp, "/etc/group"];
 		}
 
 		gitOverlay = createGitConfigOverlay(sandbox.runtimeBase, plan.visibleDefaultReadPaths,
 			sandbox.gitName, sandbox.gitEmail);
-		sandbox.tempFiles ~= gitOverlay;
+		artifacts.adopt(gitOverlay);
 		args ~= ["--ro-bind", gitOverlay, gitOverlay];
 
 		foreach_reverse (entry; plan.mounts)
@@ -381,11 +377,11 @@ string[] renderWrapper(const ref LinuxLaunchRecipe recipe, ref const ProcessSpec
 }
 
 version (linux) version (unittest)
-private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
+private string[] buildSandboxPrefix(LaunchArtifacts artifacts, ref ResolvedSandbox sandbox, string workDir,
 	string currentSystem, lazy string prefixTempDir = tempDir())
 {
 	auto core = childSpec(sandbox, workDir);
-	auto recipe = materializeLinuxRecipe(sandbox, currentSystem, prefixTempDir);
+	auto recipe = materializeLinuxRecipe(sandbox, artifacts, currentSystem, prefixTempDir);
 	return renderSandbox(recipe, core);
 }
 
@@ -435,7 +431,7 @@ ProcessSpec renderCommand(ref ProcessLaunch launch, ProcessSpec child, bool scop
 }
 
 /// Materialize a reusable process launch from a resolved sandbox and cwd.
-ProcessLaunch prepareProcessLaunch(ResolvedSandbox sandbox,
+LaunchLease prepareProcessLaunch(ResolvedSandbox sandbox,
 	const ref NativeHistoryRule rule, const ref NativeHistoryProfile profile,
 	string workDir, string executable = "", string prefixTempDir = null)
 {
@@ -449,17 +445,15 @@ ProcessLaunch prepareProcessLaunch(ResolvedSandbox sandbox,
 
 private:
 
-ProcessLaunch materializeProcessLaunch(ResolvedSandbox sandbox,
+LaunchLease materializeProcessLaunch(ResolvedSandbox sandbox,
 	const ref NativeHistoryRule rule, const ref NativeHistoryProfile profile,
 	string workDir, string executable, string prefixTempDir)
 {
 	ProcessLaunch launch;
 	launch.preProfileSandbox = sandbox;
 	launch.preProfileSandbox.env = sandbox.env.dup;
-	launch.preProfileSandbox.tempFiles = sandbox.tempFiles.dup;
 	launch.sandbox = launch.preProfileSandbox;
 	launch.sandbox.env = launch.preProfileSandbox.env.dup;
-	launch.sandbox.tempFiles = launch.preProfileSandbox.tempFiles.dup;
 	launch.nativeHistoryRule = NativeHistoryRule(rule.driver, rule.profileEnvName,
 		rule.homeRelativeDefault, rule.homeSupportRequirements.dup);
 	launch.nativeHistoryProfile = profile;
@@ -470,10 +464,12 @@ ProcessLaunch materializeProcessLaunch(ResolvedSandbox sandbox,
 	launch.core = childSpec(launch.sandbox, workDir);
 	version (Windows) launch.executablePath = resolveExecutablePath(executable, launch.core);
 	else launch.executablePath = resolveExecutablePath(executable, launch.sandbox.env);
-	launch.recipe = prepareLinuxRecipe(launch.sandbox,
+	auto scratch = launch.ownArtifacts();
+	scope (exit) scratch.release();
+	launch.recipe = prepareLinuxRecipe(launch.sandbox, launch.artifacts,
 		prefixTempDir.length ? prefixTempDir : tempDir());
 	launch.prepared = true;
-	return launch;
+	return launch.hold();
 }
 
 void materializeNativeHistoryProfile(ref ResolvedSandbox sandbox,
@@ -669,8 +665,11 @@ unittest
 {
 	ResolvedSandbox sandbox;
 	auto initArgv = expectedLinuxSandboxInitArgv();
-	assert(buildCommandPrefix(sandbox, "") == initArgv);
-	assert(buildCommandPrefix(sandbox, "/tmp/task with spaces")
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	assert(buildCommandPrefix(prefixOwner.artifacts, sandbox, "") == initArgv);
+	assert(buildCommandPrefix(prefixOwner.artifacts, sandbox, "/tmp/task with spaces")
 		== ["env", "-C", "/tmp/task with spaces"] ~ initArgv);
 }
 
@@ -682,7 +681,10 @@ unittest
 	sandbox.isolate_environment = true;
 	sandbox.env["HOME"] = "/tmp/agent home";
 
-	assert(buildCommandPrefix(sandbox, "/tmp/task with spaces") == [
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	assert(buildCommandPrefix(prefixOwner.artifacts, sandbox, "/tmp/task with spaces") == [
 		"env", "-i", "-C", "/tmp/task with spaces",
 		"HOME=/tmp/backend home", "NIX_PATH=nixpkgs=/tmp/nixpkgs", "HOME=/tmp/agent home",
 	] ~ expectedLinuxSandboxInitArgv());
@@ -705,7 +707,10 @@ unittest
 	sandbox.runtimeBase = RuntimeDirBase(scratch.path, "cydo");
 	sandbox.env["TOKEN"] = "value with spaces=and equals";
 
-	assert(buildCommandPrefix(sandbox, "/tmp/task with spaces") == [
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	assert(buildCommandPrefix(prefixOwner.artifacts, sandbox, "/tmp/task with spaces") == [
 		bwrap, "--unshare-ipc", "--unshare-pid", "--as-pid-1", "--unshare-uts", "--unshare-cgroup",
 		"--share-net", "--die-with-parent", "--dev-bind", "/", "/",
 		"--tmpfs", control, "--remount-ro", control,
@@ -730,14 +735,18 @@ unittest
 	auto rule = rendererTestNativeHistoryRule();
 	auto profile = rendererTestNativeHistoryProfile(sandbox, rule, profileRoot);
 
-	auto launch = prepareProcessLaunch(sandbox, rule, profile, "/tmp/cydo-launch");
+	auto originalEnv = sandbox.env.dup;
+	auto originalPaths = sandbox.paths.snapshot;
+	auto launchLease = prepareProcessLaunch(sandbox, rule, profile, "/tmp/cydo-launch");
+	scope (exit) launchLease.release();
+	auto launch = launchLease.launch;
 	assert(launch.workDir == "/tmp/cydo-launch");
 	assert(launch.cmdPrefix[0 .. 3] == ["env", "-C", "/tmp/cydo-launch"]);
 	assert(launch.cmdPrefix.canFind("CYDO_TEST_TOKEN=value"));
 	assert(launch.cmdPrefix.canFind("CYDO_TEST_NATIVE_HISTORY_ROOT=" ~ profileRoot));
 
-	// Preparing a launch should not mutate the caller's sandbox state.
-	assert(sandbox.tempFiles.length == 0);
+	assert(sandbox.env == originalEnv && sandbox.paths.snapshot == originalPaths);
+	assert(launch.artifacts.files.length == 0);
 }
 
 unittest
@@ -789,11 +798,9 @@ unittest
 		assert(profile.root == expectedRoot);
 		assert(profile.rootFromEnv == (configuredRoot !is null));
 
-		auto launch = prepareProcessLaunch(sandbox, rule, profile, "");
-		scope (exit)
-			foreach (tempFile; launch.sandbox.tempFiles)
-				if (exists(tempFile))
-					remove(tempFile);
+		auto launchLease = prepareProcessLaunch(sandbox, rule, profile, "");
+		scope (exit) launchLease.release();
+		auto launch = launchLease.launch;
 		assert(launch.nativeHistoryProfile == profile);
 		assert(exists(expectedRoot));
 		assert(launch.preProfileSandbox.paths.exact(expectedRoot).isNull);
@@ -922,6 +929,10 @@ unittest // Clean up prefix and overlay files when writing the overlay fails.
 	mkdirRecurse(childHome);
 	write(fakeBwrap, "");
 	write(retainedTemp, "retained");
+	ProcessLaunch sibling;
+	auto siblingLease = sibling.ownArtifacts();
+	scope (exit) siblingLease.release();
+	sibling.artifacts.adopt(retainedTemp);
 
 	auto gitEnv = rendererTestGitEnv(hostHome);
 	auto env = ScopedEnv(["USER": "cydo-u5"]);
@@ -934,7 +945,6 @@ unittest // Clean up prefix and overlay files when writing the overlay fails.
 	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
 	sandbox.env["HOME"] = childHome;
 	sandbox.env["CODEX_HOME"] = profileRoot;
-	sandbox.tempFiles = [retainedTemp];
 	sandbox.gitName = replicate("a", 8192);
 	auto rule = NativeHistoryRule(AgentDriver.codex, "CODEX_HOME", ".codex", null);
 	auto profile = resolveNativeHistoryProfile(sandbox, rule);
@@ -975,7 +985,7 @@ unittest // Clean up prefix and overlay files when writing the overlay fails.
 		error.msg);
 	assert(prefixWatch.pendingBytes() > 0, "Prefix materialization never created a passwd file");
 	assert(overlayWatch.pendingBytes() > 0, "Prefix materialization never created a Git config overlay");
-	assert(exists(retainedTemp));
+	assert(exists(retainedTemp) && sibling.artifacts.files == [retainedTemp]);
 	foreach (entry; dirEntries(prefixTempDir, SpanMode.shallow))
 		assert(false, "failed prefix materialization leaked temp file: " ~ entry.name);
 	foreach (entry; dirEntries(runtime, SpanMode.shallow))
@@ -1009,7 +1019,9 @@ unittest
 	ResolvedSandbox sandbox;
 	sandbox.env["HOME"] = firstHome;
 	auto sourceProfile = resolveNativeHistoryProfile(sandbox, rule);
-	auto source = prepareProcessLaunch(sandbox, rule, sourceProfile, "");
+	auto sourceLease = prepareProcessLaunch(sandbox, rule, sourceProfile, "");
+	scope (exit) sourceLease.release();
+	auto source = sourceLease.launch;
 	auto oldStateFile = buildPath(firstHome, ".claude.json");
 	auto oldDataDir = buildPath(firstHome, ".local", "share", "claude");
 	assert(source.preProfileSandbox.paths.exact(sourceProfile.root).isNull);
@@ -1080,8 +1092,10 @@ unittest
 	auto rule = rendererTestNativeHistoryRule();
 	auto profile = rendererTestNativeHistoryProfile(sandbox, rule,
 		buildPath(root, "profile"));
-	auto source = prepareProcessLaunch(sandbox, rule, profile, "");
-	scope (exit) cleanup(source.sandbox);
+	auto sourceLease = prepareProcessLaunch(sandbox, rule, profile, "");
+	scope (exit) sourceLease.release();
+	auto source = sourceLease.launch;
+
 	auto sourcePrefix = source.cmdPrefix;
 	auto configuredPaths = [logicalHostMount, logicalSecondHostMount];
 	auto sourceMounts = plannedMountSubsequence(sourcePrefix, configuredPaths);
@@ -1127,7 +1141,10 @@ unittest
 		= sourcePrefix[firstMountStart .. firstMountStart + 3];
 	assert(plannedMountSubsequence(swappedFirstPrefix, configuredPaths) != sourceMounts);
 
-	auto repeatedSourcePrefix = buildCommandPrefix(source.sandbox, source.workDir);
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	auto repeatedSourcePrefix = buildCommandPrefix(prefixOwner.artifacts, source.sandbox, source.workDir);
 	assert(plannedMountSubsequence(repeatedSourcePrefix, configuredPaths) == sourceMounts);
 }
 
@@ -1177,10 +1194,11 @@ unittest
 		SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, "renderer test",
 			"task directory"));
 
-	auto args = buildCommandPrefix(sandbox, "");
-	scope(exit)
-		foreach (tempFile; sandbox.tempFiles)
-			remove(tempFile);
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	auto args = buildCommandPrefix(prefixOwner.artifacts, sandbox, "");
+
 	assert(args.canFind(["--ro-bind", wsRoot, wsRoot]));
 	assert(args.canFind(["--bind", projectDir, projectDir]));
 	assert(args.canFind(["--bind", taskDir, taskDir]));
@@ -1221,7 +1239,9 @@ unittest
 			rmdirRecurse(profileRoot);
 	auto rule = rendererTestNativeHistoryRule();
 	auto profile = rendererTestNativeHistoryProfile(sandbox, rule, profileRoot);
-	auto launch = prepareProcessLaunch(sandbox, rule, profile, "", "cydo-test-exec");
+	auto launchLease = prepareProcessLaunch(sandbox, rule, profile, "", "cydo-test-exec");
+	scope (exit) launchLease.release();
+	auto launch = launchLease.launch;
 	assert(launch.executablePath == binPath);
 	assert(executableMountPaths(binPath).canFind(binDir));
 }
@@ -1269,8 +1289,11 @@ private void checkTaskTmpdirRoundTrip(bool isolated, string[] command, string[] 
 		"renderer task TMPDIR fixture", "command");
 	foreach (executable; executables)
 		registerTestExecutable(sandbox, executable, origin);
-	auto prefix = buildCommandPrefix(sandbox, "");
-	scope (exit) cleanup(sandbox);
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	auto prefix = buildCommandPrefix(prefixOwner.artifacts, sandbox, "");
+
 	auto result = execute(prefix ~ command);
 	assert(result.status == 0, result.output);
 	assert(result.output == "from-host\n");
@@ -1366,12 +1389,11 @@ unittest
 	sandbox.paths.set(emptyFilePath_, PathMode.empty_file, origin);
 	auto logicalBefore = sandbox.paths.snapshot;
 
-	auto args = buildCommandPrefix(sandbox, "");
-	auto repeatedArgs = buildCommandPrefix(sandbox, "");
-	scope (exit)
-		foreach (tempFile; sandbox.tempFiles)
-			if (exists(tempFile))
-				remove(tempFile);
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	auto args = buildCommandPrefix(prefixOwner.artifacts, sandbox, "");
+	auto repeatedArgs = buildCommandPrefix(prefixOwner.artifacts, sandbox, "");
 	assert(args.canFind(["--ro-bind", roPath, roPath]));
 	assert(args.canFind(["--bind", rwPath, rwPath]));
 	assert(args.canFind(["--bind", alwaysRwPath, alwaysRwPath]));
@@ -1434,33 +1456,37 @@ unittest
 	required.runtimeBase = RuntimeDirBase(requiredRuntime.path, "cydo");
 	required.paths.requireReadVisible("/nix/store", requirementOrigin);
 	assert(!required.paths.exact("/nix").isNull);
-	auto requiredArgs = buildSandboxPrefix(required, "", "");
+	auto withoutNixRuntime = TestDir("rt");
+	auto nixOsRuntime = TestDir("rt");
+	auto configuredRuntime = TestDir("rt");
+	auto isolatedRuntime = TestDir("rt");
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	auto requiredArgs = buildSandboxPrefix(prefixOwner.artifacts, required, "", "");
 	assert(rendererSequenceCount(requiredArgs, nixMount) == 1);
 
-	auto withoutNixRuntime = TestDir("rt");
 	ResolvedSandbox withoutNix;
 	withoutNix.bwrapCandidates = [fakeBwrap];
 	withoutNix.isolate_filesystem = true;
 	withoutNix.runtimeBase = RuntimeDirBase(withoutNixRuntime.path, "cydo");
-	auto withoutNixArgs = buildSandboxPrefix(withoutNix, "", "");
+	auto withoutNixArgs = buildSandboxPrefix(prefixOwner.artifacts, withoutNix, "", "");
 	assert(rendererSequenceCount(withoutNixArgs, nixMount) == 0);
 
-	auto nixOsRuntime = TestDir("rt");
 	ResolvedSandbox nixOs;
 	nixOs.bwrapCandidates = [fakeBwrap];
 	nixOs.isolate_filesystem = true;
 	nixOs.runtimeBase = RuntimeDirBase(nixOsRuntime.path, "cydo");
-	auto nixOsArgs = buildSandboxPrefix(nixOs, "", "/run/current-system");
+	auto nixOsArgs = buildSandboxPrefix(prefixOwner.artifacts, nixOs, "", "/run/current-system");
 	assert(rendererSequenceCount(nixOsArgs, nixMount) == 1);
 
-	auto configuredRuntime = TestDir("rt");
 	ResolvedSandbox configured;
 	configured.bwrapCandidates = [fakeBwrap];
 	configured.isolate_filesystem = true;
 	configured.runtimeBase = RuntimeDirBase(configuredRuntime.path, "cydo");
 	configured.paths.set("/nix", PathMode.ro, configOrigin);
 	configured.paths.requireReadVisible("/nix/store", requirementOrigin);
-	auto configuredArgs = buildSandboxPrefix(configured, "", "");
+	auto configuredArgs = buildSandboxPrefix(prefixOwner.artifacts, configured, "", "");
 	assert(rendererSequenceCount(configuredArgs, nixMount) == 1);
 
 	assert(withoutNixArgs[$ - 1] == "--");
@@ -1469,7 +1495,6 @@ unittest
 	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {};
 	auto isolated = resolveSandbox(SandboxConfig.init, SandboxConfig.init,
 		SandboxConfig.init, agent, "");
-	auto isolatedRuntime = TestDir("rt");
 	isolated.runtimeBase = RuntimeDirBase(isolatedRuntime.path, "cydo");
 	isolated.bwrapCandidates = [fakeBwrap];
 	import std.conv : to;
@@ -1477,7 +1502,7 @@ unittest
 
 	auto initStanza = ["--", cydoBinaryPath, "sandbox-init", "--open-file-limit",
 		inheritedOpenFileSoftLimit().to!string, "--"];
-	auto isolatedArgs = buildCommandPrefix(isolated, "");
+	auto isolatedArgs = buildCommandPrefix(prefixOwner.artifacts, isolated, "");
 	assert(isolatedArgs.canFind(["--unshare-pid", "--as-pid-1"]));
 	assert(isolatedArgs[$ - initStanza.length .. $] == initStanza);
 	assert(isolatedArgs.canFind(["--ro-bind", cydoBinaryDir(), cydoBinaryDir()]));
@@ -1489,15 +1514,11 @@ unittest
 	auto fsOnly = resolveSandbox(fsConfig, SandboxConfig.init, SandboxConfig.init, agent, "");
 	fsOnly.runtimeBase = isolated.runtimeBase;
 	fsOnly.bwrapCandidates = isolated.bwrapCandidates;
-	auto fsArgs = buildCommandPrefix(fsOnly, "");
+	auto fsArgs = buildCommandPrefix(prefixOwner.artifacts, fsOnly, "");
 	assert(!fsArgs.canFind("--unshare-pid"));
 	assert(fsArgs[$ - initStanza.length .. $] == initStanza);
 	assert(fsArgs.canFind(["--ro-bind", cydoBinaryDir(), cydoBinaryDir()]));
 
-	foreach (sandbox; [required, withoutNix, nixOs, configured, isolated, fsOnly])
-		foreach (tempFile; sandbox.tempFiles)
-			if (exists(tempFile))
-				remove(tempFile);
 }
 
 unittest
@@ -1535,12 +1556,12 @@ unittest
 	auto physicalDir = realPath(targetDir);
 	assert(sandbox.paths.exact(physicalDir).get.requirement.get.access == PathAccess.ro);
 	sandbox.bwrapCandidates = [bwrap];
-	auto args = buildSandboxPrefix(sandbox, "", "");
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	auto args = buildSandboxPrefix(prefixOwner.artifacts, sandbox, "", "");
 	assert(rendererSequenceCount(args, ["--ro-bind", physicalDir, physicalDir]) == 1);
 
-	foreach (tempFile; sandbox.tempFiles)
-		if (exists(tempFile))
-			remove(tempFile);
 }
 
 unittest
@@ -1596,11 +1617,10 @@ unittest
 			sandbox.paths.set(cider, PathMode.always_rw, origin);
 		}
 
-		auto args = buildCommandPrefix(sandbox, "");
-		scope (exit)
-			foreach (tempFile; sandbox.tempFiles)
-				if (exists(tempFile))
-					remove(tempFile);
+		ProcessLaunch prefixOwner;
+		auto prefixLease = prefixOwner.ownArtifacts();
+		scope (exit) prefixLease.release();
+		auto args = buildCommandPrefix(prefixOwner.artifacts, sandbox, "");
 		auto parentIndex = sequenceIndex(args, ["--tmpfs", parent]);
 		auto alphaIndex = sequenceIndex(args, ["--ro-bind", alpha, alpha]);
 		auto bravoIndex = sequenceIndex(args, ["--bind", bravo, bravo]);
@@ -1619,7 +1639,10 @@ unittest // Env and direct launches execute the rendered sandbox-init stanza.
 
 	auto gitEnv = rendererTestGitEnv();
 	ResolvedSandbox sandbox;
-	auto direct = buildCommandPrefix(sandbox, "");
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	auto direct = buildCommandPrefix(prefixOwner.artifacts, sandbox, "");
 	import std.conv : to;
 	import cydo.foundation.process : inheritedOpenFileSoftLimit;
 
@@ -1627,7 +1650,7 @@ unittest // Env and direct launches execute the rendered sandbox-init stanza.
 		inheritedOpenFileSoftLimit().to!string, "--"]);
 
 	sandbox.env["CYDO_TEST_MARK"] = "value";
-	auto env = buildCommandPrefix(sandbox, "");
+	auto env = buildCommandPrefix(prefixOwner.artifacts, sandbox, "");
 	assert(env == ["env", "CYDO_TEST_MARK=value"] ~ direct);
 
 	foreach (prefix; [direct, env])
@@ -1668,22 +1691,27 @@ unittest // Scope wrapping preserves the sandbox command and survives launch clo
 	bwrapSandbox.bwrapCandidates = [bwrap];
 	bwrapSandbox.isolate_processes = true;
 	bwrapSandbox.runtimeBase = RuntimeDirBase(bwrapSandboxRuntime.path, "cydo");
-	auto bwrapPrefix = buildCommandPrefix(bwrapSandbox, bin);
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	auto bwrapPrefix = buildCommandPrefix(prefixOwner.artifacts, bwrapSandbox, bin);
 	assert(bwrapPrefix[0] == bwrap);
 	bwrapSandbox.agentScope = agentScope;
-	assert(buildCommandPrefix(bwrapSandbox, bin) == scopePart ~ bwrapPrefix);
+	assert(buildCommandPrefix(prefixOwner.artifacts, bwrapSandbox, bin) == scopePart ~ bwrapPrefix);
 
 	ResolvedSandbox envSandbox;
 	envSandbox.isolate_environment = true;
 	auto rule = rendererTestNativeHistoryRule();
 	auto profile = rendererTestNativeHistoryProfile(envSandbox, rule, buildPath(bin, "profile"));
-	auto envPrefix = buildCommandPrefix(envSandbox, bin);
+	auto envPrefix = buildCommandPrefix(prefixOwner.artifacts, envSandbox, bin);
 	assert(envPrefix[0 .. 4] == ["env", "-i", "-C", bin]);
 	envSandbox.agentScope = agentScope;
-	assert(buildCommandPrefix(envSandbox, bin) == scopePart ~ envPrefix);
+	assert(buildCommandPrefix(prefixOwner.artifacts, envSandbox, bin) == scopePart ~ envPrefix);
 
-	auto launch = prepareProcessLaunch(envSandbox, rule, profile, bin);
-	scope (exit) cleanup(launch.sandbox);
+	auto launchLease = prepareProcessLaunch(envSandbox, rule, profile, bin);
+	scope (exit) launchLease.release();
+	auto launch = launchLease.launch;
+
 	assert(launch.sandboxPrefix == envPrefix);
 	assert(launch.cmdPrefix == scopePart ~ launch.sandboxPrefix);
 	import std.conv : to;
@@ -1696,7 +1724,7 @@ unittest // Scope wrapping preserves the sandbox command and survives launch clo
 		`cydo@a\x2db.service`: `cydo@a\\x2db.service`])
 	{
 		envSandbox.agentScope = AgentScope(limits, AgentScopeHost(slice, unit));
-		auto args = buildCommandPrefix(envSandbox, bin);
+		auto args = buildCommandPrefix(prefixOwner.artifacts, envSandbox, bin);
 		assert(args.canFind("--property=BindsTo=" ~ propertyValue));
 		assert(args.canFind("--property=StopPropagatedFrom=" ~ propertyValue));
 		assert(args.canFind("--property=Before=" ~ propertyValue));
@@ -1706,9 +1734,9 @@ unittest // Scope wrapping preserves the sandbox command and survives launch clo
 	bwrapSandbox.isolate_filesystem = true;
 	bwrapSandbox.gitName = "Scope test";
 	bwrapSandbox.gitEmail = "scope@example.invalid";
-	scope (exit) cleanup(bwrapSandbox);
-	auto error = collectException(buildCommandPrefix(bwrapSandbox, bin));
-	assert(bwrapSandbox.tempFiles.length == 0);
+
+	auto error = collectException(buildCommandPrefix(prefixOwner.artifacts, bwrapSandbox, bin));
+	assert(prefixOwner.artifacts.files.length == 0);
 	assert(error !is null);
 	assert(error.msg.canFind("systemd-run") && error.msg.canFind("memory limits"), error.msg);
 }
@@ -1731,10 +1759,12 @@ unittest // Replace an explicit global config only after rendering all sandbox e
 	sandbox.runtimeBase = RuntimeDirBase(scratch.path, "cydo");
 	sandbox.isolate_filesystem = true;
 	sandbox.env = ["GIT_CONFIG_GLOBAL": custom, "CYDO_TEST_GIT_CONFIG": "value"];
-	scope (exit) cleanup(sandbox);
-	auto args = buildSandboxPrefix(sandbox, "", "");
-	assert(sandbox.tempFiles.length == 1);
-	auto overlay = sandbox.tempFiles[0];
+
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	auto args = buildSandboxPrefix(prefixOwner.artifacts, sandbox, "", "");
+	assert(prefixOwner.artifacts.files.length == 1);
+	auto overlay = prefixOwner.artifacts.files[0];
 	assert(dirName(overlay) == runtimeDir(sandbox.runtimeBase));
 	assert(exists(overlay));
 	assert(args.canFind(["--ro-bind", overlay, overlay]));
@@ -1743,18 +1773,21 @@ unittest // Replace an explicit global config only after rendering all sandbox e
 	assert(args[0 .. $ - 4].canFind(["--setenv", "CYDO_TEST_GIT_CONFIG", "value"]));
 	assert(args[$ - 4 .. $] == ["--setenv", "GIT_CONFIG_GLOBAL", overlay, "--"]);
 
-	cleanup(sandbox);
+	prefixLease.release();
 	assert(!exists(overlay));
 
 	ResolvedSandbox unrestricted;
 	unrestricted.bwrapCandidates = sandbox.bwrapCandidates;
 	unrestricted.runtimeBase = sandbox.runtimeBase;
 	unrestricted.isolate_processes = true;
-	auto unrestrictedArgs = buildSandboxPrefix(unrestricted, "", "");
+	ProcessLaunch unrestrictedOwner;
+	auto unrestrictedLease = unrestrictedOwner.ownArtifacts();
+	scope (exit) unrestrictedLease.release();
+	auto unrestrictedArgs = buildSandboxPrefix(unrestrictedOwner.artifacts, unrestricted, "", "");
 	assert(unrestrictedArgs.canFind(["--dev-bind", "/", "/"]));
 	assert(!unrestrictedArgs.canFind(["--setenv", "GIT_CONFIG_GLOBAL"]));
 	assert(!unrestrictedArgs.canFind("--ro-bind"));
-	assert(unrestricted.tempFiles.length == 0);
+	assert(unrestrictedOwner.artifacts.files.length == 0);
 }
 
 unittest // Mount present default global configs at their original paths and skip missing files.
@@ -1805,8 +1838,11 @@ unittest // Mount present default global configs at their original paths and ski
 		sandbox.isolate_filesystem = true;
 		sandbox.isolate_environment = true;
 		sandbox.env["HOME"] = home;
-		scope (exit) cleanup(sandbox);
-		auto args = buildSandboxPrefix(sandbox, "", "");
+
+		ProcessLaunch prefixOwner;
+		auto prefixLease = prefixOwner.ownArtifacts();
+		scope (exit) prefixLease.release();
+		auto args = buildSandboxPrefix(prefixOwner.artifacts, sandbox, "", "");
 		assert(args.canFind(["--ro-bind", homeConfig, homeConfig]));
 		if (present)
 			assert(args.canFind(["--ro-bind", xdgConfig, xdgConfig]));
@@ -1892,10 +1928,13 @@ unittest // Real Git resolves symlinked global configs and reads the overlay thr
 		registerTestExecutable(sandbox, cydoBinaryPath, origin);
 		registerTestExecutable(sandbox, shell, origin);
 		registerTestExecutable(sandbox, git, origin);
-		scope (exit) cleanup(sandbox);
-		auto args = buildCommandPrefix(sandbox, "/tmp");
-		assert(sandbox.tempFiles.length == 1);
-		auto overlay = sandbox.tempFiles[0];
+
+		ProcessLaunch prefixOwner;
+		auto prefixLease = prefixOwner.ownArtifacts();
+		scope (exit) prefixLease.release();
+		auto args = buildCommandPrefix(prefixOwner.artifacts, sandbox, "/tmp");
+		assert(prefixOwner.artifacts.files.length == 1);
+		auto overlay = prefixOwner.artifacts.files[0];
 		assert(dirName(overlay) == buildPath(realPath(physicalRuntime), "cydo"), overlay);
 		assert(args.canFind(["--ro-bind", overlay, overlay]));
 		assert(args.canFind(["--setenv", "GIT_CONFIG_GLOBAL", overlay]));
@@ -1984,9 +2023,12 @@ unittest // Real bwrap keeps Git config and hooks read-only while Git writes suc
 	registerTestExecutable(sandbox, cydoBinaryPath, origin);
 	registerTestExecutable(sandbox, shell, origin);
 	registerTestExecutable(sandbox, git, origin);
-	scope (exit) cleanup(sandbox);
 
-	auto args = buildCommandPrefix(sandbox, worktree);
+
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	auto args = buildCommandPrefix(prefixOwner.artifacts, sandbox, worktree);
 	auto result = execute(args ~ [shell, "-exc", `
 		git=$1
 		"$git" config core.bare true && exit 1
@@ -2048,8 +2090,11 @@ unittest // An empty_dir can contain child binds while its own filesystem is rea
 	registerTestExecutable(sandbox, shell, origin);
 	foreach (tool; tools)
 		registerTestExecutable(sandbox, tool, origin);
-	auto args = buildCommandPrefix(sandbox, "");
-	scope (exit) cleanup(sandbox);
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	auto args = buildCommandPrefix(prefixOwner.artifacts, sandbox, "");
+
 	auto result = execute(args ~ [shell, "-ec",
 		`test "$("$2" -A "$1" | "$3")" = "$(printf 'child\nlinked')" &&
 		test "$("$4" "$1/linked")" = child &&
@@ -2108,7 +2153,10 @@ unittest // Bubblewrap hides the control socket even when its parent is mounted.
 	unrestricted.runtimeBase = runtimeBase;
 	unrestricted.isolate_processes = true;
 	unrestricted.bwrapCandidates = candidates;
-	auto unrestrictedArgs = buildSandboxPrefix(unrestricted, "", resolveNixCurrentSystem());
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	auto unrestrictedArgs = buildSandboxPrefix(prefixOwner.artifacts, unrestricted, "", resolveNixCurrentSystem());
 	assert(unrestrictedArgs.canFind(["--dev-bind", "/", "/"]));
 	assert(unrestrictedArgs.canFind(["--tmpfs", control]));
 	assert(unrestrictedArgs.canFind(["--remount-ro", control]));
@@ -2123,7 +2171,7 @@ unittest // Bubblewrap hides the control socket even when its parent is mounted.
 	invalid.paths.require(privateFile, PathAccess.ro,
 		SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, privateFile, "invalid control bind"));
 	invalid.bwrapCandidates = candidates;
-	auto rejected = collectException(buildSandboxPrefix(invalid, "", resolveNixCurrentSystem()));
+	auto rejected = collectException(buildSandboxPrefix(prefixOwner.artifacts, invalid, "", resolveNixCurrentSystem()));
 	assert(rejected !is null && rejected.msg == "Cannot bind a path inside the CyDo control directory: " ~ privateFile);
 
 	foreach (profile; [
@@ -2168,8 +2216,8 @@ unittest // Bubblewrap hides the control socket even when its parent is mounted.
 				sandbox.paths.require(agentMcp, PathAccess.ro, origin);
 		}
 		sandbox.bwrapCandidates = candidates;
-		auto args = buildCommandPrefix(sandbox, "");
-		scope (exit) cleanup(sandbox);
+		auto args = buildCommandPrefix(prefixOwner.artifacts, sandbox, "");
+
 		assert(args.canFind(["--tmpfs", mask]) == masked, profile[0]);
 		assert(args.canFind(["--remount-ro", mask]) == masked, profile[0]);
 		if (sharedTmp)
@@ -2339,28 +2387,31 @@ unittest // Re-rendering Git config binds uses the current environment and leave
 	sandbox.paths.set(first, PathMode.empty_file,
 		SandboxPathOrigin(SandboxPathOriginKind.globalConfig, "test", first));
 	auto before = sandbox.paths.snapshot;
-	scope (exit) cleanup(sandbox);
+
 
 	auto assertFirstMasked = (string[] args) {
 		assert(args.canFind(["--ro-bind", emptyFilePath(sandbox.runtimeBase), first]));
 		assert(!args.canFind(["--ro-bind", first, first]));
 		assert(sandbox.paths.snapshot == before);
 	};
-	auto args = buildSandboxPrefix(sandbox, "", "");
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	auto args = buildSandboxPrefix(prefixOwner.artifacts, sandbox, "", "");
 	assertFirstMasked(args);
-	assert(!readText(sandbox.tempFiles[$ - 1]).canFind(first));
+	assert(!readText(prefixOwner.artifacts.files[$ - 1]).canFind(first));
 
 	sandbox.env["GIT_CONFIG_GLOBAL"] = second;
-	args = buildSandboxPrefix(sandbox, "", "");
+	args = buildSandboxPrefix(prefixOwner.artifacts, sandbox, "", "");
 	assertFirstMasked(args);
 	assert(args.canFind(["--ro-bind", second, second]));
-	assert(readText(sandbox.tempFiles[$ - 1]).canFind(second));
+	assert(readText(prefixOwner.artifacts.files[$ - 1]).canFind(second));
 
 	remove(second);
-	args = buildSandboxPrefix(sandbox, "", "");
+	args = buildSandboxPrefix(prefixOwner.artifacts, sandbox, "", "");
 	assertFirstMasked(args);
 	assert(!args.canFind(["--ro-bind", second, second]));
-	assert(!readText(sandbox.tempFiles[$ - 1]).canFind(second));
+	assert(!readText(prefixOwner.artifacts.files[$ - 1]).canFind(second));
 	foreach (message; logger.messages)
 		assert(!message.canFind("skipping non-existent path"), message);
 }
@@ -2416,8 +2467,11 @@ unittest // Real Git respects writable targets, unreadable sources and masks.
 
 		registerTestExecutable(sandbox, cydoBinaryPath, origin);
 		registerTestExecutable(sandbox, git, origin);
-		scope (exit) cleanup(sandbox);
-		auto args = buildCommandPrefix(sandbox, "/tmp");
+
+		ProcessLaunch prefixOwner;
+		auto prefixLease = prefixOwner.ownArtifacts();
+		scope (exit) prefixLease.release();
+		auto args = buildCommandPrefix(prefixOwner.artifacts, sandbox, "/tmp");
 		if (scenario == "writable")
 			assert(args.canFind(["--bind", target, target]));
 		auto result = execute(args ~ [git, "var", "GIT_AUTHOR_IDENT"]);
@@ -2443,7 +2497,10 @@ unittest // Selective device mounts render inside the synthetic /dev.
 	auto deviceBind = ["--dev-bind", device, device];
 
 	sandbox.isolate_filesystem = true;
-	auto isolatedArgs = buildSandboxPrefix(sandbox, "", "");
+	ProcessLaunch prefixOwner;
+	auto prefixLease = prefixOwner.ownArtifacts();
+	scope (exit) prefixLease.release();
+	auto isolatedArgs = buildSandboxPrefix(prefixOwner.artifacts, sandbox, "", "");
 	assert(rendererSequenceCount(isolatedArgs, deviceBind) == 1);
 	assert(rendererSequenceIndex(isolatedArgs, ["--dev", "/dev"])
 		< rendererSequenceIndex(isolatedArgs, deviceBind));
@@ -2451,7 +2508,7 @@ unittest // Selective device mounts render inside the synthetic /dev.
 
 	sandbox.isolate_filesystem = false;
 	sandbox.isolate_processes = true;
-	auto sharedArgs = buildSandboxPrefix(sandbox, "", "");
+	auto sharedArgs = buildSandboxPrefix(prefixOwner.artifacts, sandbox, "", "");
 	assert(sharedArgs.canFind(["--dev-bind", "/", "/"]));
 	assert(!sharedArgs.canFind(device));
 }
@@ -2577,7 +2634,10 @@ unittest
 
 	withRaisedTestOpenFileLimit((ulong inherited, ulong raised) {
 		ResolvedSandbox sandbox;
-		assert(buildCommandPrefix(sandbox, "") ==
+		ProcessLaunch prefixOwner;
+		auto prefixLease = prefixOwner.ownArtifacts();
+		scope (exit) prefixLease.release();
+		assert(buildCommandPrefix(prefixOwner.artifacts, sandbox, "") ==
 			[cydoBinaryPath, "sandbox-init", "--open-file-limit", inherited.to!string, "--"]);
 	});
 }

@@ -22,7 +22,7 @@ import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, PermissionPromptPayload;
 import cydo.protocol : AskUserQuestionDraftAnswer, Base, ConditionCheck, ContentBlock, DraftImage, DraftImageList, OutboxEntry, OutboxItemState, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, McpStatusSnapshot, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
-import cydo.runtime.launch.types : ProcessLaunch;
+import cydo.runtime.launch.types : ProcessLaunch, LaunchLease;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : UserConsumption, EventFacts, EventKind, ReferenceIndex;
 import cydo.protocol.user_event : UserEventInput, replayedMeta;
@@ -3262,14 +3262,32 @@ struct TaskData
 	auto startTurnAssignment() { return mutateTurns!"startAssignment"(); }
 	version (unittest) auto closeTurnForTest() { return mutateTurns!"closeTurnForTest"(); }
 
-	void installLaunch(ProcessLaunch launch)
+	void installLaunch(LaunchLease lease)
 	{
-		launch_ = launch;
+		assert(launchLease_ is null);
+		launchLease_ = lease;
+		launch_ = lease.launch;
 		catalogChanged();
 	}
 
 	ProcessLaunch copyLaunch() { return launch_; }
-	void clearLaunch() { installLaunch(ProcessLaunch.init); }
+
+	void releaseLaunch()
+	{
+		if (launchLease_ !is null)
+		{
+			launchLease_.release();
+			launchLease_ = null;
+		}
+		launch_ = ProcessLaunch.init;
+		catalogChanged();
+	}
+
+	version (unittest) void installLaunch(ProcessLaunch launch)
+	{
+		launch_ = launch;
+		catalogChanged();
+	}
 
 
 	this(int tid, string workspace, string projectPath, bool catalogPending = false)
@@ -3494,6 +3512,7 @@ struct TaskData
 	private size_t nativeSendTraceCount;
 	private AppServerAcceptedSubmission[string] appServerAcceptedSubmissions;
 	private ProcessLaunch launch_;
+	private LaunchLease launchLease_;
 	@property ref const(ProcessLaunch) launch() const { return launch_; }
 	UnsandboxedCommandExecution unsandboxedCommandExecution;
 	private HistoryStore history_;
@@ -5385,7 +5404,7 @@ unittest
 	assert(task.draftImages[0].name == "original.png");
 	task.overrides = TaskOverrides.init;
 	task.installLaunch(ProcessLaunch.init);
-	task.clearLaunch();
+	task.releaseLaunch();
 	assert(observer.changes == [1, 1, 1, 1]);
 	observer.changes = null;
 	task.mutateOutbox((ref queued, ref sending) {

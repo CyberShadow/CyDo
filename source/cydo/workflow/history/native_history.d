@@ -571,7 +571,7 @@ unittest
 	import std.process : environment;
 	import cydo.agent.resolver : createConfiguredAgent;
 	import cydo.runtime.config : AgentConfig, AgentDriver;
-	import cydo.runtime.launch.sandbox : cleanup, prepareProcessLaunch;
+	import cydo.runtime.launch.sandbox : prepareProcessLaunch;
 
 	auto scratch = TestDir("nh");
 	auto gitEnv = ScopedEnv(["HOME": null, "XDG_CONFIG_HOME": null, "GIT_CONFIG_GLOBAL": null]);
@@ -610,13 +610,14 @@ unittest
 		assert(!exists(profileRoot));
 
 		resolved.sandbox.bwrapCandidates = [fakeBwrap];
-		auto launch = prepareProcessLaunch(resolved.sandbox, resolved.rule,
+		auto launchLease = prepareProcessLaunch(resolved.sandbox, resolved.rule,
 			resolved.profile, "", agent.executableName(resolved.sandbox.env));
+		auto launch = launchLease.launch;
 		assert(launch.nativeHistoryRule.driver == AgentDriver.codex);
 		assert(launch.nativeHistoryProfile.root == profileRoot);
 		assert(exists(profileRoot));
 		write(buildPath(profileRoot, "config.toml"), "provider = \"configured\"\n");
-		auto sourceTempFiles = launch.sandbox.tempFiles.dup;
+		auto sourceTempFiles = launch.artifacts.files.dup;
 		assert(sourceTempFiles.length > 0);
 		foreach (tempFile; sourceTempFiles)
 			assert(launch.cmdPrefix.canFind(tempFile));
@@ -627,7 +628,7 @@ unittest
 		}).except((Exception e) {
 			failed = true;
 		}).finish({
-			cleanup(launch.sandbox);
+			launchLease.release();
 		}).ignoreResult();
 		if (succeeds)
 			completion.fulfill("result");
@@ -636,7 +637,7 @@ unittest
 		socketManager.loop();
 
 		assert(failed == !succeeds);
-		assert(launch.sandbox.tempFiles.length == 0);
+		assert(launch.artifacts.files.length == 0);
 		foreach (tempFile; sourceTempFiles)
 			assert(!exists(tempFile));
 		assert(exists(profileRoot));
@@ -804,8 +805,10 @@ unittest
 		auto context = ConfiguredNativeHistoryContext(golden.agentName, "", "", false);
 		auto resolved = resolveNativeHistoryContext(config, golden.agent, context, Nullable!AgentScopeHost.init, runtimeBase);
 		auto profileRoot = buildPath(childHome, golden.homeRelativeDefault);
-		auto launch = prepareProcessLaunch(resolved.sandbox, resolved.rule,
+		auto launchLease = prepareProcessLaunch(resolved.sandbox, resolved.rule,
 			resolved.profile, workDir, golden.agent.executableName(resolved.sandbox.env));
+		scope (exit) launchLease.release();
+		auto launch = launchLease.launch;
 
 		assert(resolved.profile.driver == golden.agent.driver);
 		assert(resolved.profile.root == profileRoot);
@@ -872,9 +875,11 @@ unittest
 		auto isolatedResolved = resolveNativeHistoryContext(isolatedConfig, golden.agent,
 			context, Nullable!AgentScopeHost.init, runtimeBase);
 		auto isolatedProfileRoot = buildPath(isolatedHome, golden.homeRelativeDefault);
-		auto isolatedLaunch = prepareProcessLaunch(isolatedResolved.sandbox,
+		auto isolatedLaunchLease = prepareProcessLaunch(isolatedResolved.sandbox,
 			isolatedResolved.rule, isolatedResolved.profile, isolatedWorkDir,
 			golden.agent.executableName(isolatedResolved.sandbox.env));
+		scope (exit) isolatedLaunchLease.release();
+		auto isolatedLaunch = isolatedLaunchLease.launch;
 
 		assert(isolatedResolved.profile.root == isolatedProfileRoot);
 		assert(isolatedResolved.profile.root != backendProfileSentinel);
@@ -921,7 +926,7 @@ version (linux) unittest // A host scopes either workspace, with limits from the
 	import configy.attributes : SetInfo;
 	import cydo.agent.resolver : createConfiguredAgent;
 	import cydo.runtime.config : AgentConfig, AgentDriver, MemorySize, WorkspaceConfig;
-	import cydo.runtime.launch.sandbox : cleanup, prepareProcessLaunch;
+	import cydo.runtime.launch.sandbox : prepareProcessLaunch;
 	import std.algorithm : filter, startsWith;
 	import std.array : array;
 	import std.conv : octal;
@@ -960,8 +965,9 @@ version (linux) unittest // A host scopes either workspace, with limits from the
 	{
 		auto context = ConfiguredNativeHistoryContext("codex", workspace, root, false);
 		auto resolved = resolveNativeHistoryContext(config, agent, context, scopeHost, runtimeBase);
-		auto launch = prepareProcessLaunch(resolved.sandbox, resolved.rule, resolved.profile, root);
-		scope (exit) cleanup(launch.sandbox);
+		auto launchLease = prepareProcessLaunch(resolved.sandbox, resolved.rule, resolved.profile, root);
+		scope (exit) launchLease.release();
+		auto launch = launchLease.launch;
 		assert(launch.cmdPrefix.length && launch.cmdPrefix[0] == firstArg, workspace);
 		assert(launch.cmdPrefix.filter!(arg => arg.startsWith("--property=Memory")).array
 			== memoryProperties, workspace);

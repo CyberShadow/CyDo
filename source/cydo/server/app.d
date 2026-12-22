@@ -119,7 +119,7 @@ import cydo.domain.storage.persistence : Durability, OutboxItem, Persistence, lo
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.server.draft_images : DraftImageService;
 import cydo.server.environment : consumeServerEnvironment;
-import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, sharedTmpBasePath, selectRuntimeDirBase, taskTemporaryParent;
+import cydo.runtime.launch.sandbox : sharedTmpBaseDir, sharedTmpBasePath, selectRuntimeDirBase, taskTemporaryParent;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : copyTaskTypeDefinition, DjinjaTemplate, TaskTypeDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	formatCompactSingletonToolSummary, PromptTemplate, parsePromptTemplateText,

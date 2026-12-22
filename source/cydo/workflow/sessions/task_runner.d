@@ -52,7 +52,7 @@ import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.sandbox_materialization : taskTmpAgentPath, taskTmpHostPath;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
-	MemoryKill, MemoryKiller, NativeHistoryRule, ProcessLaunch, TaskIsolationOverrides;
+	MemoryKill, MemoryKiller, NativeHistoryRule, ProcessLaunch, LaunchLease, TaskIsolationOverrides;
 import launchSandbox = cydo.runtime.launch.sandbox;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
 version (unittest) import cydo.workflow.history.native_history : prepareHistoryIndexForTest;
@@ -390,6 +390,7 @@ struct TaskSessionLaunch
 	ProcessLaunch processLaunch;
 	SessionConfig sessionConfig;
 	bool allowPrivilegedTaskOverrides;
+	LaunchLease lease;
 }
 
 bool undoRequiresHistoryChild(const ref TaskData task, AgentSession session)
@@ -486,7 +487,7 @@ struct HistorySourceLaunch
 	string workDir;
 	string executable;
 
-	ProcessLaunch prepareProcessLaunch(lazy string prefixTempDir = tempDir())
+	LaunchLease prepareProcessLaunch(lazy string prefixTempDir = tempDir())
 	{
 		return launchSandbox.prepareProcessLaunch(history.sandbox, history.rule,
 			history.profile, workDir, executable, prefixTempDir);
@@ -522,12 +523,12 @@ struct SandboxedCommandResult
 struct OperationLaunch
 {
 	ProcessLaunch launch;
-	bool owned;
+	LaunchLease owned;
 
 	void release()
 	{
-		if (owned)
-			launchSandbox.cleanup(launch.sandbox);
+		if (owned !is null)
+			owned.release();
 	}
 }
 
@@ -743,7 +744,7 @@ private enum LaunchOwnership { task, operation }
 abstract class NativeHistorySourceOperation
 {
 private:
-	ProcessLaunch launch_;
+	LaunchLease lease_;
 	string driverName_;
 	void delegate() releasedHandler_;
 	void delegate() closingHandler_;
@@ -764,7 +765,8 @@ protected:
 		if (released_)
 			return;
 		released_ = true;
-		launchSandbox.cleanup(launch_.sandbox);
+		if (lease_ !is null)
+			lease_.release();
 		if (releasedHandler_)
 			releasedHandler_();
 		if (closed_ !is null)
@@ -778,7 +780,6 @@ protected:
 public:
 	this(ProcessLaunch launch, string driverName)
 	{
-		launch_ = launch;
 		driverName_ = driverName;
 	}
 
@@ -2422,7 +2423,6 @@ class TaskSessionRunner
 			auto launch = requireLiveHistoryLaunch(tid, source);
 			auto sandbox = launch.preProfileSandbox;
 			sandbox.env = sandbox.env.dup;
-			sandbox.tempFiles = null;
 			return NativeHistorySource(Nullable!HistorySourceLaunch(HistorySourceLaunch(ResolvedNativeHistoryContext(
 				sourceAgent, sandbox, launch.nativeHistoryRule, source.profile),
 				binding.sessionConfig, launch.workDir, launch.requestedExecutable)));
@@ -2492,10 +2492,12 @@ class TaskSessionRunner
 			enforce(capturedHistory.agent is sourceAgent && capturedHistory.profile == source.profile,
 				prefix ~ " requires its admitted source context");
 			auto context = captured.live.isNull ? materializeLaunchPaths(td, captured.cold) : captured.live.get;
-			launch = TaskSessionLaunch(context.prepareProcessLaunch(), context.sessionConfig);
+			auto lease = context.prepareProcessLaunch();
+			launch = TaskSessionLaunch(lease.launch, context.sessionConfig, lease: lease);
 			enforce(launch.processLaunch.nativeHistoryProfile == source.profile,
 				prefix ~ " launch must use the captured source profile");
 			operation = create(launch.processLaunch);
+			operation.lease_ = launch.lease;
 			registerForkSourceOperation(tid, operation);
 			attach(operation, launch);
 			return operation;
@@ -2504,8 +2506,8 @@ class TaskSessionRunner
 		{
 			if (operation !is null)
 				operation.closeStdin();
-			else if (launch.processLaunch.nativeHistoryProfile.root.length > 0)
-				launchSandbox.cleanup(launch.processLaunch.sandbox);
+			else if (launch.lease !is null)
+				launch.lease.release();
 			throw e;
 		}
 	}
@@ -2850,6 +2852,7 @@ public:
 		const owner = access.target.isSession ? tid
 			: ownerTid(*requireTask(tid, "Virtual history requires an existing task"), host_.getTask);
 		DriverHistoryLaunch ownedLaunch;
+		LaunchLease ownedLease;
 		bool obtaining;
 		auto history = read(owner, () {
 			// A driver may ask again after a live owner exits. Only an
@@ -2869,6 +2872,7 @@ public:
 				auto launch = buildTaskSessionLaunch(owner, TaskAgent(host_.taskAgent(td).name, access.agent),
 					inheritedTaskTypeDef(td), &probes.grant,
 					LaunchOwnership.operation, access.previewWorkspace, usesModel: false);
+				ownedLease = launch.lease;
 				ownedLaunch = new DriverHistoryLaunch(owner, DriverHistoryLockPolicy.wait,
 					launch.processLaunch, launch.sessionConfig);
 				return ownedLaunch;
@@ -2880,7 +2884,7 @@ public:
 		void release()
 		{
 			if (ownedLaunch !is null)
-				launchSandbox.cleanup(ownedLaunch.processLaunch.sandbox);
+				ownedLease.release();
 		}
 		history.then((T) { release(); }, (Exception) { release(); }).ignoreResult();
 		return history;
@@ -3410,7 +3414,8 @@ public:
 			destination.launch.source.sessionConfig.agenticWaitGuidance = agenticWaitGuidance(td.projectPath, audience);
 		}
 		auto context = materializeLaunchPaths(td, destination.launch);
-		return TaskSessionLaunch(context.prepareProcessLaunch(), context.sessionConfig);
+		auto lease = context.prepareProcessLaunch();
+		return TaskSessionLaunch(lease.launch, context.sessionConfig, lease: lease);
 	}
 
 	/// Use the live session's launch while one runs, else a launch built from
@@ -3423,16 +3428,16 @@ public:
 			auto td = requireTask(tid, "Task not found");
 			enforce(td.status != TaskStatus.importable, "The task is importable");
 			if (td.launch.nativeHistoryProfile.root.length)
-				return resolve(OperationLaunch(td.copyLaunch(), false));
+				return resolve(OperationLaunch(td.copyLaunch()));
 
 			return probeLaunchGitMetadata(tid).then((LaunchGitProbes probes) {
 				auto current = host_.getTask(tid);
 				enforce(current !is null, "Task not found");
 				if (current.launch.nativeHistoryProfile.root.length)
-					return OperationLaunch(current.copyLaunch(), false);
+					return OperationLaunch(current.copyLaunch());
 				auto launch = buildTaskSessionLaunch(tid, host_.taskAgent(current), inheritedTaskTypeDef(current),
 					&probes.grant, LaunchOwnership.operation, prefixTempDir: prefix);
-				return OperationLaunch(launch.processLaunch, true);
+				return OperationLaunch(launch.processLaunch, launch.lease);
 			});
 		}
 		catch (Exception error)
@@ -3501,13 +3506,15 @@ public:
 		auto plan = planTaskSessionLaunch(td, selected, typeDef, gitMetadata, ownership,
 			previewWorkspace, destination, verdict, usesModel: usesModel);
 		auto context = materializeLaunchPaths(td, plan);
-		auto processLaunch = context.prepareProcessLaunch(prefixTempDir);
+		auto lease = context.prepareProcessLaunch(prefixTempDir);
+		auto processLaunch = lease.launch;
 		if (ownership == LaunchOwnership.task)
 		{
-			td.installLaunch(processLaunch);
+			td.installLaunch(lease);
 			td.unsandboxedCommandExecution = verdict;
 		}
-		return TaskSessionLaunch(processLaunch, context.sessionConfig, plan.allowPrivilegedTaskOverrides);
+		return TaskSessionLaunch(processLaunch, context.sessionConfig, plan.allowPrivilegedTaskOverrides,
+			ownership == LaunchOwnership.operation ? lease : null);
 	}
 
 	private string agenticWaitGuidance(string projectPath, TaskAudience audience)
@@ -4189,11 +4196,7 @@ public:
 			copilot.onLiveHistoryEvent = &noteLiveTurn;
 
 		if (taskAgent.lastMcpConfigPath.length > 0)
-		{
-			auto updatedLaunch = td.copyLaunch();
-			updatedLaunch.sandbox.tempFiles ~= taskAgent.lastMcpConfigPath;
-			td.installLaunch(updatedLaunch);
-		}
+			td.copyLaunch().artifacts.adopt(taskAgent.lastMcpConfigPath);
 
 		session.onOutput = (TranslatedEvent ev) {
 			auto stored = tid in sessions_;
@@ -5665,19 +5668,9 @@ private:
 			});
 	}
 
-	package(cydo) void cleanupTaskLaunch(TaskData* td)
-	{
-		import cydo.runtime.launch.sandbox : cleanup;
-
-		auto launch = td.copyLaunch();
-		cleanup(launch.sandbox);
-		td.installLaunch(launch);
-	}
-
 	private void releaseTaskLaunch(TaskData* td)
 	{
-		cleanupTaskLaunch(td);
-		td.clearLaunch();
+		td.releaseLaunch();
 		td.unsandboxedCommandExecution = UnsandboxedCommandExecution.no;
 	}
 
@@ -6502,9 +6495,9 @@ unittest
 				auto resumed = runner.prepareOperationSessionLaunch(1, agent, typeDef);
 				assert(resumed.processLaunch.sandbox.env["TMPDIR"] == expected);
 				assert(readText(buildPath(firstHost, "resume-fixture")) == "retained");
-				launchSandbox.cleanup(first.processLaunch.sandbox);
-				launchSandbox.cleanup(second.processLaunch.sandbox);
-				launchSandbox.cleanup(resumed.processLaunch.sandbox);
+				first.lease.release();
+				second.lease.release();
+				resumed.lease.release();
 			}
 		});
 }
@@ -6541,9 +6534,9 @@ unittest
 				.byName("runner");
 			auto agent = new UnattachedExitTestCodexAgent;
 			auto first = runner.prepareTaskSessionLaunch(1, agent, typeDef);
-			scope (exit) runner.cleanupTaskLaunch(&tasks[1]);
+			scope (exit) tasks[1].releaseLaunch();
 			auto second = runner.prepareTaskSessionLaunch(2, agent, typeDef);
-			scope (exit) runner.cleanupTaskLaunch(&tasks[2]);
+			scope (exit) tasks[2].releaseLaunch();
 
 			assert(first.processLaunch.cmdPrefix[0] == systemdRun);
 			assert(second.processLaunch.cmdPrefix[0] == systemdRun);
@@ -6579,7 +6572,7 @@ unittest
 				new LinkedWorktreeSandboxTestAgent(), typeDef);
 			assert(tasks[1].launch.nativeHistoryProfile.root.length == 0);
 			assert(launch.processLaunch.nativeHistoryProfile.root.length > 0);
-			launchSandbox.cleanup(launch.processLaunch.sandbox);
+			launch.lease.release();
 		});
 }
 
@@ -6738,7 +6731,7 @@ unittest
 				runner.host_.taskAgent(td), runner.inheritedTaskTypeDef(td));
 			auto spec = launchSandbox.resolvedProcessSpec(inlineLaunch.processLaunch, ["/bin/sh", "-c", ":"]);
 			auto inlineArgs = launchSandbox.renderCommand(inlineLaunch.processLaunch, spec, false).argv;
-			launchSandbox.cleanup(inlineLaunch.processLaunch.sandbox);
+			inlineLaunch.lease.release();
 
 			auto pending = new Promise!LaunchGitProbes;
 			LaunchGitProbes delegate() job;
@@ -7164,7 +7157,7 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 			assert(tasks[1].launch.nativeHistoryProfile.root == profileRoot);
 			assert(agent.lastMcpConfigPath == configPath);
 			assert(exists(configPath));
-			assert(tasks[1].launch.sandbox.tempFiles.canFind(configPath));
+			assert(tasks[1].launch.artifacts.files.canFind(configPath));
 
 			if (stop)
 			{
@@ -7182,7 +7175,7 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 			assert(stillMapped);
 			assert(runner.sessionForTask(1) is null);
 			assert(!exists(configPath));
-			assert(tasks[1].launch.sandbox.tempFiles.length == 0);
+			assert(tasks[1].launch.artifacts is null);
 
 			assert(lifecycle.count("open") == 1, lifecycle.to!string);
 			assert(lifecycle.length >= 3 && lifecycle[$-3 .. $] == ["fail", "close", "close"],
@@ -7997,7 +7990,8 @@ unittest
 		(GitMetadataLaunchFixture fixture) {
 			TaskTable tasks;
 			tasks[1] = TaskData(1, "local", fixture.primaryRepo);
-			tasks[1].taskType = "writer";
+			tasks[1].releaseLaunch();
+		tasks[1].taskType = "writer";
 			tasks[1].worktreeTid = 1;
 			auto runner = yieldGateTestRunner(&tasks, fixture);
 			checkedTestGit(["-C", fixture.primaryRepo, "branch", "cydo/1"]);
@@ -8009,7 +8003,8 @@ unittest
 			tasks[1].taskType = "reader";
 			assert(!checkTestYieldGates(runner, 1).found, "Read-only tasks are exempt");
 
-			tasks[1].taskType = "writer";
+			tasks[1].releaseLaunch();
+		tasks[1].taskType = "writer";
 			tasks[1].worktreeTid = 0;
 			runner.host_.worktreePath = (const TaskData*) {
 				assert(0, "A worktree-less task has no checkout to inspect");
@@ -8553,10 +8548,7 @@ unittest
 				bwrapCandidates: Nullable!(string[])([fakeBwrap]));
 			auto launch = runner.prepareTaskSessionLaunch(1,
 				new LinkedWorktreeSandboxTestAgent(), typeDef);
-			scope (exit)
-				foreach (tempFile; launch.processLaunch.sandbox.tempFiles)
-					if (exists(tempFile))
-						remove(tempFile);
+			scope (exit) tasks[1].releaseLaunch();
 			assert(launch.processLaunch.cmdPrefix.canFind([
 				"--ro-bind", physicalTaskRoot, physicalTaskRoot]));
 			assert(launch.processLaunch.cmdPrefix.canFind([
@@ -8643,10 +8635,7 @@ version (unittest) private void assertDefaultTaskDirectoryLaunch(bool migrated)
 				bwrapCandidates: Nullable!(string[])([fakeBwrap]));
 			auto launch = runner.prepareTaskSessionLaunch(1,
 				new LinkedWorktreeSandboxTestAgent(), typeDef);
-			scope (exit)
-				foreach (tempFile; launch.processLaunch.sandbox.tempFiles)
-					if (exists(tempFile))
-						remove(tempFile);
+			scope (exit) tasks[1].releaseLaunch();
 
 			auto paths = launch.processLaunch.sandbox.paths;
 			assert(paths.exact(expectedTaskDir).get.requirement.get.access == PathAccess.rw);
@@ -8825,6 +8814,7 @@ unittest
 				assert(typeDef !is null);
 				auto launch = runner.prepareTaskSessionLaunch(1,
 					new LinkedWorktreeSandboxTestAgent(), typeDef);
+				scope (exit) task.releaseLaunch();
 				return launch.sessionConfig.includeTools.canFind("CreateWorktree");
 			}
 
@@ -9393,7 +9383,7 @@ unittest
 			task.status = TaskStatus.alive;
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				unrestrictedLaunchTestSandbox(), fixture.linkedCheckout, fixture.linkedCheckout);
-			scope (exit) runner.cleanupTaskLaunch(task);
+			scope (exit) task.releaseLaunch();
 			auto agent = new YieldGateTestAgent;
 			int mailboxPumps, completions;
 			with (runner.host_)
@@ -9482,7 +9472,7 @@ unittest
 			task.status = TaskStatus.alive;
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				unrestrictedLaunchTestSandbox(), fixture.linkedCheckout, fixture.linkedCheckout);
-			scope (exit) runner.cleanupTaskLaunch(task);
+			scope (exit) task.releaseLaunch();
 			auto agent = new EndDialogTestAgent;
 			configureControllableSessionHost(runner.host_, agent);
 			runner.host_.hasLiveBatchOwner = (int tid) => false;
@@ -9531,7 +9521,7 @@ unittest
 			task.status = TaskStatus.alive;
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				unrestrictedLaunchTestSandbox(), fixture.linkedCheckout, fixture.linkedCheckout);
-			scope (exit) runner.cleanupTaskLaunch(task);
+			scope (exit) task.releaseLaunch();
 			auto agent = new YieldGateTestAgent;
 			configureControllableSessionHost(runner.host_, agent);
 			int completions;
@@ -9594,7 +9584,7 @@ unittest
 				task.status = TaskStatus.alive;
 				auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 					unrestrictedLaunchTestSandbox(), fixture.linkedCheckout, fixture.linkedCheckout);
-				scope (exit) runner.cleanupTaskLaunch(task);
+				scope (exit) task.releaseLaunch();
 				auto agent = new YieldGateTestAgent;
 				configureControllableSessionHost(runner.host_, agent);
 				with (runner.host_)
@@ -9913,7 +9903,7 @@ unittest
 	task.naggedYieldGates.mark(YieldGate.diskCleanup);
 	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 		unrestrictedLaunchTestSandbox(), "", workspace);
-	scope (exit) runner.cleanupTaskLaunch(task);
+	scope (exit) task.releaseLaunch();
 	auto agent = new DeferredExitTestAgent;
 	prepareHistoryIndexForTest(agent, NativeHistoryProfile(agent.driver, buildPath(fixture.root, "claude-profile")));
 	with (runner.host_)
@@ -10000,7 +9990,7 @@ unittest
 	prepareHistoryIndexForTest(agent, NativeHistoryProfile(agent.driver, buildPath(fixture.root, "claude-profile")));
 	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 		unrestrictedLaunchTestSandbox(), "", workspace);
-	scope(exit) runner.cleanupTaskLaunch(task);
+	scope(exit) task.releaseLaunch();
 	bool[] publishedKillCapabilities;
 	with (runner.host_)
 	{
@@ -10126,7 +10116,7 @@ unittest
 	task.history.reset(Watermark.none());
 	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 		unrestrictedLaunchTestSandbox(), "", workspace);
-	scope(exit) runner.cleanupTaskLaunch(task);
+	scope(exit) task.releaseLaunch();
 	configureControllableSessionHost(runner.host_, agent);
 	runner.host_.hasPendingChildQuestion = (int) => false;
 	runner.host_.hasLiveBatchOwner = (int) => false;
@@ -10187,7 +10177,7 @@ unittest
 				task.history.reset(Watermark.none());
 				auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 					unrestrictedLaunchTestSandbox(), "", fixture.workspaceRoot);
-				scope (exit) runner.cleanupTaskLaunch(task);
+				scope (exit) task.releaseLaunch();
 
 				auto agent = new DeferredExitTestAgent;
 				prepareHistoryIndexForTest(agent, NativeHistoryProfile(agent.driver, buildPath(fixture.root, "claude-profile")));
@@ -10436,7 +10426,7 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 		task.status = TaskStatus.alive;
 		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 		runner.resumeTask(tid).ignoreResult();
-		scope (exit) runner.cleanupTaskLaunch(task);
+		scope (exit) task.releaseLaunch();
 		drainNextTicks();
 
 		auto session = cast(CodexSession) runner.sessionForTask(tid);
@@ -10533,7 +10523,7 @@ unittest
 			assert(!operation.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
 			assert(tasks[1].launch.nativeHistoryProfile.root.length == 0);
 			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.no);
-			launchSandbox.cleanup(operation.processLaunch.sandbox);
+			operation.lease.release();
 
 			auto defaultRunner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout);
@@ -10541,11 +10531,13 @@ unittest
 			assert(!worker.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
 			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.no);
 
+			tasks[1].releaseLaunch();
 			tasks[1].taskType = "chat";
 			auto chat = defaultRunner.prepareTaskSessionLaunch(1, agent, types.byName("chat"));
 			assert(!chat.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
 			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.no);
 
+			tasks[1].releaseLaunch();
 			tasks[1].taskType = "worker";
 			auto fakeBwrap = buildPath(fixture.root, "bwrap");
 			write(fakeBwrap, "");
@@ -10558,13 +10550,14 @@ unittest
 			assert(optedIn.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
 			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.ask);
 
+			tasks[1].releaseLaunch();
 			workspace.isolate_filesystem = SetInfo!bool(true);
 			workspace.allow_privileged_task_overrides = SetInfo!bool(true);
 			workspace.unsandboxed_command_execution = SetInfo!string("yes");
 			auto trustedRunner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				workspace, "", fixture.linkedCheckout, bwrapCandidates: bwrapCandidates);
 			auto trusted = trustedRunner.prepareTaskSessionLaunch(1, agent, types.byName("worker"));
-			launchSandbox.cleanup(trusted.processLaunch.sandbox);
+			tasks[1].releaseLaunch();
 			assert(trusted.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
 			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.yes);
 
@@ -10579,6 +10572,7 @@ unittest
 				tasks[1].overrides = updatedOverrides;
 			}
 			auto unrestricted = trustedRunner.prepareTaskSessionLaunch(1, agent, types.byName("worker"));
+			scope (exit) tasks[1].releaseLaunch();
 			assert(!unrestricted.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
 			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.no);
 		});
@@ -10637,7 +10631,7 @@ unittest
 				task.firstSubmissionAccepted = true;
 				auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 					unrestrictedLaunchTestSandbox(), "", fixture.workspaceRoot);
-				scope (exit) runner.cleanupTaskLaunch(task);
+				scope (exit) task.releaseLaunch();
 
 				auto agent = new DeferredExitTestAgent;
 				auto failure = new Exception("unexpected launch transition exception");
@@ -10870,11 +10864,11 @@ unittest
 			"", fixture.linkedCheckout, lookupAgent: (int) => agent);
 
 		auto operation = runner.prepareOperationSessionLaunch(1, agent, type);
-		scope (exit) launchSandbox.cleanup(operation.processLaunch.sandbox);
+		scope (exit) operation.lease.release();
 		assert(operation.sessionConfig.appendSystemPrompt is null);
 
 		auto launch = runner.prepareTaskSessionLaunch(1, agent, type);
-		scope (exit) launchSandbox.cleanup(launch.processLaunch.sandbox);
+		scope (exit) tasks[1].releaseLaunch();
 		assert(launch.sessionConfig.appendSystemPrompt == master);
 	});
 }
@@ -10907,7 +10901,7 @@ unittest
 		runner.host_.currentConfig().suggestions = true;
 
 		auto launch = runner.prepareTaskSessionLaunch(2, agent, type);
-		scope (exit) launchSandbox.cleanup(launch.processLaunch.sandbox);
+		scope (exit) tasks[2].releaseLaunch();
 		assert(launch.sessionConfig.appendSystemPrompt.canFind("## Suggesting Replies"));
 	});
 }
@@ -10947,20 +10941,19 @@ unittest // Only launches that render developer prompts check the stored role te
 
 		auto operation = runner.prepareOperationSessionLaunch(1, agent, type);
 		assert(operation.sessionConfig.appendSystemPrompt is null);
-		launchSandbox.cleanup(operation.processLaunch.sandbox);
+		operation.lease.release();
 
 		config.workspaces[0].sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 		auto launch = runner.prepareTaskSessionLaunch(1, agent, type);
 		assert(launch.sessionConfig.appendSystemPrompt.canFind("Role override"));
-		launchSandbox.cleanup(launch.processLaunch.sandbox);
-		td.clearLaunch();
+		td.releaseLaunch();
 
 		td.firstSubmissionAccepted = true;
 		td.agentSessionId = "previous-session";
 		td.overrides = jsonParse!TaskOverrides(`{"prompt_template":"First message override"}`);
 		config.workspaces[0].sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
 		auto resumed = runner.prepareTaskSessionLaunch(1, agent, type);
-		scope (exit) launchSandbox.cleanup(resumed.processLaunch.sandbox);
+		scope (exit) td.releaseLaunch();
 		assert(td.overrides.prompt_template.get == "First message override");
 	});
 }
@@ -10986,8 +10979,7 @@ unittest
 			fixture.linkedCheckout);
 		auto baseline = runner.prepareTaskSessionLaunch(1, agent, type);
 		assert(baseline.processLaunch.sandbox.isolate_environment);
-		launchSandbox.cleanup(baseline.processLaunch.sandbox);
-		tasks[1].clearLaunch();
+		tasks[1].releaseLaunch();
 
 		tasks[1].agentSessionId = "previous-session";
 		{
@@ -11003,7 +10995,7 @@ unittest
 
 		auto operation = runner.prepareOperationSessionLaunch(1, agent, type);
 		assert(!operation.processLaunch.sandbox.isolate_environment);
-		launchSandbox.cleanup(operation.processLaunch.sandbox);
+		operation.lease.release();
 
 		sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 		runner = gitMetadataTestRunner(&tasks, catalog, fixture, sandbox, "", fixture.linkedCheckout);
@@ -11058,10 +11050,12 @@ unittest
 		auto caps = runner.admitTask(tasks[1]).capabilities;
 		assert(!caps.fork && !caps.undo);
 
+		tasks[1].releaseLaunch();
 		tasks[1].worktreeTid = 0;
 		auto absent = runner.prepareTaskSessionLaunch(1, agent, types.byName("reader"));
 		assert(absent.processLaunch.sandbox.paths.exact(fixture.linkedCheckout).get.effectiveMode == PathMode.rw);
 
+		tasks[1].releaseLaunch();
 		tasks[1].taskType = "writer";
 		{
 			TaskOverrides updatedOverrides = tasks[1].overrides;
@@ -11071,8 +11065,10 @@ unittest
 		tasks[1].worktreeTid = 2;
 		auto tightened = runner.prepareTaskSessionLaunch(1, agent, types.byName("writer"));
 		assert(tightened.processLaunch.sandbox.paths.exact(checkout).get.effectiveMode == PathMode.ro);
+		tasks[1].releaseLaunch();
 		tasks[1].worktreeTid = 1;
 		auto ownedTightened = runner.prepareTaskSessionLaunch(1, agent, types.byName("writer"));
+		scope (exit) tasks[1].releaseLaunch();
 		assert(ownedTightened.processLaunch.sandbox.paths.exact(checkout).get.effectiveMode == PathMode.rw);
 	});
 }
@@ -11127,7 +11123,7 @@ unittest
 			return config;
 		};
 		auto operation = runner.prepareOperationSessionLaunch(1, agent, null);
-		scope (exit) launchSandbox.cleanup(operation.processLaunch.sandbox);
+		scope (exit) operation.lease.release();
 		assert(configLookups == 1);
 		assert(operation.sessionConfig.model == "selected-model");
 		assert(operation.sessionConfig.effort == "low");
@@ -13181,8 +13177,9 @@ unittest
 		auto sandbox = agent.launch.processLaunch.sandbox;
 		assert(!sandbox.paths.exact(git.commonGitDir).isNull);
 		assert(!sandbox.paths.exact(git.linkedGitDir).isNull);
-		assert(sandbox.tempFiles.length > 0);
-		foreach (path; sandbox.tempFiles)
+		auto files = agent.launch.processLaunch.artifacts.files;
+		assert(files.length > 0);
+		foreach (path; files)
 			assert(exists(path));
 
 		DriverHistoryLaunch repeated;
@@ -13194,7 +13191,7 @@ unittest
 		agent.result.fulfill(DriverHistory.init);
 		drainNextTicks();
 		assert(loaded);
-		foreach (path; sandbox.tempFiles)
+		foreach (path; files)
 			assert(!exists(path));
 	});
 }
@@ -13220,19 +13217,20 @@ unittest
 		auto liveTemp = buildPath(git.root, "live-history-temp");
 		write(liveTemp, "");
 		auto launch = ProcessLaunch(nativeHistoryProfile: profile);
-		launch.sandbox.tempFiles = [liveTemp];
-		task.installLaunch(launch);
+		auto liveLease = launch.ownArtifacts();
+		launch.artifacts.adopt(liveTemp);
+		task.installLaunch(liveLease);
 		auto session = new DeferredExitTestSession;
 		auto config = SessionConfig(workspace: "local", model: "live-model");
 		runner.mapSession(task.tid, TaskSessionRunner.SessionBinding(session, agent, profile, config));
 
 		fixture.release();
 		assert(agent.launch !is null && !loaded);
-		assert(agent.launch.processLaunch.sandbox.tempFiles == [liveTemp]);
+		assert(agent.launch.processLaunch.artifacts.files == [liveTemp]);
 		assert(agent.launch.sessionConfig == config);
 
 		runner.unmapSession(task.tid);
-		task.clearLaunch();
+		task.releaseLaunch();
 		DriverHistoryLaunch replacement;
 		agent.requestLaunch().then((launch) { replacement = launch; },
 			(Exception error) { assert(false, error.msg); }).ignoreResult();
@@ -13240,14 +13238,14 @@ unittest
 		assert(fixture.probeCalls == 2 && replacement is null);
 		fixture.release();
 		assert(replacement !is null && replacement !is agent.launch);
-		auto ownedPaths = replacement.processLaunch.sandbox.tempFiles;
+		auto ownedPaths = replacement.processLaunch.artifacts.files;
 		assert(ownedPaths.length > 0);
 		foreach (path; ownedPaths)
 			assert(exists(path));
 
 		agent.result.fulfill(DriverHistory.init);
 		drainNextTicks();
-		assert(loaded && exists(liveTemp));
+		assert(loaded && !exists(liveTemp));
 		foreach (path; ownedPaths)
 			assert(!exists(path));
 	});
@@ -13294,8 +13292,9 @@ unittest
 		auto launch = fixture.task.copyLaunch();
 		launch.nativeHistoryProfile.root = buildPath(git.root, "live-profile");
 		launch.sandboxPrefix = ["env", "MARK=live"];
-		launch.sandbox.tempFiles = [liveTemp];
-		fixture.task.installLaunch(launch);
+		auto liveLease = launch.ownArtifacts();
+		launch.artifacts.adopt(liveTemp);
+		fixture.task.installLaunch(liveLease);
 
 		fixture.release();
 		auto result = waitForSandboxedCommand(command);
@@ -13347,9 +13346,10 @@ unittest
 		fixture.assertStarted();
 		auto paths = fixture.task.launch.sandbox.paths;
 		auto typeDef = fixture.runner.inheritedTaskTypeDef(fixture.task);
+		fixture.task.releaseLaunch();
 		auto inlineLaunch = fixture.runner.prepareTaskSessionLaunch(
 			fixture.task.tid, fixture.lifecycle.agent, typeDef);
-		scope (exit) launchSandbox.cleanup(inlineLaunch.processLaunch.sandbox);
+		scope (exit) fixture.task.releaseLaunch();
 		assert(paths.snapshot() == inlineLaunch.processLaunch.sandbox.paths.snapshot());
 		assert(!paths.exact(git.commonGitDir).isNull && !paths.exact(git.linkedGitDir).isNull);
 	});
@@ -15023,9 +15023,9 @@ unittest
 			scope (exit)
 			{
 				if (operation)
-					launchSandbox.cleanup(launch.processLaunch.sandbox);
+					launch.lease.release();
 				else
-					selectedRunner.cleanupTaskLaunch(task);
+					task.releaseLaunch();
 			}
 			return launch.sessionConfig.agenticWaitGuidance;
 		}
@@ -15043,7 +15043,7 @@ unittest
 		HistoryAccess source;
 		runner.captureHistoryOperationLaunch(1, source, destination, true, inlineGitMetadataSource());
 		auto nativeFork = runner.prepareHistoryOperationLaunch(8, destination);
-		scope (exit) launchSandbox.cleanup(nativeFork.processLaunch.sandbox);
+		scope (exit) nativeFork.lease.release();
 		assert(nativeFork.sessionConfig.agenticWaitGuidance == shippedGuidance
 			&& nativeFork.sessionConfig.agenticWaitGuidance == guidanceFor(8),
 			"a native child fork gets the same guidance on fork and cold resume");

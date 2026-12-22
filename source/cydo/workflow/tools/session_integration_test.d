@@ -1022,7 +1022,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					auto endRun = runner.sharedTmpRuns_.trackedRunForTest(path, 1);
 					assert(endRun !is null);
 					startOverlappingSession(false);
-					scope (exit) runner.cleanupTaskLaunch(&tasks[2]);
+					scope (exit) tasks[2].releaseLaunch();
 					assert(runner.sharedTmpRuns_.trackedRunForTest(path, 2) !is null);
 					diskEvaluation.usage.sharedTemporaryBytes = 10_485_760;
 					pendingScan.fulfill(diskEvaluation);
@@ -1316,7 +1316,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					startOverlappingSession(true);
 			}
 			scope (exit) if (overlappingSubtask && 2 in tasks)
-				runner.cleanupTaskLaunch(&tasks[2]);
+				tasks[2].releaseLaunch();
 			if (continuation)
 				tasks[1].pendingContinuation = new PendingContinuation;
 			if (firstFailure != FirstFailureProbe.none)

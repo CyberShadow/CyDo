@@ -14,19 +14,6 @@ version (linux) import cydo.foundation.platform.fs : currentGroupId, currentUser
 import cydo.runtime.launch.environment : effectiveChildEnvValue;
 import cydo.runtime.launch.types : ResolvedSandbox, RuntimeDirBase;
 
-/// Remove temp files created during sandbox setup.
-void cleanup(ref ResolvedSandbox sandbox)
-{
-	foreach (path; sandbox.tempFiles)
-	{
-		try
-			remove(path);
-		catch (Exception e)
-			warningf("sandbox: failed to remove temp file %s: %s", path, e.msg);
-	}
-	sandbox.tempFiles = null;
-}
-
 package(cydo) final class RuntimeDirectoryError : Exception
 {
 	this(string message)

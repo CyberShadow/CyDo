@@ -13251,7 +13251,6 @@ unittest // A keep-context switch persists carried overrides and explains any re
 	auto root = scratch.path;
 	write(buildPath(root, "prompt.md"), "Destination default");
 	write(buildPath(root, "continuation.md"), "Continue working on task {{ tid }}.");
-	import cydo.runtime.launch.sandbox : cleanup;
 	import cydo.workflow.sessions.task_runner : GitMetadataLaunchFixture, withGitMetadataLaunchFixture,
 		gitMetadataTaskCatalog, gitMetadataTestRunner, LinkedWorktreeSandboxTestAgent;
 	import configy.attributes : SetInfo;
@@ -13394,7 +13393,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 					allow_privileged_task_overrides: SetInfo!bool(true)),
 					"", fixture.linkedCheckout, lookupAgent: (int) => agent);
 				auto carried = runner.prepareTaskSessionLaunch(tid, agent, child);
-				scope (exit) cleanup(carried.processLaunch.sandbox);
+				scope (exit) f.tasks[tid].releaseLaunch();
 				assert(carried.sessionConfig.model == agent.resolveModelSpec("small").model);
 				assert(carried.sessionConfig.model != agent.resolveModelSpec("large").model);
 			});

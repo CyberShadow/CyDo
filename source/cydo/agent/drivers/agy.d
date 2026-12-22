@@ -56,11 +56,11 @@ import cydo.foundation.text.title : truncateTitle;
 import cydo.protocol;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.environment : effectiveChildEnvValue, nativeProfileHomeVariable;
-import cydo.runtime.launch.sandbox : cleanup, cydoBinaryDir, cydoBinaryPath, effectiveEnvValue,
+import cydo.runtime.launch.sandbox : cydoBinaryDir, cydoBinaryPath, effectiveEnvValue,
 	executableMountPaths, prepareProcessLaunch, resolveExecutablePath;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
-import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
+import cydo.runtime.launch.types : LaunchLease, NativeHistoryProfile, NativeHistoryRule,
 	NativeProfileSupportRequirement, ProcessLaunch, ResolvedSandbox;
 
 // ---------------------------------------------------------------------------
@@ -897,10 +897,11 @@ private AcpProcess spawnAgyOneShot(ProcessLaunch launch, AcpWorkerHandler handle
 	auto root = launch.nativeHistoryProfile.root;
 	auto directory = buildPath(dirName(root), "cydo-disposable-" ~ randomUUID().toString());
 	errnoEnforce(mkdir(directory.toStringz, octal!700) == 0, "Cannot create " ~ directory);
-	ResolvedSandbox prefixTemps;
+	LaunchLease workerLease;
 	void release()
 	{
-		cleanup(prefixTemps);
+		if (workerLease !is null)
+			workerLease.release();
 		rmdirRecurse(directory);
 	}
 	scope (failure) release();
@@ -913,10 +914,9 @@ private AcpProcess spawnAgyOneShot(ProcessLaunch launch, AcpWorkerHandler handle
 	sandbox.paths.require(directory, PathAccess.rw,
 		SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
 			"agy", "Antigravity one-shot app-data directory"));
-	auto workerLaunch = prepareProcessLaunch(sandbox, launch.nativeHistoryRule, launch.nativeHistoryProfile,
+	workerLease = prepareProcessLaunch(sandbox, launch.nativeHistoryRule, launch.nativeHistoryProfile,
 		launch.workDir, launch.requestedExecutable, launch.prefixTempDir);
-	prefixTemps.tempFiles = workerLaunch.sandbox.tempFiles[sandbox.tempFiles.length .. $];
-	return spawnAgyAcp(workerLaunch, handler, "agy-oneshot", "Antigravity ACP (one-shot)",
+	return spawnAgyAcp(workerLease.launch, handler, "agy-oneshot", "Antigravity ACP (one-shot)",
 		bypassPermissions: false, disposableProfile: directory, release: &release);
 }
 else version (Windows)

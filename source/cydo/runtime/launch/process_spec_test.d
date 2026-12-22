@@ -54,7 +54,9 @@ unittest
 		sandbox.env[token] = configuredToken;
 		sandbox.driverEnv = [EnvironmentEntry(driverToken, requiredToken)];
 		auto profile = resolveNativeHistoryProfile(sandbox, rule);
-		auto launch = prepareProcessLaunch(sandbox, rule, profile, workDir);
+		auto launchLease = prepareProcessLaunch(sandbox, rule, profile, workDir);
+		scope (exit) launchLease.release();
+		auto launch = launchLease.launch;
 		auto spec = resolvedProcessSpec(launch, argv);
 
 		assert(spec.argv == argv);

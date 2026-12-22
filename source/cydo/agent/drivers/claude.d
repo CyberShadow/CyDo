@@ -43,7 +43,7 @@ import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
 	NativeProfileSupportRequirement, NativeProfileSupportScope, ProcessLaunch, ResolvedSandbox;
-import cydo.runtime.launch.sandbox : cleanup, cydoBinaryDir, cydoBinaryPath,
+import cydo.runtime.launch.sandbox : cydoBinaryDir, cydoBinaryPath,
 	effectiveEnvValue, executableMountPaths, resolveExecutablePath;
 import cydo.foundation.text.ecmascript : trimEcmaScript;
 import cydo.foundation.text.title : truncateTitle;
@@ -1983,13 +1983,14 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 
 		auto sandbox = launch.sandbox;
 		sandbox.env = sandbox.env.dup;
-		sandbox.tempFiles = null;
+		ProcessLaunch scratch;
+		auto lease = scratch.ownArtifacts();
 		AgentProcess proc;
 		try
 		{
 			version (linux)
 				if (usesLinuxWrapper(launch))
-					launch.recipe = prepareLinuxRecipe(sandbox);
+					launch.recipe = prepareLinuxRecipe(sandbox, scratch.artifacts);
 			auto child = resolvedProcessSpec(launch, shArgs);
 			child.stderr = ProcessStream.otherOutput;
 			proc = new AgentProcess(renderCommand(launch, child, launcherUsesCwd: true),
@@ -1997,7 +1998,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		}
 		catch (Exception error)
 		{
-			cleanup(sandbox);
+			lease.release();
 			return reject!RewindResult(error);
 		}
 
@@ -2005,7 +2006,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		string output;
 		proc.onStdoutLine = (string chunk) { output ~= chunk; };
 		proc.onExit = (int status) {
-			cleanup(sandbox);
+			lease.release();
 			if (proc.terminatedBySignal)
 			{
 				result.reject(new Exception(format!"File rewind terminated (status %d): %s"(status, output)));
@@ -8350,7 +8351,9 @@ SH");
 	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, scratch.path);
 	import cydo.runtime.launch.sandbox_renderer : prepareCommandLaunch;
 
-	launch.core = prepareCommandLaunch(launch.sandbox, launch.workDir).core;
+	auto lease = prepareCommandLaunch(launch.sandbox, launch.workDir);
+	scope (exit) lease.release();
+	launch.core = lease.launch.core;
 	launch.prepared = true;
 	RewindResult result;
 	agent.rewindFiles("test-session", "test-message", launch).then((RewindResult rewound) {
@@ -8551,7 +8554,9 @@ SH");
 	launch.sandbox.bwrapCandidates = [wrapper];
 	launch.sandbox.runtimeBase = RuntimeDirBase(scratch.path, "runtime");
 	launch.sandbox.accountDir = scratch.sub("accounts");
-	launch.sandbox.tempFiles = [borrowed];
+	auto lease = launch.ownArtifacts();
+	scope (exit) lease.release();
+	launch.artifacts.adopt(borrowed);
 	if (failSpawn)
 		launch.core.cwd = buildPath(scratch.path, "missing-workspace");
 
@@ -15150,7 +15155,9 @@ version (linux) unittest
 	// The exec-error report belongs to the wrapped launch, even with no
 	// environment, cwd, or bubblewrap settings.
 	ResolvedSandbox sandbox;
-	auto launch = prepareCommandLaunch(sandbox, "");
+	auto lease = prepareCommandLaunch(sandbox, "");
+	scope (exit) lease.release();
+	auto launch = lease.launch;
 	enum executable = "/nonexistent/claude";
 	AgentSession session = new ClaudeCodeSession(executable, null, launch, null,
 		SessionConfig.init, null, null);

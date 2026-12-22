@@ -1287,7 +1287,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		sandbox, "", fixture.workspaceRoot);
 	string failure = startupFailure;
 	bool genericExit = stoppedByUser || (execFailureAtExit.isNull && startupFailure.length == 0);
-	scope (exit) runner.cleanupTaskLaunch(task);
+	scope (exit) task.releaseLaunch();
 
 	auto agent = new DeferredExitTestAgent;
 	if (failDuringCreate)
@@ -1730,7 +1730,7 @@ unittest
 		task.status = TaskStatus.alive;
 		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 			unrestrictedLaunchTestSandbox(), "", workspace, driver: agent.driver);
-		scope (exit) runner.cleanupTaskLaunch(task);
+		scope (exit) task.releaseLaunch();
 		string persistedStatus, persistedResult;
 		auto lifecycle = TaskLifecycle(
 			getTask: (int tid) => tid in tasks,

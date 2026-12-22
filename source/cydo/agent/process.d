@@ -204,7 +204,9 @@ unittest
 		&& spec.baselineEnv == command.baselineEnv && spec.driverEnv == command.driverEnv);
 
 	ResolvedSandbox sandbox;
-	auto prepared = prepareCommandLaunch(sandbox, "/tmp");
+	auto preparedLease = prepareCommandLaunch(sandbox, "/tmp");
+	scope (exit) preparedLease.release();
+	auto prepared = preparedLease.launch;
 	assert(interactiveLaunch(prepared, argv).has!SandboxInitLaunch);
 }
 
@@ -249,8 +251,12 @@ unittest
 	ResolvedSandbox firstSandbox, secondSandbox;
 	firstSandbox.env = ["CODEX_HOME": "/tmp/first"];
 	secondSandbox.env = ["CODEX_HOME": "/tmp/second"];
-	auto first = prepareCommandLaunch(firstSandbox, "/tmp");
-	auto second = prepareCommandLaunch(secondSandbox, "/tmp");
+	auto firstLease = prepareCommandLaunch(firstSandbox, "/tmp");
+	scope (exit) firstLease.release();
+	auto first = firstLease.launch;
+	auto secondLease = prepareCommandLaunch(secondSandbox, "/tmp");
+	scope (exit) secondLease.release();
+	auto second = secondLease.launch;
 	auto left = interactiveLaunch(first, argv);
 	auto right = interactiveLaunch(second, argv);
 	assert(invocationIdentity(left) != invocationIdentity(right));

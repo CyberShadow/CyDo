@@ -634,11 +634,10 @@ unittest
 		sandbox.isolate_filesystem = true;
 		sandbox.runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 		auto profile = resolveNativeHistoryProfile(sandbox, rule);
-		auto launch = prepareProcessLaunch(sandbox, rule, profile, "");
-		scope (exit)
-			foreach (tempFile; launch.sandbox.tempFiles)
-				if (exists(tempFile))
-					remove(tempFile);
+		auto launchLease = prepareProcessLaunch(sandbox, rule, profile, "");
+		scope (exit) launchLease.release();
+		auto launch = launchLease.launch;
+
 		if (configuredHome !is null)
 			assert(launch.sandbox.env["HOME"] == alternateHome);
 		if (expectedSkills !is null)

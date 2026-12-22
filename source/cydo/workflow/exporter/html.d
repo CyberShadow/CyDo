@@ -32,25 +32,23 @@ private string[] driverServedEvents(DriverServedHistoryAgent driver,
 {
 	import ae.net.asockets : socketManager;
 	import ae.utils.promise : resolve;
-	import cydo.runtime.launch.sandbox : cleanup, prepareProcessLaunch;
-	import cydo.runtime.launch.types : ProcessLaunch;
+	import cydo.runtime.launch.sandbox : prepareProcessLaunch;
+	import cydo.runtime.launch.types : LaunchLease;
 
-	ProcessLaunch launch;
-	bool launched;
+	LaunchLease lease;
 	DriverHistory history;
 	Exception failure;
 	driver.loadHistory(t.agentSessionId, resolved.profile, () => null, delegate const(bool[string])() => null, () {
-		launch = prepareProcessLaunch(resolved.sandbox, resolved.rule, resolved.profile,
+		lease = prepareProcessLaunch(resolved.sandbox, resolved.rule, resolved.profile,
 			"", checkedAgentExecutable(driver, resolved.sandbox));
-		launched = true;
 		SessionConfig config;
 		config.workspace = t.workspace;
-		return resolve(new DriverHistoryLaunch(t.tid, DriverHistoryLockPolicy.failIfBusy, launch, config));
+		return resolve(new DriverHistoryLaunch(t.tid, DriverHistoryLockPolicy.failIfBusy, lease.launch, config));
 	}).then((DriverHistory loaded) { history = loaded; },
 		(Exception e) { failure = e; }).ignoreResult();
 	socketManager.loop();
-	if (launched)
-		cleanup(launch.sandbox);
+	if (lease !is null)
+		lease.release();
 	if (failure !is null)
 		throw new Exception("Cannot export task " ~ t.tid.to!string
 			~ ": session history is unavailable: " ~ failure.msg);

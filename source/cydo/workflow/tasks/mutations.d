@@ -57,8 +57,7 @@ import cydo.workflow.history.jsonl_store : countedHistoryRowsAfter, historyRowAt
 import cydo.agent.contract : HistoryAccess, TaskHistoryResolution, TaskHistoryResolutionKind;
 import cydo.workflow.sessions.task_runner : CodexForkSourceOperation, GitMetadataSource, HistoryOwner, LaunchGitProbes, NativeHistorySourceOperation,
 	HistoryOperationLaunchContext, HistorySourceLaunch, NativeHistorySource, TaskAction, TaskRefusal, TaskActionDecision, TaskSessionLaunch, undoRequiresHistoryChild;
-import cydo.runtime.launch.types : ProcessLaunch;
-import cydo.runtime.launch.sandbox : cleanup;
+import cydo.runtime.launch.types : LaunchLease, ProcessLaunch;
 import cydo.runtime.config : AgentDriver;
 
 import cydo.workflow.sessions.capabilities : taskCapabilities;
@@ -1317,15 +1316,16 @@ private:
 		int childTid = -1;
 		bool bindingCommitted;
 		ProcessLaunch childLaunch;
-		bool ownsChildLaunch;
+		LaunchLease childLease;
 		bool settled;
 
 		void cleanupChildLaunch()
 		{
-			if (!ownsChildLaunch)
-				return;
-			ownsChildLaunch = false;
-			cleanup(childLaunch.sandbox);
+			if (childLease !is null)
+			{
+				childLease.release();
+				childLease = null;
+			}
 		}
 
 		void cleanupFailure()
@@ -1436,7 +1436,7 @@ private:
 
 			auto launch = host_.prepareHistoryOperationLaunch(childTid, destination);
 			childLaunch = launch.processLaunch;
-			ownsChildLaunch = true;
+			childLease = launch.lease;
 			enforce(childLaunch.nativeHistoryProfile == destination.history.profile,
 				mutation.ownerName ~ " native fork child launch must use the captured destination profile");
 
@@ -2828,12 +2828,12 @@ private:
 		assert(plan.mechanism == HistoryOperationMechanism.jsonl,
 			"JSONL undo execution requires the JSONL mechanism");
 		auto rewindLaunch = capturedLiveLaunch;
-		bool ownsFreshLaunch;
+		LaunchLease freshLease;
 		if (json.revert_files && rewindLaunch.nativeHistoryProfile.root.length == 0)
 		{
 			auto fresh = host_.prepareHistoryOperationLaunch(tid, destination);
 			rewindLaunch = fresh.processLaunch;
-			ownsFreshLaunch = true;
+			freshLease = fresh.lease;
 		}
 		void applyUndo(string rewindOutput, Nullable!FileRevertSkips skipped = Nullable!FileRevertSkips.init)
 		{
@@ -2884,8 +2884,8 @@ private:
 
 		void releaseLaunch()
 		{
-			if (ownsFreshLaunch)
-				cleanup(rewindLaunch.sandbox);
+			if (freshLease !is null)
+				freshLease.release();
 		}
 		scope (failure) releaseLaunch();
 		return ta.rewindFiles(access.sessionId, plan.entry.boundary.checkpoint_uuid, rewindLaunch)
@@ -6728,12 +6728,13 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		},
 		prepareHistoryOperationLaunch: (int id, HistoryOperationLaunchContext captured) {
 			assert(probeInsideDead && id == tid && captured.history.profile == profile);
+			auto lease = launch.ownArtifacts();
 			if (holdRewind)
 			{
 				write(ownedFile, "fresh rewind launch");
-				launch.sandbox.tempFiles = [ownedFile];
+				launch.artifacts.adopt(ownedFile);
 			}
-			return TaskSessionLaunch(launch, SessionConfig.init);
+			return TaskSessionLaunch(launch, SessionConfig.init, lease: lease);
 		},
 		holdTaskDead: (int, Promise!void delegate() granted, EndMode) {
 			return task.processQueue.requestDead(() {

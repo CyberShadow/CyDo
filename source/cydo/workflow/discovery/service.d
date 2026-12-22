@@ -27,8 +27,8 @@ import cydo.domain.storage.persistence : Durability, Persistence;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.workflow.discovery.scanner : discoveryProjectName;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext;
-import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, ProcessLaunch, ResolvedSandbox;
-import cydo.runtime.launch.sandbox : cleanup, cydoBinaryPath, prepareCommandLaunch, prepareProcessLaunch, renderCommand,
+import cydo.runtime.launch.types : LaunchLease, RuntimeDirBase, NativeHistoryProfile, ProcessLaunch, ResolvedSandbox;
+import cydo.runtime.launch.sandbox : cydoBinaryPath, prepareCommandLaunch, prepareProcessLaunch, renderCommand,
 	resolveSandboxForDiscovery;
 import cydo.protocol : ProjectInfo, WorkspaceDiscoveryState, WorkspaceInfo;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver;
@@ -246,7 +246,7 @@ class DiscoveryService
 		updateScanStatus();
 
 		WorkspaceDiscoveryJob[] jobs;
-		ResolvedSandbox[] sandboxes;
+		LaunchLease[] leases;
 		WorkspaceDiscoveryOutcome[] prepFailures;
 		foreach (ref ws; workspaces)
 		{
@@ -255,8 +255,9 @@ class DiscoveryService
 				auto sandbox = resolveSandboxForDiscovery(
 					config.sandbox, ws.sandbox, ws.root, ws.name);
 				sandbox.runtimeBase = host_.runtimeBase;
-				scope (failure) cleanup(sandbox);
-				auto launch = prepareCommandLaunch(sandbox, "/");
+				auto lease = prepareCommandLaunch(sandbox, "/");
+				scope (failure) lease.release();
+				auto launch = lease.launch;
 				import cydo.foundation.platform.process : ProcessStream;
 
 				launch.core.stdout = ProcessStream.pipe;
@@ -266,7 +267,7 @@ class DiscoveryService
 						ws.project_discovery.recurse_when]
 					~ ws.exclude;
 				jobs ~= WorkspaceDiscoveryJob(ws.name, launch);
-				sandboxes ~= sandbox;
+				leases ~= lease;
 			}
 			catch (Exception e)
 				prepFailures ~= WorkspaceDiscoveryOutcome(ws.name, false, e.msg);
@@ -276,8 +277,8 @@ class DiscoveryService
 			auto paths = outcomes.map!(outcome => outcome.projects).joiner.map!(project => project.path).array;
 			return host_.admitProjects(paths).then(() => outcomes);
 		}).then((WorkspaceDiscoveryOutcome[] outcomes) {
-			foreach (ref sandbox; sandboxes)
-				cleanup(sandbox);
+			foreach (lease; leases)
+				lease.release();
 			if (generation != discoveryGeneration_)
 				return;
 
@@ -328,8 +329,8 @@ class DiscoveryService
 			}
 			updateScanStatus();
 		}, (Exception e) {
-			foreach (ref sandbox; sandboxes)
-				cleanup(sandbox);
+			foreach (lease; leases)
+				lease.release();
 			if (generation == discoveryGeneration_)
 				throw e;
 		}).except(&failFast).ignoreResult();
@@ -666,10 +667,10 @@ class DiscoveryService
 				auto resolved = host_.resolveCurrentNativeHistoryContext(group.agent, group.producingContexts[0]);
 				enforce(resolved.profile.sameHistory(group.profile),
 					"Native history profile changed before session discovery");
-				auto launch = prepareProcessLaunch(resolved.sandbox, resolved.rule, resolved.profile,
+				auto lease = prepareProcessLaunch(resolved.sandbox, resolved.rule, resolved.profile,
 					"", checkedAgentExecutable(group.agent, resolved.sandbox));
-				scope (exit) cleanup(launch.sandbox);
-				return metadataAgent.listNativeSessionMetadata(launch).await;
+				scope (exit) lease.release();
+				return metadataAgent.listNativeSessionMetadata(lease.launch).await;
 			}
 			catch (Exception e)
 			{

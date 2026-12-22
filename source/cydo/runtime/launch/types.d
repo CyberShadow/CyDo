@@ -81,7 +81,6 @@ struct ResolvedSandbox
 	EnvironmentEntry[] driverEnv;
 	string gitName;
 	string gitEmail;
-	string[] tempFiles;
 	string sharedTmpPath;
 	RuntimeDirBase runtimeBase;
 	Nullable!(string[]) bwrapCandidates;
@@ -145,8 +144,81 @@ struct LinuxLaunchRecipe
 	string gitOverlay;
 }
 
+/// Temporary files shared by the explicit holders of one rendered launch.
+final class LaunchArtifacts
+{
+	private string[] files_;
+	private size_t holders_;
+
+	version (unittest) @property const(string)[] files() const { return files_; }
+
+	void adopt(string path)
+	{
+		assert(holders_ > 0);
+		files_ ~= path;
+	}
+
+	private void release()
+	{
+		import std.file : remove;
+		import std.logger : warningf;
+
+		assert(holders_ > 0);
+		if (--holders_ == 0)
+		{
+			foreach (path; files_)
+			{
+				try
+					remove(path);
+				catch (Exception error)
+					warningf("sandbox: failed to remove temp file %s: %s", path, error.msg);
+			}
+			files_ = null;
+		}
+	}
+}
+
+final class LaunchLease
+{
+	private ProcessLaunch launch_;
+
+	private this(ProcessLaunch launch)
+	{
+		launch_ = launch;
+		++launch_.artifacts.holders_;
+	}
+
+	@property ProcessLaunch launch()
+	{
+		assert(launch_.artifacts !is null);
+		return launch_;
+	}
+
+	void release()
+	{
+		assert(launch_.artifacts !is null);
+		launch_.artifacts.release();
+		launch_ = ProcessLaunch.init;
+	}
+}
+
 struct ProcessLaunch
 {
+	LaunchArtifacts artifacts;
+
+	package(cydo) LaunchLease ownArtifacts()
+	{
+		assert(artifacts is null);
+		artifacts = new LaunchArtifacts;
+		return new LaunchLease(this);
+	}
+
+	LaunchLease hold()
+	{
+		assert(artifacts !is null && artifacts.holders_ > 0);
+		return new LaunchLease(this);
+	}
+
 	ResolvedSandbox preProfileSandbox;
 	ResolvedSandbox sandbox;
 	NativeHistoryRule nativeHistoryRule;

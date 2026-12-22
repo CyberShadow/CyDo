@@ -121,7 +121,7 @@ import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, renderResolvedEnv
 version (unittest) import cydo.workflow.tools.backend : RecordingEnricher, awaitTestMailboxEvent, makeTestWorkflowToolsBackend;
 import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
-import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
+import cydo.runtime.launch.sandbox : resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : copyTaskTypeDefinition, DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
@@ -1425,6 +1425,7 @@ unittest
 		assert(0, "non-Git project is masked");
 	}
 
+	app.tasks[41].releaseLaunch();
 	app.tasks[41].agentName = "claude";
 	auto claudeLaunch = runner.prepareTaskSessionLaunch(41, new TestClaudePromptAgent(),
 		currentTypeDef());
@@ -1444,9 +1445,11 @@ unittest
 	}
 	assert(claudeLaunch.sessionConfig.appendSystemPrompt == codexPrompt);
 
+	app.tasks[41].releaseLaunch();
 	app.tasks[41].agentName = "copilot";
 	auto copilotLaunch = runner.prepareTaskSessionLaunch(41, new TestCopilotPromptAgent(),
 		currentTypeDef());
+	scope (exit) app.tasks[41].releaseLaunch();
 	auto copilotProjectMode = copilotLaunch.processLaunch.sandbox.paths.exact(projectPath);
 	assert(!copilotProjectMode.isNull);
 	final switch (copilotProjectMode.get.effectiveMode)
@@ -1627,7 +1630,9 @@ unittest
 	catalog.reloadGlobal();
 	catalog.reloadProject(projectPath);
 	typeDef = catalog.getTaskTypesForProject(projectPath).byName("parent");
+	tasks[7].releaseLaunch();
 	runner.prepareTaskSessionLaunch(7, agent, typeDef);
+	scope (exit) tasks[7].releaseLaunch();
 	assert(reportedViolations.length == 2);
 	assert(reportedViolations[1].length == 0);
 }

@@ -866,8 +866,8 @@ unittest
 
 		write(temp, "");
 		OperationLaunch launch;
-		launch.owned = true;
-		launch.launch.sandbox.tempFiles = [temp];
+		launch.owned = launch.launch.ownArtifacts();
+		launch.launch.artifacts.adopt(temp);
 		pending.fulfill(launch);
 		drainNextTicks();
 		assert(slot.probe is null && f.woke is null, cancel);
@@ -911,8 +911,8 @@ unittest
 	auto temp = buildPath(scratch.path, "launch-temp");
 	write(temp, "");
 	OperationLaunch launch;
-	launch.owned = true;
-	launch.launch.sandbox.tempFiles = [temp];
+	launch.owned = launch.launch.ownArtifacts();
+	launch.launch.artifacts.adopt(temp);
 
 	f.enter("exit 0", 1);
 	assert(f.waits.checkNow(f.tid) is null);
@@ -955,8 +955,8 @@ unittest
 	auto temp = buildPath(scratch.path, "launch-temp");
 	write(temp, "");
 	OperationLaunch launch;
-	launch.owned = true;
-	launch.launch.sandbox.tempFiles = [temp];
+	launch.owned = launch.launch.ownArtifacts();
+	launch.launch.artifacts.adopt(temp);
 	pending.fulfill(launch);
 	drainNextTicks();
 	assert(slot.probe is null && !exists(temp));

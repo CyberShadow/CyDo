@@ -10650,7 +10650,9 @@ private void testSharedCodexMemoryExit(bool oneShotFirst, bool holdOnReap = fals
 	import cydo.runtime.launch.types : ResolvedSandbox;
 
 	ResolvedSandbox sandbox;
-	auto launch = prepareCommandLaunch(sandbox, "");
+	auto launchLease = prepareCommandLaunch(sandbox, "");
+	scope (exit) launchLease.release();
+	auto launch = launchLease.launch;
 	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
 	launch.executablePath = buildPath(scratch.path, "app-server");
 	write(launch.executablePath, "#!/bin/sh\n" ~ q"SH
