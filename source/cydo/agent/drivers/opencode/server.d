@@ -19,7 +19,7 @@ import ae.sys.dataset : DataVec;
 import ae.utils.array : asBytes;
 import ae.utils.promise : Promise;
 
-import cydo.agent.process : AgentProcess, FramingMode, InteractiveLaunch, ProcessPurpose, ProcessSpec;
+import cydo.agent.process : AgentProcess, FramingMode, SpawnInvocation, ProcessPurpose, ProcessSpec;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONRequired, jsonParse, toJson;
 
 /// Explicit event-type subscription list for `GET /api/event?types=...`.
@@ -578,10 +578,10 @@ final class OpencodeServerLease
 	version (unittest)
 	void start(string[] args, string[string] env, string workDir)
 	{
-		start(InteractiveLaunch(ProcessSpec(args, env, workDir)));
+		start(SpawnInvocation.directForTest(ProcessSpec(args, env, workDir)));
 	}
 
-	void start(InteractiveLaunch launch, ProcessPurpose purpose = ProcessPurpose.agent)
+	void start(SpawnInvocation launch, ProcessPurpose purpose = ProcessPurpose.agent)
 	{
 		enforce(lifecycle_ == Lifecycle.initial,
 			lifecycle_ == Lifecycle.started

@@ -29,7 +29,7 @@ version (unittest) import ae.sys.data : Data;
 version (unittest) import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode,
 	JsonRpcRequest;
 
-import cydo.agent.process : ExecFailure, ProcessPurpose, SandboxInitLaunch, interactiveLaunch;
+import cydo.agent.process : ExecFailure, ProcessPurpose, SpawnInvocation, TaskSpawnOptions;
 import cydo.agent.sdk : SdkHost, SdkProcess, SdkSessionHandler,
 	SdkPermissionResult, HandlePermissionRequestParams,
 	SdkEvent, EmptyResult;
@@ -345,8 +345,8 @@ class CopilotAgent : DriverServedHistoryAgent
 			: executableName(launch.sandbox.env);
 		string[] copilotArgs = [copilotBin, "--headless", "--no-auto-update", "--stdio"];
 
-		return new SdkProcess(interactiveLaunch(launch, copilotArgs,
-			launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice),
+		return new SdkProcess(SpawnInvocation.forTask(launch, copilotArgs,
+			TaskSpawnOptions(memoryScopeSlice: launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice)),
 			"copilot", purpose: purpose, host: host);
 	}
 
@@ -1079,7 +1079,7 @@ class CopilotAgent : DriverServedHistoryAgent
 				auto config = buildPath(profile, "config.json");
 				if (exists(config))
 					copy(config, buildPath(configDir, "config.json"));
-				srv = new SdkProcess(interactiveLaunch(launch, copilotArgs, reportBwrapChild: false),
+				srv = new SdkProcess(SpawnInvocation.forTask(launch, copilotArgs, TaskSpawnOptions(reportBwrapChild: false)),
 					"copilot", &removeConfigDir);
 			}
 			catch (Exception e)
@@ -6243,7 +6243,7 @@ unittest
 	stdThreadLocalLog = signalLog;
 
 	enum sessionId = "terminate";
-	auto server = new SdkProcess(SandboxInitLaunch([], ["sh", "-c",
+	auto server = new SdkProcess(SpawnInvocation.wrappedForTest([], ["sh", "-c",
 		"trap 'exit 42' TERM; echo ready >&2; while IFS= read -r line; do :; done; exit 4"]),
 		null, null, "copilot");
 	auto session = new CopilotSession(server, sessionId, "model", "/work");
@@ -6275,7 +6275,7 @@ version (linux) unittest
 
 	enum executable = "/nonexistent/copilot";
 	enum sessionId = "missing-executable";
-	auto server = new SdkProcess(SandboxInitLaunch([], [executable]), null, null, "copilot");
+	auto server = new SdkProcess(SpawnInvocation.wrappedForTest([], [executable]), null, null, "copilot");
 	auto session = new CopilotSession(server, sessionId, "model", "/work");
 	server.registerSession(sessionId, session);
 	AgentSession agentSession = session;
@@ -6294,7 +6294,7 @@ version (linux) unittest
 version (linux) unittest
 {
 	enum sessionId = "local-startup-failure";
-	auto server = new SdkProcess(SandboxInitLaunch([], ["/bin/cat"]), null, null, "copilot");
+	auto server = new SdkProcess(SpawnInvocation.wrappedForTest([], ["/bin/cat"]), null, null, "copilot");
 	auto failing = new CopilotSession(server, sessionId, "model", "/work");
 	server.registerSession(sessionId, failing);
 
@@ -6528,7 +6528,7 @@ unittest
 	SdkProcess server;
 	auto handshake = new FixtureExitHandshake("Copilot SDK exit after writer loss", { server.kill(); });
 	scope (exit) handshake.dispose();
-	server = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", q"SCRIPT
+	server = new SdkProcess(SpawnInvocation.wrappedForTest([], ["sh", "-c", q"SCRIPT
 trap 'touch "$1"; exit 42' TERM
 IFS= read -r ping || exit 1
 payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":"2026-07-24T00:00:00Z","protocolVersion":4}}'
@@ -6819,7 +6819,7 @@ unittest
 		owner.kill();
 	});
 	scope (exit) handshake.dispose();
-	owner = new SdkProcess(SandboxInitLaunch([], ["sh", "-c",
+	owner = new SdkProcess(SpawnInvocation.wrappedForTest([], ["sh", "-c",
 		q"SCRIPT
 IFS= read -r header || exit 1
 payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":"2026-07-24T00:00:00Z","protocolVersion":4}}'
@@ -6868,7 +6868,7 @@ unittest
 	write(dir ~ "/cgroup.procs", "");
 	write(dir ~ "/cgroup.freeze", "0");
 
-	auto server = new SdkProcess(SandboxInitLaunch([], ["bash", "-ec", q"SH
+	auto server = new SdkProcess(SpawnInvocation.wrappedForTest([], ["bash", "-ec", q"SH
 		read_frame() {
 			IFS= read -r header && IFS= read -r separator || return
 			length="${header#Content-Length: }"
@@ -6955,7 +6955,7 @@ unittest
 		write(dir ~ "/cgroup.procs", "");
 		auto release = buildPath(scratch.path, "release");
 
-		auto server = new SdkProcess(SandboxInitLaunch([], ["bash", "-c", q"SH
+		auto server = new SdkProcess(SpawnInvocation.wrappedForTest([], ["bash", "-c", q"SH
 			read_frame() {
 				IFS= read -r header && IFS= read -r separator || return
 				length="${header#Content-Length: }"

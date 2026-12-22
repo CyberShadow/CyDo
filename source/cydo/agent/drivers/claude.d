@@ -35,7 +35,7 @@ import cydo.domain.usage.claude_usage : ClaudePushWindows, parseClaudeUsageRepor
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
-import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, interactiveLaunch;
+import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, SpawnInvocation, TaskSpawnOptions;
 import cydo.agent.session : ResourceSessionCallbacks, AgentSession, McpStatusSession, McpStatusReply, EndingCause, SessionEnding, StartupEndingHold, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
 	PermissionPromptSession, SubmissionHistoryCancelled, ToolPermissionRequest, betweenTurnsRejection, InputState, LiveSwitchStateObserver, LiveSwitchSession, NativeModelRefusal, OpenedModelReport;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
@@ -3020,7 +3020,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		resumeSessionId_ = resumeSessionId;
 
 		auto args = buildSessionArgs(executablePath, resumeSessionId, mcpConfigPath, config);
-		process = new AgentProcess(interactiveLaunch(launch, args, memoryScopeSlice),
+		process = new AgentProcess(SpawnInvocation.forTask(launch, args, TaskSpawnOptions(memoryScopeSlice: memoryScopeSlice)),
 			logName: "claude");
 		process.onStateChanged = &notifyPublishedStateChanged;
 

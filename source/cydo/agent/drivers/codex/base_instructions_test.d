@@ -109,7 +109,7 @@ version (linux)
 {
 	import ae.net.asockets : socketManager;
 	import cydo.agent.drivers.codex.base_instructions : runCodexModelCatalog;
-	import cydo.agent.process : DiagnosticTestLogger, InteractiveLaunch, ProcessSpec, SandboxInitLaunch;
+	import cydo.agent.process : DiagnosticTestLogger, SpawnInvocation, ProcessSpec;
 	import std.logger.core : LogLevel, stdThreadLocalLog;
 
 	@("Codex model catalog traces lifecycle and byte counts without tracing its payload")
@@ -130,8 +130,8 @@ version (linux)
 		auto script = format(`printf '%%s%%s %%0%dd%%s' "$1" "$2" 0 "$3"`, paddingBytes);
 
 		auto argv = ["sh", "-c", script, "test", head, markerTail, tail];
-		foreach (variant, launch; [InteractiveLaunch(ProcessSpec(argv)),
-			InteractiveLaunch(SandboxInitLaunch([], argv))])
+		foreach (variant, launch; [SpawnInvocation.directForTest(ProcessSpec(argv)),
+			SpawnInvocation.wrappedForTest([], argv)])
 		{
 			auto previousLog = stdThreadLocalLog;
 			scope (exit) stdThreadLocalLog = previousLog;
@@ -179,7 +179,7 @@ version (linux)
 		stdThreadLocalLog = log;
 
 		Exception rejection;
-		runCodexModelCatalog(InteractiveLaunch(SandboxInitLaunch([], ["sh", "-c", `printf '%s' "$1"`, "test", payload])))
+		runCodexModelCatalog(SpawnInvocation.wrappedForTest([], ["sh", "-c", `printf '%s' "$1"`, "test", payload]))
 			.then((CodexModelCatalog) { assert(false, "Invalid catalog fulfilled"); },
 				(Exception e) { rejection = e; }).ignoreResult();
 		socketManager.loop();
@@ -195,7 +195,7 @@ version (linux)
 	unittest
 	{
 		Exception rejection;
-		runCodexModelCatalog(InteractiveLaunch(SandboxInitLaunch([], ["sh", "-c", "echo catalog-error >&2; exit 3"])))
+		runCodexModelCatalog(SpawnInvocation.wrappedForTest([], ["sh", "-c", "echo catalog-error >&2; exit 3"]))
 			.then((CodexModelCatalog) { assert(false, "Failed catalog command fulfilled"); },
 				(Exception e) { rejection = e; }).ignoreResult();
 		socketManager.loop();

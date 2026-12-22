@@ -21,13 +21,16 @@ import cydo.foundation.platform.process : ProcessStream;
 import cydo.foundation.platform.process : describeOsProcess;
 version (Posix) import cydo.foundation.platform.process : closeProcessFd, dupPipe, PreparedProcessStdio, ProcessSignal,
 	prepareProcessStdio, signalAgentTree, spawnDetached;
-version (linux) import cydo.foundation.platform.process : bufferedPipeBytes, createReportPipe,
+version (linux) import cydo.foundation.platform.process : bufferedPipeBytes,
 	inheritReportPipes;
 import std.typecons : Nullable;
-version (linux) import std.sumtype : SumType, get, has, match;
 
-import cydo.runtime.launch.sandbox_renderer : renderWrapper, resolvedProcessSpec, usesLinuxWrapper;
-import cydo.runtime.launch.types : LaunchLease, LinuxLaunchRecipe, MemoryKill, ProcessLaunch;
+public import cydo.runtime.launch.invocation : SpawnInvocation, TaskSpawnOptions,
+	invocationArgv, invocationIdentity, withArgv;
+import cydo.runtime.launch.invocation : SetupPhase, advanceSetupPhase, lowerInvocation;
+version (unittest) import cydo.runtime.launch.invocation : setupFaultForTest;
+version (unittest) import cydo.runtime.launch.sandbox_renderer : resolvedProcessSpec;
+import cydo.runtime.launch.types : LaunchLease, MemoryKill, ProcessLaunch;
 version (linux) import cydo.runtime.launch.scope_holder : ScopeHolder;
 
 version (Posix) import ae.net.asockets : FileConnection;
@@ -48,143 +51,6 @@ import ae.utils.promise : Promise, reject;
 import ae.net.jsonrpc.codec : JsonRpcCodec;
 import ae.net.jsonrpc.contentlength : ContentLengthAdapter;
 
-/// A command launched through wrappers and sandbox-init.
-struct SandboxInitLaunch
-{
-	ProcessLaunch processLaunch;
-	private string[] wrapper;
-	private Nullable!LinuxLaunchRecipe recipe;
-	ProcessSpec core;
-	// These are the sandbox launcher inputs. The wrapper determines the
-	// child's environment and cwd, independently of its own.
-	string[string] launcherEnv;
-	string launcherCwd;
-	Nullable!size_t bwrapIndex;
-	string memoryScopeSlice;
-	bool requireNonInitParent;
-	ProcessResourceLimits resourceLimits;
-
-	string[] wrapperArgs()
-	{
-		return wrapper is null && !recipe.isNull ? renderWrapper(recipe.get, core) : wrapper;
-	}
-
-	@property inout(string[]) argv() inout { return core.argv; }
-	@property void argv(string[] value) { core.argv = value; }
-
-	this(string[] wrapper, ProcessSpec core, Nullable!size_t bwrapIndex = Nullable!size_t.init,
-		string memoryScopeSlice = null, bool requireNonInitParent = false,
-		ProcessResourceLimits resourceLimits = ProcessResourceLimits.init)
-	{
-		this.wrapper = wrapper;
-		this.core = core;
-		this.bwrapIndex = bwrapIndex;
-		this.memoryScopeSlice = memoryScopeSlice;
-		this.requireNonInitParent = requireNonInitParent;
-		this.resourceLimits = resourceLimits;
-	}
-
-	this(string[] wrapper, string[] command, Nullable!size_t bwrapIndex = Nullable!size_t.init,
-		string memoryScopeSlice = null, bool requireNonInitParent = false,
-		ProcessResourceLimits resourceLimits = ProcessResourceLimits.init)
-	{
-		this(wrapper, ProcessSpec(command), bwrapIndex, memoryScopeSlice, requireNonInitParent, resourceLimits);
-	}
-}
-
-version (linux)
-	alias InteractiveLaunch = SumType!(ProcessSpec, SandboxInitLaunch);
-else
-	alias InteractiveLaunch = ProcessSpec;
-
-InteractiveLaunch interactiveLaunch(ref ProcessLaunch launch, string[] argv,
-	string memoryScopeSlice = null, bool requireNonInitParent = false,
-	bool reportBwrapChild = true, EnvironmentEntry[] driverEnv = null,
-	bool useChildEnvForLauncher = false, bool useChildCwdForLauncher = false)
-{
-	auto core = resolvedProcessSpec(launch, argv);
-	if (driverEnv.length)
-		core.driverEnv = core.driverEnv ~ driverEnv;
-	version (linux)
-		if (usesLinuxWrapper(launch))
-		{
-			Nullable!size_t bwrapIndex;
-			if (reportBwrapChild && launch.recipe.bwrapArgs.length)
-				bwrapIndex = launch.recipe.scopeArgs.length;
-			auto wrapped = SandboxInitLaunch(null, core, bwrapIndex, memoryScopeSlice, requireNonInitParent);
-			wrapped.recipe = launch.recipe;
-			wrapped.processLaunch = launch;
-			version (unittest)
-				wrapped.wrapper = launch.testWrapper;
-			if (useChildEnvForLauncher)
-			{
-				wrapped.launcherEnv = core.env.dup;
-				foreach (entry; core.driverEnv)
-					wrapped.launcherEnv[entry.name] = entry.value;
-			}
-			if (useChildCwdForLauncher)
-				wrapped.launcherCwd = core.cwd;
-			return InteractiveLaunch(wrapped);
-		}
-
-	version (linux) return InteractiveLaunch(core);
-	else return core;
-}
-
-const(string[]) invocationArgv(ref const InteractiveLaunch launch)
-{
-	version (linux)
-		return launch.match!((ref const ProcessSpec spec) => spec.argv,
-			(ref const SandboxInitLaunch wrapped) => wrapped.argv);
-	else
-		return launch.argv;
-}
-
-InteractiveLaunch withArgv(InteractiveLaunch launch, string[] argv)
-{
-	version (linux)
-		launch.match!((ref ProcessSpec spec) { spec.argv = argv; },
-			(ref SandboxInitLaunch wrapped) { wrapped.argv = argv; });
-	else
-		launch.argv = argv;
-	return launch;
-}
-
-/// Identity of every field AgentProcess reads to spawn, excluding descriptors
-/// allocated per child and stdio set by the process owner.
-string invocationIdentity(ref InteractiveLaunch launch)
-{
-	import cydo.foundation.platform.process : nativeProcessEnvironment;
-	import cydo.foundation.json : toJson;
-	import std.algorithm : sort;
-
-	string configuration(string[] argv, const string[string] env, string cwd)
-	{
-		string[][] sortedEnv;
-		foreach (name; env.keys.sort())
-			sortedEnv ~= [name, env[name]];
-		return toJson(argv) ~ "\n" ~ toJson(sortedEnv) ~ "\n" ~ toJson(cwd);
-	}
-
-	string direct(ref ProcessSpec spec)
-	{
-		return "direct\n" ~ configuration(spec.argv, nativeProcessEnvironment(spec), spec.cwd)
-			~ "\n" ~ toJson(spec.replaceEnvironment);
-	}
-
-	version (linux)
-		return launch.match!(direct, (ref SandboxInitLaunch wrapped) {
-			return "wrapped\n" ~ configuration(wrapped.wrapperArgs() ~ wrapped.argv,
-				wrapped.launcherEnv, wrapped.launcherCwd)
-				~ "\n" ~ toJson(wrapped.bwrapIndex)
-				~ "\n" ~ toJson(wrapped.memoryScopeSlice)
-				~ "\n" ~ toJson(wrapped.requireNonInitParent)
-				~ "\n" ~ toJson(wrapped.resourceLimits);
-		});
-	else
-		return direct(launch);
-}
-
 version (linux)
 @("Interactive and command launch lowerings agree on a direct specification")
 unittest
@@ -198,9 +64,9 @@ unittest
 		driverEnv: [EnvironmentEntry("EXTRA", "after")]);
 	auto argv = ["/bin/true"];
 	auto command = renderCommand(launch, resolvedProcessSpec(launch, argv));
-	auto interactive = interactiveLaunch(launch, argv);
-	assert(interactive.has!ProcessSpec);
-	auto spec = interactive.get!ProcessSpec;
+	auto interactive = SpawnInvocation.forTask(launch, argv);
+	assert(!interactive.isWrappedForTest);
+	auto spec = interactive.coreForTest;
 	assert(spec.argv == command.argv && spec.env == command.env && spec.cwd == command.cwd);
 	assert(spec.replaceEnvironment == command.replaceEnvironment
 		&& spec.baselineEnv == command.baselineEnv && spec.driverEnv == command.driverEnv);
@@ -209,7 +75,7 @@ unittest
 	auto preparedLease = prepareCommandLaunch(sandbox, "/tmp");
 	scope (exit) preparedLease.release();
 	auto prepared = preparedLease.launch;
-	assert(interactiveLaunch(prepared, argv).has!SandboxInitLaunch);
+	assert(SpawnInvocation.forTask(prepared, argv).isWrappedForTest);
 }
 
 version (linux)
@@ -220,7 +86,7 @@ unittest
 	import std.exception : assertThrown;
 
 	assertThrown!AssertError(new AgentProcess(
-		SandboxInitLaunch(null, ProcessSpec(["/bin/true"], ["K": "V"], "/tmp"))));
+		SpawnInvocation.wrappedForTest(null, ProcessSpec(["/bin/true"], ["K": "V"], "/tmp"))));
 }
 
 version (linux)
@@ -236,7 +102,7 @@ unittest
 	launch.core.cwd = "/tmp";
 	string directIdentity()
 	{
-		auto invocation = interactiveLaunch(launch, argv);
+		auto invocation = SpawnInvocation.forTask(launch, argv);
 		return invocationIdentity(invocation);
 	}
 	auto original = directIdentity();
@@ -259,8 +125,8 @@ unittest
 	auto secondLease = prepareCommandLaunch(secondSandbox, "/tmp");
 	scope (exit) secondLease.release();
 	auto second = secondLease.launch;
-	auto left = interactiveLaunch(first, argv);
-	auto right = interactiveLaunch(second, argv);
+	auto left = SpawnInvocation.forTask(first, argv);
+	auto right = SpawnInvocation.forTask(second, argv);
 	assert(invocationIdentity(left) != invocationIdentity(right));
 }
 
@@ -296,12 +162,6 @@ struct LiveAgentProcess
 			label, pid, now - spawnedAt, yesNo(reaped), execStatusSettled ? "settled" : "unsettled",
 			yesNo(stdoutEOF), yesNo(stderrEOF), yesNo(inputClosed), inputAge, describeOsProcess(pid));
 	}
-}
-
-private enum SetupPhase
-{
-	preparing, execStatusPipe, bwrapInfoPipe, waitPrepared, pipesDuplicated,
-	parentEndsClosed, transportBuilt, execStatusReader, bwrapReportReader, spawning,
 }
 
 version (Posix) private int takeFd(ref int fd) nothrow
@@ -736,7 +596,6 @@ class AgentProcess
 	private AgentRegistration registration;
 	private LaunchLease launchLease;
 	private bool persistenceReader;
-	version (unittest) package(cydo) static void delegate(SetupPhase) setupFaultForTest;
 	private AgentProcessRegistry registry;
 	private ConnectionAdapter stdoutLines;
 	private ConnectionAdapter stderrLines;
@@ -856,89 +715,27 @@ class AgentProcess
 		}
 	}
 
-	version (linux)
-	this(InteractiveLaunch launch, bool noStdin = false, FramingMode mode = FramingMode.ndjson,
+	this(SpawnInvocation launch, bool noStdin = false, FramingMode mode = FramingMode.ndjson,
 		string logName = null, bool rawStderr = false, ProcessPurpose purpose = ProcessPurpose.agent,
 		bool traceMessages = true)
 	{
-		if (launch.has!ProcessSpec)
-			this(launch.get!ProcessSpec, noStdin, mode, logName, rawStderr, purpose, traceMessages);
-		else
-			this(launch.get!SandboxInitLaunch, noStdin, mode, logName, rawStderr, purpose, traceMessages);
-	}
-
-	version (Posix) this(SandboxInitLaunch launch, bool noStdin = false, FramingMode mode = FramingMode.ndjson, string logName = null,
-		bool rawStderr = false,
-		ProcessPurpose purpose = ProcessPurpose.agent, bool traceMessages = true)
-	{
-		assert(!launch.recipe.isNull || launch.wrapper !is null
-			|| (launch.core.env.length == 0 && launch.core.cwd.length == 0
-				&& launch.core.baselineEnv.length == 0 && launch.core.driverEnv.length == 0
-				&& !launch.core.replaceEnvironment),
-			"SandboxInitLaunch needs a wrapper to apply the core environment and cwd");
-		if (launch.processLaunch.artifacts !is null)
-			launchLease = launch.processLaunch.hold();
+		launchLease = launch.holdLaunch();
 		scope (failure)
 			if (launchLease !is null)
 				launchLease.release();
-		configureStdio(launch.core, noStdin);
 		SetupPhase phase;
-		auto label = logName;
+		auto label = setupLabel(launch.argv, logName);
 		try
 		{
-			label = setupLabel(launch.core.argv, logName);
 			advanceSetupPhase(phase, SetupPhase.preparing);
-			version (linux)
-			{
-				import std.conv : to;
-				import cydo.foundation.process : resolveSpawnExecutable;
-				import cydo.runtime.launch.sandbox_renderer : SandboxInitArgs, sandboxInitArgs;
-
-				memoryScopeSlice = launch.memoryScopeSlice;
-				advanceSetupPhase(phase, SetupPhase.execStatusPipe);
-				auto fds = createReportPipe("Create exec status pipe");
-				auto writer = fds[1];
-				scope (exit) closeProcessFd(writer);
-				scope (exit) if (fds[0] >= 0) closeProcessFd(fds[0]);
-
-				auto wrapper = launch.wrapperArgs();
-				int[2] infoFds = [-1, -1];
-				scope (exit) foreach (fd; infoFds)
-					if (fd >= 0) closeProcessFd(fd);
-				if (!launch.bwrapIndex.isNull)
-				{
-					advanceSetupPhase(phase, SetupPhase.bwrapInfoPipe);
-					auto index = launch.bwrapIndex.get + 1;
-					infoFds = createReportPipe("Create bwrap info pipe");
-					wrapper = wrapper[0 .. index] ~ ["--info-fd", infoFds[1].to!string] ~ wrapper[index .. $];
-				}
-				auto childFds = [writer];
-				if (infoFds[1] >= 0)
-					childFds ~= infoFds[1];
-
-				auto command = wrapper
-					~ sandboxInitArgs(SandboxInitArgs(Nullable!int(writer), launch.requireNonInitParent))
-					~ launch.core.argv;
-				command[0] = resolveSpawnExecutable(command[0]);
-				auto args = sandboxInitArgs(SandboxInitArgs(keepFds: childFds,
-					resourceLimits: launch.resourceLimits)) ~ command;
-				label = setupLabel(args, logName);
-				auto process = ProcessSpec(args, launch.launcherEnv, launch.launcherCwd,
-					stdin: launch.core.stdin, stdout: launch.core.stdout, stderr: launch.core.stderr);
-				initialize(process, Config.inheritFDs, noStdin, mode, logName,
-					rawStderr, purpose, traceMessages, label, phase, fds[0], infoFds[0], launch.core.argv[0], childFds);
-			}
-			else
-			{
-				// A native Windows port could report CreateProcess's ERROR_FILE_NOT_FOUND.
-				auto args = launch.wrapperArgs() ~ launch.core.argv;
-				int execStatusFd = -1, bwrapInfoFd = -1;
-				label = setupLabel(args, logName);
-				auto process = ProcessSpec(args, launch.launcherEnv, launch.launcherCwd,
-					stdin: launch.core.stdin, stdout: launch.core.stdout, stderr: launch.core.stderr);
-				initialize(process, Config.none, noStdin, mode, logName,
-					rawStderr, purpose, traceMessages, label, phase, execStatusFd, bwrapInfoFd);
-			}
+			auto lowered = lowerInvocation(launch, noStdin ? ProcessStream.discard : ProcessStream.pipe,
+				ProcessStream.pipe, ProcessStream.pipe, phase);
+			scope (exit) lowered.closeReportPipes();
+			version (linux) memoryScopeSlice = lowered.memoryScopeSlice;
+			label = setupLabel(lowered.process.argv, logName);
+			initialize(lowered.process, lowered.config, noStdin, mode, logName,
+				rawStderr, purpose, traceMessages, label, phase, lowered.execStatusFd,
+				lowered.bwrapInfoFd, lowered.executable, lowered.childFds);
 		}
 		catch (Exception e)
 		{
@@ -952,13 +749,6 @@ class AgentProcess
 		return logName.length || !args.length ? logName : baseName(args[0]);
 	}
 
-	private static void advanceSetupPhase(ref SetupPhase phase, SetupPhase next)
-	{
-		phase = next;
-		version (unittest)
-			if (setupFaultForTest !is null)
-				setupFaultForTest(phase);
-	}
 
 	private void logSetupFailure(string label, ProcessPurpose purpose, SetupPhase phase, Exception error)
 	{
@@ -2055,7 +1845,7 @@ unittest
 				auto fault = new ErrnoException("injected", EMFILE);
 				auto before = openDescriptorTargets();
 				string[] owned;
-				AgentProcess.setupFaultForTest = (SetupPhase phase) {
+				setupFaultForTest = (SetupPhase phase) {
 					if (allowSpawn && phase == SetupPhase.spawning)
 					{
 						owned = ownedTargets(before);
@@ -2079,11 +1869,11 @@ unittest
 						throw fault;
 					}
 				};
-				scope (exit) AgentProcess.setupFaultForTest = null;
+				scope (exit) setupFaultForTest = null;
 				log.messages = null;
 
 				auto failure = sandboxed
-					? collectException(new AgentProcess(SandboxInitLaunch(
+					? collectException(new AgentProcess(SpawnInvocation.wrappedForTest(
 						["sh", "-c", "exit 0", "wrapper"], ["true"], Nullable!size_t(3)), logName: "sandbox probe"))
 					: collectException(new AgentProcess(["sh", "-c", "exit 0"], logName: "plain probe"));
 				if (allowSpawn)
@@ -2108,11 +1898,11 @@ unittest
 		log.messages = null;
 		auto before = openDescriptorTargets();
 		string[] owned;
-		AgentProcess.setupFaultForTest = (SetupPhase phase) {
+		setupFaultForTest = (SetupPhase phase) {
 			if (phase == SetupPhase.spawning)
 				owned = ownedTargets(before);
 		};
-		scope (exit) AgentProcess.setupFaultForTest = null;
+		scope (exit) setupFaultForTest = null;
 		auto failure = collectException!ProcessException(
 			new AgentProcess(["/nonexistent/cydo-spawn-probe"], logName: "spawn probe"));
 		assert(failure !is null);
@@ -2138,14 +1928,14 @@ unittest
 	stdThreadLocalLog = log;
 
 	auto fault = new ErrnoException("Create exec status pipe", EMFILE);
-	AgentProcess.setupFaultForTest = (SetupPhase phase) {
+	setupFaultForTest = (SetupPhase phase) {
 		if (phase == SetupPhase.execStatusPipe)
 			throw fault;
 	};
-	scope (exit) AgentProcess.setupFaultForTest = null;
+	scope (exit) setupFaultForTest = null;
 
 	auto failure = collectException!ErrnoException(
-		new AgentProcess(SandboxInitLaunch([], ["true"]), logName: "fd-limit probe"));
+		new AgentProcess(SpawnInvocation.wrappedForTest([], ["true"]), logName: "fd-limit probe"));
 	assert(failure is fault && failure.errno == EMFILE);
 	assert(log.messages == ["agent process setup failed before spawn: fd-limit probe purpose agent phase execStatusPipe: std.exception.ErrnoException: Create exec status pipe (Too many open files)"]);
 }
@@ -2327,7 +2117,7 @@ SH";
 	{
 		AgentProcess child;
 		assertSpawnPath({
-			child = new AgentProcess(SandboxInitLaunch(
+			child = new AgentProcess(SpawnInvocation.wrappedForTest(
 				["bash", "-c", wrapper, "fake-bwrap", mode], ["sh", "-c", "while :; do :; done"],
 				Nullable!size_t(4)), logName: mode);
 		});
@@ -2378,7 +2168,7 @@ unittest
 	auto signalLog = new SignalLogger;
 	stdThreadLocalLog = signalLog;
 	enum executable = "/nonexistent/cydo-agent";
-	auto child = new AgentProcess(SandboxInitLaunch([], [executable]));
+	auto child = new AgentProcess(SpawnInvocation.wrappedForTest([], [executable]));
 	int[] exits;
 	child.onExit = (int status) { exits ~= status; };
 	child.terminate();
@@ -2419,7 +2209,7 @@ version (linux)
 		import cydo.foundation.testing : assertSpawnPath;
 
 		AgentProcess child;
-		assertSpawnPath({ child = new AgentProcess(SandboxInitLaunch([], command)); });
+		assertSpawnPath({ child = new AgentProcess(SpawnInvocation.wrappedForTest([], command)); });
 		assertThrown!Exception(child.execFailure);
 
 		int[] statuses;
@@ -2475,11 +2265,11 @@ version (linux)
 
 		enum missing = "cydo-missing-launch-wrapper";
 		auto error = collectException!ProcessException(
-			new AgentProcess(SandboxInitLaunch([missing], ["/bin/true"])));
+			new AgentProcess(SpawnInvocation.wrappedForTest([missing], ["/bin/true"])));
 		assert(error !is null && error.msg == "Executable file not found: " ~ missing);
 
-		auto launch = SandboxInitLaunch(["sh", "-c", `exec "$@"`, "wrapper"], ["/bin/sh", "-c", "exit 0"]);
-		launch.launcherEnv = ["PATH": "/nonexistent/cydo-child-path"];
+		auto launch = SpawnInvocation.wrappedForTest(["sh", "-c", `exec "$@"`, "wrapper"], ["/bin/sh", "-c", "exit 0"]);
+		launch = launch.withLauncherForTest(["PATH": "/nonexistent/cydo-child-path"], null);
 		auto child = new AgentProcess(launch);
 		int[] statuses;
 		child.onExit = (int status) { statuses ~= status; };
@@ -2519,7 +2309,7 @@ version (linux)
 
 		AgentProcess child;
 		assertSpawnPath({
-			child = new AgentProcess(SandboxInitLaunch(
+			child = new AgentProcess(SpawnInvocation.wrappedForTest(
 				["/bin/sh", "-c", `echo wrapper; read -r release; exec "$@"`, "wrapper"],
 				["/bin/sh", "-c", `echo "$$"; read -r release`]));
 		});
@@ -3127,8 +2917,8 @@ unittest
 	auto log = new DiagnosticTestLogger(LogLevel.warning);
 	stdThreadLocalLog = log;
 	withAgentProcessRegistryForTest({
-		auto launch = SandboxInitLaunch([], ["/bin/sh", "-c", "echo ready; read -r release; exit 23"]);
-		launch.memoryScopeSlice = "cydo_test.slice";
+		auto launch = SpawnInvocation.wrappedForTest([], ["/bin/sh", "-c", "echo ready; read -r release; exit 23"],
+			memoryScopeSlice: "cydo_test.slice");
 		auto child = new AgentProcess(launch, logName: "unscoped agent");
 		auto fixture = new FixtureProcessCleanup(child);
 		auto guard = HangGuard("unscoped agent exit and registry drain", &fixture.kill);
@@ -4165,7 +3955,7 @@ unittest
 	import cydo.foundation.process : withRaisedTestOpenFileLimit;
 
 	withRaisedTestOpenFileLimit((ulong inherited, ulong raised) {
-		auto child = new AgentProcess(SandboxInitLaunch([], ["/bin/sh", "-c", "ulimit -n"]));
+		auto child = new AgentProcess(SpawnInvocation.wrappedForTest([], ["/bin/sh", "-c", "ulimit -n"]));
 		auto fixture = new FixtureProcessCleanup(child);
 		auto guard = HangGuard("agent open file limit", &fixture.kill);
 		scope (exit) guard.cancel();

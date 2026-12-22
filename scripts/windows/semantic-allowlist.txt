@@ -118,6 +118,7 @@ cydo.runtime.launch.agent_scope
 cydo.runtime.launch.control_directory
 cydo.runtime.launch.environment
 cydo.runtime.launch.helper_jail
+cydo.runtime.launch.invocation
 cydo.runtime.launch.sandbox
 cydo.runtime.launch.sandbox_init
 cydo.runtime.launch.sandbox_materialization

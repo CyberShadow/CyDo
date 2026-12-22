@@ -25,7 +25,7 @@ import cydo.agent.drivers.codex.app_server;
 import cydo.agent.drivers.codex.rpc;
 import cydo.agent.drivers.codex.turn_sequencer : TurnFrameKind, TurnSequencer;
 import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, ProcessEnding, ReadinessQueue,
-	InteractiveLaunch, ProcessSpec, SandboxInitLaunch, invocationArgv, scheduleOwnerExit, withArgv;
+	SpawnInvocation, ProcessSpec, invocationArgv, scheduleOwnerExit, withArgv;
 import cydo.protocol : TranslatedEvent, makeUnrecognizedEvent;
 version (unittest) import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, markdownLiteral;
 import cydo.agent.session : NativeRunHost, NativeRunOutcome, NativeRunView, NativeRunWatch;
@@ -47,7 +47,7 @@ package struct ThreadRelease
 /// deferred behind codec continuations, closes readiness and notifies routes.
 class AppServerProcess : NativeRunHost
 {
-	private InteractiveLaunch launch;
+	private SpawnInvocation launch;
 	private LaunchLease launchLease;
 	package immutable string poolKey;
 	private Observed!AgentProcess process;
@@ -443,7 +443,7 @@ class AppServerProcess : NativeRunHost
 		settleStoppedTrees();
 	}
 
-	this(InteractiveLaunch launch, string poolKey, ProcessLaunch processLaunch)
+	this(SpawnInvocation launch, string poolKey, ProcessLaunch processLaunch)
 	{
 		this.launch = launch;
 		this.poolKey = poolKey;
@@ -463,12 +463,17 @@ class AppServerProcess : NativeRunHost
 		taskRoutes_.notifyPublishedStateChanged();
 	}
 
-	version (unittest) this(SandboxInitLaunch launch)
+	version (unittest) this()
 	{
-		this(InteractiveLaunch(launch), null, ProcessLaunch.init);
+		this(SpawnInvocation.directForTest(ProcessSpec.init));
 	}
 
-	package InteractiveLaunch modelCatalogLaunch()
+	version (unittest) this(SpawnInvocation launch)
+	{
+		this(launch, null, ProcessLaunch.init);
+	}
+
+	package SpawnInvocation modelCatalogLaunch()
 	{
 		return withArgv(launch, [invocationArgv(launch)[0], "debug", "models"]);
 	}
@@ -504,15 +509,7 @@ class AppServerProcess : NativeRunHost
 		version (unittest)
 			if (spawnForTest !is null)
 			{
-				version (linux)
-				{
-					import std.sumtype : match;
-
-					auto argv = launch.match!((ref ProcessSpec spec) => spec.argv,
-						(ref SandboxInitLaunch wrapped) => wrapped.wrapperArgs() ~ wrapped.argv);
-				}
-				else
-					auto argv = launch.argv;
+				auto argv = launch.wrapperArgvForTest();
 				auto connection = spawnForTest(argv);
 				makeTestAppServerProcess(connection, true, this);
 				return;
@@ -1240,7 +1237,7 @@ version (unittest) package(cydo) AppServerProcess makeTestAppServerProcess(
 	IConnection connection, bool startHandshake = false, AppServerProcess server = null)
 {
 	if (server is null)
-		server = new AppServerProcess(SandboxInitLaunch.init);
+		server = new AppServerProcess;
 	server.codec = new AgentRpcCodec(connection, &server.onTransportDisconnect);
 	server.installDispatcher();
 	if (startHandshake)
@@ -1286,7 +1283,7 @@ unittest
 	auto scratch = TestDir("rpc");
 	auto marker = buildPath(scratch.path, "marker");
 	auto release = buildPath(scratch.path, "release");
-	auto server = new AppServerProcess(SandboxInitLaunch(null, ["sh", "-c",
+	auto server = new AppServerProcess(SpawnInvocation.wrappedForTest(null, ["sh", "-c",
 		`trap 'exit 42' TERM; read -r request; exec 1>&-; while IFS= read -r line; do :; done;` ~ rpcChildSurvivalProbe,
 		"test", marker, release]));
 	auto fixture = new FixtureProcessCleanup;
@@ -1351,7 +1348,7 @@ unittest
 	auto scratch = TestDir("rpc");
 	auto marker = buildPath(scratch.path, "marker");
 	auto release = buildPath(scratch.path, "release");
-	auto server = new AppServerProcess(SandboxInitLaunch(null, ["sh", "-c", q"SH
+	auto server = new AppServerProcess(SpawnInvocation.wrappedForTest(null, ["sh", "-c", q"SH
 		trap 'exit 42' TERM
 		read -r initialize
 		printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
@@ -1602,7 +1599,7 @@ unittest
 @("Server exit notifies task and thread-only routes once")
 unittest
 {
-	auto server = new AppServerProcess(SandboxInitLaunch.init);
+	auto server = new AppServerProcess;
 	int[] taskExits;
 	int[] childExits;
 	CodexSessionRouteTarget task;

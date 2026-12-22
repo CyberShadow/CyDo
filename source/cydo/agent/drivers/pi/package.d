@@ -11,7 +11,7 @@ import cydo.agent.contract;
 import cydo.agent.drivers.pi.session : PiSession;
 import tree = cydo.agent.drivers.pi.tree;
 import translate = cydo.agent.drivers.pi.translate;
-import cydo.agent.process : AgentProcess, FramingMode, ProcessSpec, interactiveLaunch;
+import cydo.agent.process : AgentProcess, FramingMode, ProcessSpec, SpawnInvocation, TaskSpawnOptions;
 import cydo.agent.session : AgentSession;
 import cydo.protocol : TaskCapabilities, TaskResourceKind, translatedEventAs;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
@@ -207,10 +207,10 @@ final class PiAgent : Agent
 			remove(rpc.extension);
 			remove(rpc.prompt);
 		}
-		auto process = new AgentProcess(interactiveLaunch(launch, rpc.args,
-			launch.sandbox.agentScope.isNull
+		auto process = new AgentProcess(SpawnInvocation.forTask(launch, rpc.args,
+			TaskSpawnOptions(memoryScopeSlice: launch.sandbox.agentScope.isNull
 				? null : launch.sandbox.agentScope.get.host.slice,
-			useChildCwdForLauncher: true), logName: "pi");
+			useChildCwdForLauncher: true)), logName: "pi");
 		auto profile = launch.nativeHistoryProfile;
 		auto session = new PiSession(process, config, resumeSessionId, rpc.sessionDir, rpc.resumePath, rpc.correction,
 			() => versionFor(launch), (id, path) => registerHistoryPath(id, path, profile),
@@ -231,7 +231,7 @@ final class PiAgent : Agent
 	{
 		auto args = [launch.executablePath.length ? launch.executablePath : launch.requestedExecutable,
 			"--mode", "rpc", "--agent-dir", launch.nativeHistoryProfile.root, "--no-session"] ~ backgroundIsolationFlags;
-		return new AgentProcess(interactiveLaunch(launch, args, useChildCwdForLauncher: true),
+		return new AgentProcess(SpawnInvocation.forTask(launch, args, TaskSpawnOptions(useChildCwdForLauncher: true)),
 			logName: "pi-defaults");
 	}
 
@@ -275,7 +275,7 @@ final class PiAgent : Agent
 		auto result = new Promise!string;
 		try
 		{
-			auto child = new AgentProcess(interactiveLaunch(launch, args, useChildCwdForLauncher: true),
+			auto child = new AgentProcess(SpawnInvocation.forTask(launch, args, TaskSpawnOptions(useChildCwdForLauncher: true)),
 				noStdin: input is null,
 				mode: FramingMode.raw, logName: "pi-one-shot");
 			string stdout, stderr;

@@ -37,7 +37,7 @@ import cydo.agent.contract : Agent, HistoryTarget, ResourceLiveState, Discovered
 	DriverServedHistoryAgent, HistoryReplay, InterruptedToolCallRepair, NativeSessionMetadataAgent,
 	NativeTitleAgent, PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
 import cydo.agent.contract : HistoryAccess, ResourceDiscovery;
-import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, FramingMode, InteractiveLaunch, ReadinessQueue, SandboxInitLaunch, interactiveLaunch;
+import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, FramingMode, SpawnInvocation, ReadinessQueue, TaskSpawnOptions;
 import cydo.agent.session : UnsupportedModelEffort, InputState, LiveSwitchStateObserver, LiveSwitchSession, OpenedModelReport, ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	 DeferredProcessSession, DeferredToolCallsSession, EndingCause, EndMode, MessageSource, ModelChange,
 	NativeHistoryMutationSession, NativeRunHost, NativeTitleSource, PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
@@ -845,15 +845,16 @@ private string[] buildAgyAcpCmd(string exe, string geminiDir, string appDataName
 	return cmd;
 }
 
-private InteractiveLaunch agyInteractiveLaunch(ProcessLaunch launch, string[] argv,
+private SpawnInvocation agyInvocation(ProcessLaunch launch, string[] argv,
 	string memoryScopeSlice = null, bool requireNonInitParent = false,
 	EnvironmentEntry[] driverEnv = null)
 {
+	EnvironmentEntry[] defaults;
 	if ("BROWSER" !in launch.core.env)
-		launch.core.driverEnv = [EnvironmentEntry("BROWSER", "false")] ~ launch.core.driverEnv;
-	return interactiveLaunch(launch, argv, memoryScopeSlice,
+		defaults = [EnvironmentEntry("BROWSER", "false")];
+	return SpawnInvocation.forTask(launch, argv, TaskSpawnOptions(memoryScopeSlice: memoryScopeSlice,
 		requireNonInitParent: requireNonInitParent, driverEnv: driverEnv,
-		useChildEnvForLauncher: true, useChildCwdForLauncher: true);
+		useChildEnvForLauncher: true, useChildCwdForLauncher: true, driverEnvDefaults: defaults));
 }
 
 private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
@@ -880,7 +881,7 @@ private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
 	// Keep the memory-limit wrapper in the launch prefix so the ACP worker
 	// can attribute memory kills for session recovery.
 	return new AcpProcess(
-		agyInteractiveLaunch(launch, cmd, memoryScopeSlice, requireNonInitParent: true, driverEnv: driverEnv),
+		agyInvocation(launch, cmd, memoryScopeSlice, requireNonInitParent: true, driverEnv: driverEnv),
 		processLabel, handler, opts, release);
 }
 
@@ -2065,7 +2066,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		try
 		{
 			proc = new AgentProcess(
-				agyInteractiveLaunch(launch_, [exe, "usage", "--json"]),
+				agyInvocation(launch_, [exe, "usage", "--json"]),
 				noStdin: true, mode: FramingMode.raw,
 				logName: format("agy-usage-%d", tid_));
 		}
@@ -4166,7 +4167,7 @@ unittest
 	agent.spawnWorkerForTest_ = (AcpWorkerHandler handler) {
 		AcpStartOptions options;
 		options.initializeParams.protocolVersion = 1;
-		auto server = new AcpProcess(SandboxInitLaunch([], ["sh", "-ec", q"SH
+		auto server = new AcpProcess(SpawnInvocation.wrappedForTest([], ["sh", "-ec", q"SH
 			reply() {
 				id=${request#*'"id":'}
 				id=${id%%[!0-9]*}
@@ -4244,7 +4245,7 @@ unittest
 	auto fixture = new FixtureProcessCleanup;
 	auto agent = new AgyAgent;
 	agent.spawnWorkerForTest_ = (AcpWorkerHandler handler) {
-		auto worker = new AcpProcess(SandboxInitLaunch([], ["sh", "-ec",
+		auto worker = new AcpProcess(SpawnInvocation.wrappedForTest([], ["sh", "-ec",
 			"while read request; do :; done"]), null, launch.workDir, "agy-peer", handler);
 		fixture.capture(__traits(getMember, worker, "process"), false);
 		return worker;
@@ -5920,7 +5921,7 @@ unittest
 	auto agent = new AgyAgent;
 	AgentProcess child;
 	agent.spawnWorkerForTest_ = (AcpWorkerHandler handler) {
-		auto worker = new AcpProcess(SandboxInitLaunch(null,
+		auto worker = new AcpProcess(SpawnInvocation.wrappedForTest(null,
 			["sh", "-ec", "while read request; do :; done"]), null, null, "test-agy", handler);
 		child = __traits(getMember, worker, "process");
 		return worker;
@@ -6620,7 +6621,7 @@ unittest
 	f.agent.spawnWorkerForTest_ = (AcpWorkerHandler handler) {
 		// Keep both output pipes open until reap closes the input pipe, so
 		// output EOF cannot tell the session to end before the reap callback.
-		server = new AcpProcess(SandboxInitLaunch([], ["sh", "-c", q"SH
+		server = new AcpProcess(SpawnInvocation.wrappedForTest([], ["sh", "-c", q"SH
 IFS= read -r line || exit 1
 exec 3<&0
 cat <&3 &

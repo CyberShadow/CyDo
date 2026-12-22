@@ -8,7 +8,7 @@ import std.string : replace, strip;
 import std.typecons : Nullable;
 
 import ae.utils.promise : Promise, reject;
-import cydo.agent.process : AgentProcess, FramingMode, InteractiveLaunch;
+import cydo.agent.process : AgentProcess, FramingMode, SpawnInvocation;
 import cydo.foundation.json : JSONOptional, JSONPartial, jsonParse;
 
 private enum catalogDiagnosticPrefix = 256;
@@ -89,7 +89,7 @@ private string escapeCatalogDiagnostic(string text)
 	return escaped.data;
 }
 
-package Promise!CodexModelCatalog runCodexModelCatalog(InteractiveLaunch launch)
+package Promise!CodexModelCatalog runCodexModelCatalog(SpawnInvocation launch)
 {
 	AgentProcess proc;
 	try

@@ -22,7 +22,7 @@ import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.session : EndingCause, StartupEndingHold;
 import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, FramingMode, ProcessEnding, ReadinessQueue,
-	InteractiveLaunch, ProcessPurpose, SandboxInitLaunch, scheduleOwnerExit;
+	SpawnInvocation, ProcessPurpose, scheduleOwnerExit;
 
 // ---------------------------------------------------------------------------
 // Param/result structs for SDK server-initiated methods.
@@ -216,16 +216,14 @@ class SdkProcess
 	version (unittest) private bool exitOnRetireForTest;
 
 	version (unittest)
-	this(SandboxInitLaunch launch, string[string] env, string workDir, string logName,
+	this(SpawnInvocation launch, string[string] env, string workDir, string logName,
 		void delegate() cleanup = null, ProcessPurpose purpose = ProcessPurpose.agent,
 		SdkHost host = SdkHost.session)
 	{
-		launch.launcherEnv = env;
-		launch.launcherCwd = workDir;
-		this(InteractiveLaunch(launch), logName, cleanup, purpose, host);
+		this(launch.withLauncherForTest(env, workDir), logName, cleanup, purpose, host);
 	}
 
-	this(InteractiveLaunch launch, string logName,
+	this(SpawnInvocation launch, string logName,
 		void delegate() cleanup = null, ProcessPurpose purpose = ProcessPurpose.agent,
 		SdkHost host = SdkHost.session)
 	{
@@ -699,7 +697,7 @@ unittest
 			payload='{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":"2026-07-24T00:00:00Z","protocolVersion":3}}'
 			printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
 SH" : "exec 1>&-; while IFS= read -r line; do :; done; touch \"$1\"; exit 0\n";
-		auto server = new SdkProcess(SandboxInitLaunch(null, ["sh", "-c", "trap 'exit 42' TERM\nread -r header\n"
+		auto server = new SdkProcess(SpawnInvocation.wrappedForTest(null, ["sh", "-c", "trap 'exit 42' TERM\nread -r header\n"
 			~ action ~ rpcChildSurvivalProbe, "test", marker, release]), null, null, "test-sdk");
 		auto fixture = new FixtureProcessCleanup(server.process, descendants: true);
 		auto guard = HangGuard("SDK startup retirement and child exit", &fixture.kill);
@@ -759,7 +757,7 @@ unittest
 		auto scratch = TestDir("stateless-sdk");
 		auto marker = buildPath(scratch.path, "exited");
 		auto release = buildPath(scratch.path, "release");
-		auto server = new SdkProcess(SandboxInitLaunch(null, ["sh", "-c", q"SH
+		auto server = new SdkProcess(SpawnInvocation.wrappedForTest(null, ["sh", "-c", q"SH
 			set -e
 			trap ':' TERM
 			IFS= read -r header
@@ -849,7 +847,7 @@ unittest
 
 	auto scratch = TestDir("sdk");
 	auto release = buildPath(scratch.path, "release");
-	auto server = new SdkProcess(SandboxInitLaunch(null, ["sh", "-c", q"SH
+	auto server = new SdkProcess(SpawnInvocation.wrappedForTest(null, ["sh", "-c", q"SH
 		read -r header
 		(
 			while ! test -f "$1"; do :; done
@@ -893,7 +891,7 @@ unittest
 	write(dir ~ "/cgroup.procs", "");
 	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
 	auto release = scratch.path ~ "/release";
-	auto launch = SandboxInitLaunch(null, ["sh", "-ec",
+	auto launch = SpawnInvocation.wrappedForTest(null, ["sh", "-ec",
 		`read request; while ! test -f "$1"; do sleep 0.02; done; exit 23`, "test", release]);
 	auto worker = new SdkProcess(launch, null, null, "test-sdk");
 	auto child = worker.process.value;
@@ -974,7 +972,7 @@ version (linux)
 			auto requested = buildPath(scratch.path, "requested");
 			auto release = buildPath(scratch.path, "release");
 			auto written = buildPath(scratch.path, "written");
-			auto server = new SdkProcess(SandboxInitLaunch(null, ["sh", "-c", q"SH
+			auto server = new SdkProcess(SpawnInvocation.wrappedForTest(null, ["sh", "-c", q"SH
 				set -e
 				receive() {
 					IFS= read -r header

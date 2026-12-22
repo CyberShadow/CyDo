@@ -105,7 +105,7 @@ import cydo.protocol : BatchResultEnvelope,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
-import cydo.agent.process : ExecFailure, SandboxInitLaunch;
+import cydo.agent.process : ExecFailure, SpawnInvocation;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
@@ -472,7 +472,7 @@ unittest
 private void checkCopilotHistoryOnShutdown(CopilotShutdownCase scenario)
 {
 	import cydo.agent.drivers.copilot : CopilotAgent, CopilotSession;
-	import cydo.agent.process : SandboxInitLaunch, liveAgentProcesses;
+	import cydo.agent.process : SpawnInvocation, liveAgentProcesses;
 	import cydo.agent.sdk : SdkProcess;
 	import cydo.foundation.testing : HangGuard;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
@@ -538,7 +538,7 @@ private void checkCopilotHistoryOnShutdown(CopilotShutdownCase scenario)
 		}
 		bool sdkExited, drainedBeforeMcpClose;
 
-		auto sdk = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", q"SCRIPT
+		auto sdk = new SdkProcess(SpawnInvocation.wrappedForTest([], ["sh", "-c", q"SCRIPT
 trap 'exit 0' TERM
 recv() {
   IFS= read -r header || exit 1
@@ -847,13 +847,13 @@ JS");
 @("Shutdown rejects ordinary SDK launches after closing the agent process registry")
 unittest
 {
-	import cydo.agent.process : SandboxInitLaunch;
+	import cydo.agent.process : SpawnInvocation;
 	import cydo.agent.sdk : SdkProcess;
 
 	withShutdownTestApp((App app) {
 		app.shutdown();
 		auto error = collectException(new SdkProcess(
-			SandboxInitLaunch([], ["sh", "-c", "exit 0"]), null, null, "late-sdk"));
+			SpawnInvocation.wrappedForTest([], ["sh", "-c", "exit 0"]), null, null, "late-sdk"));
 		socketManager.loop();
 		assert(error !is null && error.msg == "agent spawn during shutdown");
 	});
@@ -877,7 +877,7 @@ unittest
 	auto release = buildPath(root, "release");
 	withShutdownTestApp((App app) {
 		auto mcp = cast(ShutdownTestMcpServer) app.transport.mcpServer;
-		auto sdk = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", q"SCRIPT
+		auto sdk = new SdkProcess(SpawnInvocation.wrappedForTest([], ["sh", "-c", q"SCRIPT
 read -r header
 payload='{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":"2026-07-24T00:00:00Z","protocolVersion":4}}'
 printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"

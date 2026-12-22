@@ -7,7 +7,7 @@ import cydo.agent.drivers.opencode.children;
 import cydo.agent.drivers.opencode.events;
 import cydo.agent.drivers.opencode.history : fetchChildResources, fetchLastRecordId, fetchLatestIdleMessage, fetchSessionHistory, fetchSessionRecords, fetchStepSinceIdle, selectOpencodeUndoCut, opencodeCutDigest, opencodeUndoScopeChanged, OpencodeHistoryTranslator, idleMessageId, OpencodeReplay;
 import cydo.agent.drivers.opencode.server;
-import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, InteractiveLaunch, ReadinessQueue, interactiveLaunch;
+import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, SpawnInvocation, ReadinessQueue, TaskSpawnOptions;
 import cydo.agent.session;
 import cydo.agent.session_output : SessionOutput;
 import cydo.domain.policy.permissions;
@@ -89,13 +89,13 @@ unittest
 	assert(permissionMode("allow") == "allow");
 }
 
-private InteractiveLaunch command(ref ProcessLaunch launch, string[] arguments,
+private SpawnInvocation command(ref ProcessLaunch launch, string[] arguments,
 	EnvironmentEntry[] driverEnv = null)
 {
 	auto exe = launch.executablePath.length ? launch.executablePath : launch.requestedExecutable;
-	return interactiveLaunch(launch, [exe] ~ arguments,
-		launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice,
-		driverEnv: driverEnv);
+	return SpawnInvocation.forTask(launch, [exe] ~ arguments,
+		TaskSpawnOptions(memoryScopeSlice: launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice,
+			driverEnv: driverEnv));
 }
 
 private string parseVersion(string output)

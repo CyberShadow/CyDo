@@ -54,7 +54,7 @@ Promise!FilterOutput runBoundedFilter(string[] command,
 	import std.algorithm : max, min;
 	import std.array : appender;
 	import std.logger : warningf;
-	import cydo.agent.process : AgentProcess, FramingMode, ProcessPurpose, SandboxInitLaunch;
+	import cydo.agent.process : AgentProcess, FramingMode, ProcessPurpose, SpawnInvocation;
 
 	auto result = new Promise!FilterOutput;
 	if (limits.deadline <= MonoTime.currTime)
@@ -69,7 +69,7 @@ Promise!FilterOutput runBoundedFilter(string[] command,
 		import cydo.foundation.process : resolveSpawnExecutable;
 
 		auto resolvedCommand = [resolveSpawnExecutable(command[0])] ~ command[1 .. $];
-		process = new AgentProcess(SandboxInitLaunch([], resolvedCommand, resourceLimits: limits.resources),
+		process = new AgentProcess(SpawnInvocation.forImageHelper(resolvedCommand, limits.resources),
 			mode: FramingMode.raw, rawStderr: true,
 			purpose: ProcessPurpose.statelessImageFilter);
 	}

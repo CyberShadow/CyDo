@@ -14,7 +14,7 @@ import ae.utils.promise : Promise, reject, resolve;
 import cydo.foundation.json : SerializedObject;
 
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode,
-	InteractiveLaunch, ProcessEnding, ReadinessQueue, SandboxInitLaunch, scheduleOwnerExit;
+	SpawnInvocation, ProcessEnding, ReadinessQueue, scheduleOwnerExit;
 import cydo.agent.session : EndingCause;
 import cydo.runtime.launch.types : MemoryKill;
 
@@ -634,17 +634,15 @@ class AcpProcess
 	version (unittest) private bool exitOnRetireForTest;
 
 	version (unittest)
-	this(SandboxInitLaunch launch, string[string] env, string workDir, string logName,
+	this(SpawnInvocation launch, string[string] env, string workDir, string logName,
 		AcpWorkerHandler handler,
 		AcpStartOptions options = AcpStartOptions.init,
 		void delegate() cleanup = null)
 	{
-		launch.launcherEnv = env;
-		launch.launcherCwd = workDir;
-		this(InteractiveLaunch(launch), logName, handler, options, cleanup);
+		this(launch.withLauncherForTest(env, workDir), logName, handler, options, cleanup);
 	}
 
-	this(InteractiveLaunch launch, string logName, AcpWorkerHandler handler,
+	this(SpawnInvocation launch, string logName, AcpWorkerHandler handler,
 		AcpStartOptions options = AcpStartOptions.init, void delegate() cleanup = null)
 	{
 		handler_ = handler;
@@ -1500,7 +1498,7 @@ unittest
 	// The leader exits while its child keeps stdout open. The fake peer
 	// needs no ACP replies because this covers cooperative retirement.
 	auto handler = new TestAcpSessionHandler;
-	auto server = new AcpProcess(SandboxInitLaunch([], ["sh", "-c",
+	auto server = new AcpProcess(SpawnInvocation.wrappedForTest([], ["sh", "-c",
 		`IFS= read -r line
 (
   tries=0
@@ -1996,7 +1994,7 @@ unittest
 	write(dir ~ "/cgroup.procs", "");
 	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
 	auto release = scratch.path ~ "/release";
-	auto launch = SandboxInitLaunch(null, ["sh", "-ec",
+	auto launch = SpawnInvocation.wrappedForTest(null, ["sh", "-ec",
 		`read request; while ! test -f "$1"; do sleep 0.02; done; exit 23`, "test", release]);
 	auto handler = new TestAcpSessionHandler;
 	auto worker = new AcpProcess(launch, null, null, "test-acp", handler);

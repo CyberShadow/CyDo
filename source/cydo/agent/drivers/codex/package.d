@@ -54,7 +54,7 @@ import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSess
 	DriverServedHistoryAgent, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, RewindResult, SessionConfig,
 	SessionMeta, oneShotFailure, ResourceLiveState, wholeSessionCapabilities;
-import cydo.agent.process : ExecFailure, InteractiveLaunch, SandboxInitLaunch, interactiveLaunch, invocationIdentity;
+import cydo.agent.process : ExecFailure, SpawnInvocation, TaskSpawnOptions, invocationIdentity;
 import cydo.agent.drivers.codex.turn_sequencer : TurnFrameKind, TurnSequencer;
 import cydo.agent.drivers.codex.base_instructions : CodexModelCatalog, runCodexModelCatalog;
 import cydo.agent.drivers.codex.app_server : agentMessageHandlingFailedSubject, CodexSessionRouteTarget, codexApprovalDiagnostic;
@@ -304,7 +304,7 @@ class CodexAgent : DriverServedHistoryAgent
 		return effectiveEnvValue(env, "CYDO_CODEX_BIN", "codex");
 	}
 
-	private static string serverPoolKey(string workspace, ref InteractiveLaunch invocation)
+	private static string serverPoolKey(string workspace, ref SpawnInvocation invocation)
 	{
 		return workspace ~ "\n" ~ invocationIdentity(invocation);
 	}
@@ -713,10 +713,10 @@ class CodexAgent : DriverServedHistoryAgent
 			"app-server", "--listen", "stdio://"];
 	}
 
-	private InteractiveLaunch appServerInvocation(ref ProcessLaunch launch)
+	private SpawnInvocation appServerInvocation(ref ProcessLaunch launch)
 	{
-		return interactiveLaunch(launch, appServerArgv(launch),
-			launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice);
+		return SpawnInvocation.forTask(launch, appServerArgv(launch),
+			TaskSpawnOptions(memoryScopeSlice: launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice));
 	}
 
 	private AppServerProcess getOrCreateServer(string workspace, ProcessLaunch launch)
@@ -2004,7 +2004,7 @@ unittest
 
 		this()
 		{
-			super(new AppServerProcess(SandboxInitLaunch.init), 1, SessionConfig.init, "SYSTEM");
+			super(new AppServerProcess, 1, SessionConfig.init, "SYSTEM");
 			threadId = "thread";
 			notifyRouteReady();
 		}
@@ -4802,7 +4802,7 @@ unittest
 
 		this()
 		{
-			super(new AppServerProcess(SandboxInitLaunch.init), 1, SessionConfig.init, "SYSTEM");
+			super(new AppServerProcess, 1, SessionConfig.init, "SYSTEM");
 			onLiveTurn = (string id) {};
 		}
 
@@ -7649,7 +7649,7 @@ unittest
 	AppServerProcess.spawnForTest = (string[]) { throw failure; };
 	scope (exit) AppServerProcess.spawnForTest = null;
 
-	auto server = new AppServerProcess(SandboxInitLaunch([], ["codex", "app-server"]));
+	auto server = new AppServerProcess(SpawnInvocation.wrappedForTest([], ["codex", "app-server"]));
 	server.startProcess(null);
 
 	assert(server.startupError is failure);
@@ -7710,7 +7710,7 @@ unittest
 
 	auto gate = new AppServerStartupGate;
 	gate.active = new AppServerStartupLease(startup.profile.root,
-		new AppServerStartupRequest(startup.profile.root, new AppServerProcess(SandboxInitLaunch.init)));
+		new AppServerStartupRequest(startup.profile.root, new AppServerProcess));
 	startup.agent.appServerStartupGates[startup.profile.root] = gate;
 	auto reader = new TestCodexHistoryFailure(startup.read("queued", startup.failingExecutable));
 	drainNextTicks();
@@ -7876,7 +7876,7 @@ unittest
 
 	auto connection = new TestCodexConnection;
 	auto server = makeTestAppServerProcess(connection,
-		server: new AppServerProcess(SandboxInitLaunch(launch.wrapperPrefix, [launch.executablePath],
+		server: new AppServerProcess(SpawnInvocation.wrappedForTest(launch.wrapperPrefix, [launch.executablePath],
 			Nullable!size_t.init, slice)));
 	scope (exit)
 	{
@@ -8498,8 +8498,8 @@ unittest
 			return ++startup.spawnAttempts == 1 ? startup.connection : replacementConnection;
 		};
 		scope (exit) AppServerProcess.spawnForTest = null;
-		auto first = new AppServerProcess(SandboxInitLaunch(null, [startup.workingExecutable]));
-		auto replacement = new AppServerProcess(SandboxInitLaunch(null, [startup.workingExecutable]));
+		auto first = new AppServerProcess(SpawnInvocation.wrappedForTest(null, [startup.workingExecutable]));
+		auto replacement = new AppServerProcess(SpawnInvocation.wrappedForTest(null, [startup.workingExecutable]));
 		auto request = startup.agent.queueAppServerStartup(startup.profile.root, first);
 		startup.connection.takeRequest("initialize");
 		if (retiring)
@@ -8842,7 +8842,7 @@ unittest
 	auto signalLog = new SignalLogger;
 	stdThreadLocalLog = signalLog;
 
-	auto server = new AppServerProcess(SandboxInitLaunch([], ["sh", "-c",
+	auto server = new AppServerProcess(SpawnInvocation.wrappedForTest([], ["sh", "-c",
 		"trap 'exit 42' TERM; echo ready >&2; while IFS= read -r line; do :; done; exit 4"]));
 	auto agent = new CodexAgent;
 	agent.serverPool["test"] = server;
@@ -8889,7 +8889,7 @@ unittest
 
 	auto scratch = TestDir("codex-fork-terminate");
 	auto marker = buildPath(scratch.path, "signal");
-	auto server = new AppServerProcess(SandboxInitLaunch([], ["sh", "-c",
+	auto server = new AppServerProcess(SpawnInvocation.wrappedForTest([], ["sh", "-c",
 		`trap 'echo TERM > "$1"; exit 42' TERM; echo ready >&2; while :; do :; done`,
 		"fork-source", marker]));
 	auto agent = new CodexAgent;
@@ -8929,7 +8929,7 @@ version (linux) unittest
 	import core.stdc.errno : ENOENT;
 
 	enum executable = "/nonexistent/codex";
-	auto server = new AppServerProcess(SandboxInitLaunch([], [executable]));
+	auto server = new AppServerProcess(SpawnInvocation.wrappedForTest([], [executable]));
 	auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
 	server.registerSessionByTid(1, session.asRouteTarget());
 	AgentSession agentSession = session;
@@ -8977,7 +8977,7 @@ unittest
 
 version (linux) unittest
 {
-	auto server = new AppServerProcess(SandboxInitLaunch([], ["/bin/cat"]));
+	auto server = new AppServerProcess(SpawnInvocation.wrappedForTest([], ["/bin/cat"]));
 	auto closing = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
 	server.registerSessionByTid(1, closing.asRouteTarget());
 	auto operationTid = server.reserveOperationRouteTid();
@@ -9519,7 +9519,7 @@ unittest
 {
 	final class ClosedInputServer : AppServerProcess
 	{
-		this() { super(SandboxInitLaunch.init); }
+		this() { super(); }
 		override @property bool inputClosed() { return true; }
 	}
 	auto f = new CodexApprovalFixture(new ClosedInputServer);
@@ -10363,7 +10363,7 @@ unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
 
-	auto queued = new CodexSession(new AppServerProcess(SandboxInitLaunch.init),
+	auto queued = new CodexSession(new AppServerProcess,
 		1, SessionConfig.init, "SYSTEM");
 	queued.sendMessage([ContentBlock("text", "queued")]).ignoreResult();
 	assert(queued.pendingMessages_.length == 1);
@@ -10622,7 +10622,7 @@ unittest
 	write(dir ~ "/cgroup.procs", "");
 	auto release = buildPath(scratch.path, "release");
 
-	auto server = new AppServerProcess(SandboxInitLaunch([], ["sh", "-c", q"SH
+	auto server = new AppServerProcess(SpawnInvocation.wrappedForTest([], ["sh", "-c", q"SH
 		read -r request || exit 10
 		case "$request" in *'"method":"initialize"'*'"id":1'*) ;; *) exit 11 ;; esac
 		printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
@@ -10682,7 +10682,7 @@ unittest
 	write(events, "oom 0\noom_kill 0\n");
 	write(dir ~ "/cgroup.procs", "");
 
-	auto server = new AppServerProcess(SandboxInitLaunch([], ["sh", "-c", q"SH
+	auto server = new AppServerProcess(SpawnInvocation.wrappedForTest([], ["sh", "-c", q"SH
 		read -r request || exit 10
 		case "$request" in *'"method":"initialize"'*'"id":1'*) ;; *) exit 11 ;; esac
 		printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
@@ -11418,7 +11418,7 @@ unittest
 	class FreezableServer : AppServerProcess
 	{
 		private bool frozen_;
-		this() { super(SandboxInitLaunch.init); }
+		this() { super(); }
 		override @property bool frozen() const { return frozen_; }
 		override void setFrozen(bool frozen) { frozen_ = frozen; }
 	}

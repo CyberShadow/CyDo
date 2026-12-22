@@ -9,7 +9,8 @@ import std.path : buildPath;
 import std.process : ProcessException;
 
 import ae.net.asockets : socketManager;
-import cydo.agent.process : AgentProcess, FixtureProcessCleanup, interactiveLaunch;
+import cydo.runtime.launch.invocation : setupFaultForTest;
+import cydo.agent.process : AgentProcess, FixtureProcessCleanup, SpawnInvocation;
 import cydo.foundation.testing : HangGuard, TestDir;
 import cydo.runtime.launch.types : ProcessLaunch;
 
@@ -29,7 +30,7 @@ unittest
 		launch.artifacts.adopt(path);
 	}
 
-	auto child = new AgentProcess(interactiveLaunch(launch, ["/bin/sh", "-c",
+	auto child = new AgentProcess(SpawnInvocation.forTask(launch, ["/bin/sh", "-c",
 		`if IFS= read -r line; then exit 2; fi; test -f "$1" && test -f "$2"`,
 		"child", passwd, group]));
 	auto fixture = new FixtureProcessCleanup(child);
@@ -68,7 +69,7 @@ unittest
 	write(source, "bind source");
 	launch.artifacts.adopt(source);
 
-	AgentProcess.setupFaultForTest = (phase) {
+	setupFaultForTest = (phase) {
 		if (phase == typeof(phase).preparing)
 		{
 			taskLease.release();
@@ -76,10 +77,10 @@ unittest
 			assert(exists(source), "Construction must hold the launch before spawning");
 		}
 	};
-	scope (exit) AgentProcess.setupFaultForTest = null;
+	scope (exit) setupFaultForTest = null;
 
 	auto error = collectException!ProcessException(
-		new AgentProcess(interactiveLaunch(launch, ["/bin/true"])));
+		new AgentProcess(SpawnInvocation.forTask(launch, ["/bin/true"])));
 	assert(error !is null && error.msg == "Executable file not found: " ~ missingWrapper);
 	assert(!exists(source), "The failed spawn must leave no lease holding the bind source");
 }
