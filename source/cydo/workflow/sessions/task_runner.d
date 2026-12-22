@@ -38,7 +38,7 @@ public import cydo.agent.process : SandboxedCommandResult;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
 import cydo.agent.session : unsupportedImageInput, InputState, AgentDialog, AgentDialogOutcome, ExtensionDialogSession, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, McpStatusSession, NativeHistoryMutationSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
-	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, ToolPermissionRequest, LiveSwitchSession, NativeModelRefusal;
+	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionStartSuperseded, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, ToolPermissionRequest, LiveSwitchSession, NativeModelRefusal;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
 	checkToolDescriptionViolations;
@@ -1513,7 +1513,7 @@ class TaskSessionRunner
 			if (current is null)
 				throw new TaskWakeFailed(new Exception("Task not found"));
 			if (current.treeKillGeneration != generation)
-				throw new SessionSubmissionCancelled("Task was killed");
+				throw new SessionStartSuperseded("Task was killed");
 			auto session = sessionForTask(tid);
 			assert(session !is null);
 			if (owner !is null && !canWrite(tid, owner))
@@ -1568,6 +1568,11 @@ class TaskSessionRunner
 			: execFailureMessage(failure.get);
 	}
 
+	private static bool exitWasRequested(const ref TaskData task)
+	{
+		return task.sessionKilled || task.exitRequested || task.undoStopInProgress;
+	}
+
 	private void publishMappedSessionHistoryOperations(int tid, AgentSession session)
 	{
 		if (session !is null && sessionForTask(tid) is session &&
@@ -1613,7 +1618,8 @@ class TaskSessionRunner
 		auto session = sessionForTask(tid);
 		if (session !is null)
 			task.exitRequested |= intentional;
-		return queueDead(task, session, granted, true, TaskProcessQueue.DeadIntent(mode, userEnd));
+		return queueDead(task, session, granted, true,
+			TaskProcessQueue.DeadIntent(mode, userEnd, unexpected: !intentional));
 	}
 
 	Promise!void waitForTaskExit(int tid, void delegate() granted)
@@ -2159,10 +2165,17 @@ class TaskSessionRunner
 	{
 		scope(exit) completeSessionDrain();
 		auto binding = sessions_[tid];
+		auto task = host_.getTask(tid);
+		// Read before anything below can change the retiring incarnation's flags.
+		const requested = task !is null && exitWasRequested(*task);
 		scope (exit)
 			if (binding.startup !is null)
-				binding.startup.reject(new SessionSubmissionCancelled(startupExitReason(binding.session, startupStderr)));
-		auto task = host_.getTask(tid);
+			{
+				auto reason = startupExitReason(binding.session, startupStderr);
+				binding.startup.reject(requested
+					? new SessionStartSuperseded(reason)
+					: new SessionSubmissionCancelled(reason));
+			}
 		const publish = !host_.shuttingDown() && task !is null;
 		auto previous = publish ? admitTask(*task).capabilities : TaskCapabilities.init;
 		if (publish && host_.sessionRemoving !is null)
@@ -4649,7 +4662,7 @@ public:
 			}
 
 			bool killed = current.sessionKilled;
-			bool explicitExit = killed || current.exitRequested || current.undoStopInProgress;
+			bool explicitExit = exitWasRequested(*current);
 			auto execFailure = session.execFailure;
 			auto startupFailure = session.startupFailure;
 			enum startupSubject = "Agent startup failed";
@@ -4988,7 +5001,7 @@ public:
 			return resolve(ProcessState.Alive);
 		// Older goals can still be draining when a current user wake authorizes reopening.
 		if (td.treeKilled && !td.currentUserWakePending)
-			return reject!(ProcessState, Exception)(new SessionSubmissionCancelled("Task was killed"));
+			return reject!(ProcessState, Exception)(new SessionStartSuperseded("Task was killed"));
 		if (host_.shuttingDown())
 			return reject!ProcessState(new Exception("Shutting down"));
 		if (auto operation = tid in forkSourceOperations_)
@@ -5001,7 +5014,7 @@ public:
 
 		// The transition serves any live wake. A cancellation here drains only stale goals.
 		if (!td.processQueue.alivePending)
-			return reject!(ProcessState, Exception)(new SessionSubmissionCancelled("Task start was cancelled"));
+			return reject!(ProcessState, Exception)(new SessionStartSuperseded("Task start was cancelled"));
 
 		return null;
 	}
@@ -7694,6 +7707,7 @@ unittest
 			};
 			socketManager.loop();
 			assert(cast(SessionSubmissionCancelled) rejection && diagnostics == 1);
+			assert(!cast(SessionStartSuperseded) rejection);
 			assert(runner.sessionForTask(1) is null && task.sessionIncarnation == 1);
 			assert(task.status == TaskStatus.pending && task.failureText == failure);
 		}, childScript: q"SCRIPT
@@ -7720,7 +7734,7 @@ unittest
 			runner.endTask(1);
 			agent.session.beginEnding(EndingCause.lost);
 			drainNextTicks();
-			assert(cast(SessionSubmissionCancelled) rejection);
+			assert(cast(SessionStartSuperseded) rejection);
 			assert(agent.session.endModes == [EndMode.finishTurn]);
 			assert(!(*tasks)[1].processQueue.deadPending);
 		});
@@ -14788,7 +14802,7 @@ unittest
 	assert(f.tasks[5].processQueue.alivePending && runner.sessionForTask(5) is null);
 	assert(runner.killTaskTree(1, (int) => true).length == 0);
 	drainNextTicks();
-	assert(cast(SessionSubmissionCancelled) rejection);
+	assert(cast(SessionStartSuperseded) rejection);
 	assert(stopped == [1, 2, 4, 5, 6, 8]);
 	assert(f.agent.sessions.length == 4);
 	foreach (session; f.agent.sessions)

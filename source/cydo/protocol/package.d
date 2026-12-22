@@ -1832,7 +1832,7 @@ enum WsRequestType : string
  It is ignored if the socket holds no active subscription. A later
  request_history on the same socket can resume from the client's checkpoint.`)
 	unsubscribe_history = "unsubscribe_history",
-	@WireSemantics("A resume request with correlation_id receives one task_write_result. Success follows startup readiness of the joined or newly launched session and the task_updated or row-only task_catalog_updated frame publishing the started state when it changes. Refusals and startup failures return an error.")
+	@WireSemantics("A resume request with correlation_id receives one task_write_result. Success follows startup readiness of the joined or newly launched session and the task_updated or row-only task_catalog_updated frame publishing the started state when it changes, or a requested End, Kill or Undo that cancelled the start. In the second case the task snapshot shows the resulting state. Refusals and startup failures return an error.")
 	resume = "resume",
 	@WireSemantics("Runs the sleeping task's WaitUntil check now. Refused with error when the task is not sleeping, is paused, is already waking, or a check is already running. Exit 0 wakes the task.")
 	check_condition_wait = "check_condition_wait",

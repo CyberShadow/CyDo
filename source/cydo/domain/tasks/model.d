@@ -17,7 +17,7 @@ import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
 import ae.utils.statequeue : LockingStateQueue;
 
 import cydo.agent.contract : HistoryAccess, HistoryReplay, TaskResource, ResourceDiscovery, ResourceRunState;
-import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
+import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionStartSuperseded, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, PermissionPromptPayload;
@@ -1552,6 +1552,7 @@ final class TaskProcessQueue
 	{
 		EndMode mode;
 		bool userEnd;
+		bool unexpected; /// The session ended without a request.
 	}
 
 	private final class DeadRequest
@@ -1573,9 +1574,20 @@ final class TaskProcessQueue
 		Promise!void delegate() granted;
 		Promise!void result;
 		size_t ticket;
-		bool refusedOnShutdown, sessionBound, superseded;
+		bool refusedOnShutdown, sessionBound;
+		/// What to reject the wake with once cancelled; null while it is live.
+		SessionSubmissionCancelled cancellation;
 		Nullable!ulong reopenGeneration;
 		void delegate(Exception) onRejected;
+
+		@property bool superseded() const { return cancellation !is null; }
+
+		/// The first cancellation wins.
+		void supersede(SessionSubmissionCancelled reason)
+		{
+			if (!superseded)
+				cancellation = reason;
+		}
 
 		bool isLiveUserWake(Nullable!ulong generation) const
 		{
@@ -1699,7 +1711,8 @@ final class TaskProcessQueue
 		if (onPendingChanged_)
 			onPendingChanged_();
 		foreach (wake; pending[])
-			wake.reject(new SessionSubmissionCancelled(wakeSupersededReason));
+			wake.reject(wake.superseded ? wake.cancellation
+				: new SessionStartSuperseded(wakeSupersededReason));
 	}
 
 	/// Plain End cancels user requests and lets claimed work reach its result.
@@ -1710,7 +1723,7 @@ final class TaskProcessQueue
 		mutatePending({
 			foreach (wake; wakes_[])
 				if (!wake.reopenGeneration.isNull)
-					wake.superseded = true;
+					wake.supersede(new SessionStartSuperseded(wakeSupersededReason));
 		});
 		if (onPendingChanged_)
 			onPendingChanged_();
@@ -1751,7 +1764,7 @@ final class TaskProcessQueue
 			if (wake.superseded)
 			{
 				removeHead();
-				wake.reject(new SessionSubmissionCancelled(wakeSupersededReason));
+				wake.reject(wake.cancellation);
 				return;
 			}
 			removeHead();
@@ -1814,7 +1827,7 @@ final class TaskProcessQueue
 			{
 				mutatePending({
 					foreach (wake; wakes_[])
-						wake.superseded = true;
+						wake.supersede(new SessionStartSuperseded(wakeSupersededReason));
 				});
 				if (onPendingChanged_)
 					onPendingChanged_();
@@ -1861,7 +1874,9 @@ final class TaskProcessQueue
 			pendingDead_[request] = true;
 			if (supersedes && wasAlivePending)
 				foreach (wake; wakes_[])
-					wake.superseded = true;
+					wake.supersede(intent.unexpected
+						? new SessionSubmissionCancelled(wakeSupersededReason)
+						: new SessionStartSuperseded(wakeSupersededReason));
 		});
 		if ((pendingDead_.length == 1 || wasAlivePending != alivePending) && onPendingChanged_)
 			onPendingChanged_();
@@ -2011,6 +2026,21 @@ unittest
 
 		assert(outcomes == [supersedes ? "wake cancelled" : "wake granted", "dead granted"]);
 		assert(!queue.deadPending && !queue.alivePending);
+	}
+
+	// Only a requested Dead marks the cancelled start as superseded.
+	foreach (unexpected; [false, true])
+	{
+		auto queue = new TaskProcessQueue(state => resolve(state), ProcessState.Alive);
+		Exception rejected;
+		queue.requestAlive(delegate Promise!void() {
+			assert(false, "superseded wake granted");
+		}).then({}, (Exception error) { rejected = error; }).ignoreResult();
+		queue.requestDead(intent: TaskProcessQueue.DeadIntent(unexpected: unexpected)).ignoreResult();
+		socketManager.loop();
+
+		assert(cast(SessionSubmissionCancelled) rejected);
+		assert((cast(SessionStartSuperseded) rejected !is null) == !unexpected);
 	}
 
 	// Reject the in-flight Alive transition with Dead already queued behind it.

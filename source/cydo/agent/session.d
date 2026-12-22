@@ -133,11 +133,20 @@ final class SubmissionHistoryCancelled : Exception
 }
 
 /// The session that owned the submission closed its input or exited.
-package(cydo) final class SessionSubmissionCancelled : Exception
+package(cydo) class SessionSubmissionCancelled : Exception
 {
 	this(string reason, Exception cause = null)
 	{
 		super(reason, __FILE__, __LINE__, cause);
+	}
+}
+
+/// A requested stop cancelled the session start; not a failure.
+package(cydo) final class SessionStartSuperseded : SessionSubmissionCancelled
+{
+	this(string reason)
+	{
+		super(reason);
 	}
 }
 

@@ -111,7 +111,7 @@ import cydo.protocol : BatchResultEnvelope,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure;
 import cydo.agent.session : unsupportedImageInput, InputState, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, LiveSwitchStateObserver, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
+	MessageSource, LiveSwitchStateObserver, ModelChange, SessionStartSuperseded, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, agentLimitsConfigured;
@@ -3436,8 +3436,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			drainNextTicks();
 			auto replies = resumeReplies(fixture.socket.sent[before .. $]);
 			assert(replies.length == 2);
-			assertTaskWriteResult(replies[0], first, "superseded by a later end of the session");
-			assertTaskWriteResult(replies[1], second, "superseded by a later end of the session");
+			assertTaskWriteResult(replies[0], first);
+			assertTaskWriteResult(replies[1], second);
 			assert(latestSession is old && runner.sessionForTask(createdTid) is null && task.status == TaskStatus.completed);
 			foreach (frame; tab.sent[beforeStop .. $])
 				if (jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
@@ -5997,7 +5997,16 @@ version (unittest) private TaskSessionRunner reconfigureForResumeStart(GatedSubm
 @("Concurrent Resume requests share one start and settle on readiness or exit")
 unittest
 {
-	foreach (exitError; [cast(string) null, "Handshake failed", "Session exited during startup"])
+	static struct Case { string name, stop, startupFailure, error; }
+	foreach (testCase; [
+		Case("ready"),
+		Case("handshake", null, "Handshake failed", "Handshake failed"),
+		Case("unexpected exit", null, null, "Session exited during startup"),
+		Case("End", "end"),
+		Case("Kill", "kill"),
+		Case("Undo stop", "undo"),
+		Case("End after a startup failure", "end", "Handshake failed"),
+	])
 	{
 		auto scratch = TestDir("resume-start");
 		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
@@ -6007,13 +6016,15 @@ unittest
 		auto tid = fixture.tid;
 		auto task = &app.tasks[tid];
 		auto agent = app.runtimeState.registeredAgent("claude");
+		runner.host_.snapshotTaskIds = () => [tid];
 
 		auto session = fixture.session;
 		session.starting = true;
 		size_t launches;
+		auto transition = runner.makeProcessQueueSF(tid);
 		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
 			if (state == ProcessState.Dead)
-				return resolve(state);
+				return transition(state);
 			++launches;
 			runner.installControllableSession(tid, session, agent,
 				NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId);
@@ -6033,19 +6044,35 @@ unittest
 		app.sessionSteering.resumeTask(fixture.socket.client, live);
 		drainNextTicks();
 		assert(resumeReplies(fixture.socket.sent[before .. $]).length == 0);
+		bool started;
+		Exception rejection;
+		runner.startTask(tid).then({ started = true; }, (Exception e) { rejection = e; }).ignoreResult();
 
-		if (exitError is null)
+		if (testCase.name == "ready")
 		{
 			session.starting = false;
 			session.publishedStateChanged();
 		}
 		else
 		{
-			if (exitError == "Handshake failed")
-				session.startupFailure_ = exitError;
-			session.deliverServerExit(session.startupFailure_.length ? 1 : 0);
+			session.startupFailure_ = testCase.startupFailure;
+			if (testCase.stop == "end")
+				runner.endTask(tid);
+			else if (testCase.stop == "kill")
+				app.sessionSteering.killTask(fixture.socket.client, WsMessage(tid: tid, scope_: Nullable!KillScope(KillScope.task)));
+			else if (testCase.stop == "undo")
+			{
+				task.setUndoStopInProgress(true, (int) {});
+				runner.requestDead(tid, () {}, EndMode.cancelTurn).ignoreResult();
+			}
+			drainNextTicks();
+			assert(resumeReplies(fixture.socket.sent[before .. $]).length == 0, testCase.name);
+			session.deliverServerExit(testCase.stop is null && testCase.startupFailure.length ? 1 : 0);
 		}
 		drainNextTicks();
+		assert(started == (testCase.name == "ready"), testCase.name);
+		assert((cast(SessionStartSuperseded) rejection !is null) == (testCase.stop !is null), testCase.name);
+		assert((rejection is null) == started, testCase.name);
 		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
 		assert(replies.length == 3 && launches == 1);
 		foreach (request; [first, second, live])
@@ -6055,7 +6082,7 @@ unittest
 			auto matching = replies.filter!(frame =>
 				jsonParse!TaskWriteResultMessage(frame).correlation_id == request.correlation_id).array;
 			assert(matching.length == 1, request.correlation_id);
-			assertTaskWriteResult(matching[0], request, exitError);
+			assertTaskWriteResult(matching[0], request, testCase.error);
 		}
 	}
 }
@@ -6242,7 +6269,7 @@ unittest
 		else
 		{
 			assert(replies.length == 1);
-			assertTaskWriteResult(replies[0], request, "superseded by a later end of the session");
+			assertTaskWriteResult(replies[0], request);
 		}
 		assert(!task.processQueue.alivePending && runner.sessionForTask(tid) is null);
 		assert(task.status == TaskStatus.completed);
@@ -6290,7 +6317,7 @@ unittest
 		drainNextTicks();
 		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
 		assert(replies.length == 1);
-		assertTaskWriteResult(replies[0], request, "superseded by a later end of the session");
+		assertTaskWriteResult(replies[0], request);
 		assert(launches == 0 && task.status == TaskStatus.completed);
 	}
 }
@@ -6415,12 +6442,7 @@ unittest
 				jsonParse!TaskWriteResultMessage(raw).correlation_id == request.correlation_id).array;
 			assert(matches.length == 1, request.correlation_id);
 			const err = jsonParse!TaskWriteResultMessage(matches[0]).error;
-			if (request.correlation_id == stale.correlation_id)
-				assert(err.length, "A pre-fence wake must fail");
-			else if (stop == "none")
-				assert(err.length == 0, "Both post-fence Resumes should join the replacement");
-			else
-				assert(err == "superseded by a later end of the session", stop);
+			assert(err.length == 0, stop);
 		}
 		if (stop == "none")
 			assert(launches == 1);

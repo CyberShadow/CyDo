@@ -1,6 +1,7 @@
 module cydo.server.task_resume;
 
 import cydo.agent.resolver : PrivilegedTaskOverrideRefusal;
+import cydo.agent.session : SessionStartSuperseded;
 import cydo.domain.tasks.model : TaskData;
 import cydo.protocol : TaskStatus;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
@@ -46,5 +47,7 @@ package(cydo.server) void resumeBrowserTask(int tid, TaskData* td, lazy bool arc
 			return;
 		onGrant();
 	}, userReopen: true);
-	start.then({ reply(null); }, (Exception e) { reply(e.msg); }).ignoreResult();
+	start.then({ reply(null); }, (Exception e) {
+		reply(cast(SessionStartSuperseded) e ? null : e.msg);
+	}).ignoreResult();
 }

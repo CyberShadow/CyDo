@@ -88,10 +88,7 @@ async function assertQueuedResumeCancelled(
     return { resume };
   });
 
-  assert.equal(
-    (await resume).error,
-    "superseded by a later end of the session",
-  );
+  assert.equal((await resume).error, undefined);
   const stopped = await client.reloadHistory(tid);
   assert.equal(stopped.inputState, "stopped");
   assert.equal(stopped.status, original.status);
@@ -173,7 +170,7 @@ harnessTest(
         },
       );
       const replies = await Promise.all([stale, first, second]);
-      assert.ok(replies[0].error, stop);
+      assert.equal(replies[0].error, undefined, stop);
       if (stop === "none") {
         assert.deepEqual(
           replies.slice(1).map((reply) => reply.error),
@@ -187,11 +184,7 @@ harnessTest(
         );
       } else {
         for (const reply of replies.slice(1))
-          assert.equal(
-            reply.error,
-            "superseded by a later end of the session",
-            stop,
-          );
+          assert.equal(reply.error, undefined, stop);
         await assertNoReplacement(client, tid, status, cursor);
       }
     }
@@ -222,10 +215,9 @@ harnessTest(
         },
       );
       const replies = await Promise.all([stale, joined]);
-      assert.ok(replies[0].error, stop);
-      assert.equal(
-        replies[1].error,
-        "superseded by a later end of the session",
+      assert.deepEqual(
+        replies.map((reply) => reply.error),
+        [undefined, undefined],
         stop,
       );
       await expectSealedPromptReturn(client, tid, cursor, prompt);

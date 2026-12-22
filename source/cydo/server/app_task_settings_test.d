@@ -753,7 +753,7 @@ unittest
 			auto replies = fixture.socket.sent.filter!(frame =>
 				jsonParse!TestPublicationProbe(frame).type == "task_write_result");
 			assert(!replies.empty);
-			assertTaskWriteResult(replies.front, request, "superseded by a later end of the session");
+			assertTaskWriteResult(replies.front, request);
 			replies.popFront();
 			assert(replies.empty);
 		}

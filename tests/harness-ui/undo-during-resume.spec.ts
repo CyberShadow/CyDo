@@ -1,3 +1,5 @@
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import {
   assistantText,
@@ -10,6 +12,13 @@ import {
   sendMessage,
   test,
 } from "./fixtures";
+
+test.use({
+  backendEnv: {
+    CYDO_CLAUDE_BIN: join(__dirname, "..", "claude-hold-resume-output.sh"),
+    CYDO_REAL_CLAUDE_BIN: process.env.CYDO_CLAUDE_BIN ?? "claude",
+  },
+});
 
 function observeUndo(page: Page) {
   const events = { socketClosed: false, undoResults: 0, backups: [] as number[] };
@@ -125,7 +134,10 @@ test(
     await expect(lastReply).toBeVisible();
     await killSession(page, agentType);
 
+    const gate = join(backend.env.CLAUDE_CONFIG_DIR!, "cydo-test-hold-resume");
+    writeFileSync(gate, "");
     await page.locator(".btn-banner-resume").click();
+    await expect.poll(() => existsSync(`${gate}.ready`)).toBe(true);
     await expect(page.locator(".btn-banner-stop")).toBeVisible();
 
     await openUndoMenu(
@@ -137,6 +149,7 @@ test(
     await expect(laterReply).toHaveCount(0);
     await expect(lastReply).toHaveCount(0);
     await expect.poll(() => events.undoResults).toBe(1);
+    await expect(page.locator(".command-error-dialog")).toHaveCount(0);
     await expect(page.locator(".btn-banner-stop")).toBeVisible();
 
     await expect.poll(() => events.backups.length).toBe(1);
