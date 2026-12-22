@@ -6784,29 +6784,49 @@ a.task-link:hover,
 
 .settings-dialog-panel {
   width: min(760px, calc(100vw - 32px));
-  max-height: calc(100dvh - 24px);
+  height: min(800px, calc(100dvh - 24px));
   padding: 16px;
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
+@media (width <= 768px) {
+  .settings-dialog-panel {
+    width: 100vw;
+    height: 100dvh;
+  }
+}
+
 .settings-dialog-panel > .modal-dialog-header {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
 
 .settings-dialog {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  grid-auto-rows: max-content;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
   gap: inherit;
   overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.settings-dialog > * {
+  flex-shrink: 0;
+}
+
+.settings-dialog > :is(.code-pre-wrap, .raw-edit-textarea) {
+  flex: 1;
+  min-height: 6rem;
 }
 
 .settings-dialog .code-pre-wrap:has(> pre) {
-  display: flow-root;
+  display: flex;
+  flex-direction: column;
   background: var(--bg);
   border: 1px solid var(--border);
 }
@@ -6826,15 +6846,23 @@ a.task-link:hover,
   right: 36px;
 }
 
-.settings-dialog pre {
+.settings-dialog :is(pre, .raw-edit-textarea) {
   padding: 8px 12px;
-  min-height: calc(22px + 2 * var(--copy-button-top));
-  max-height: 45vh;
+  font: 12px / 1.25 var(--font-mono);
   overflow: auto;
   white-space: pre;
 }
 
-.settings-dialog pre::-webkit-scrollbar-corner {
+.settings-dialog pre {
+  flex: 1;
+  min-height: 0;
+}
+
+.settings-dialog .raw-edit-textarea {
+  resize: none;
+}
+
+.settings-dialog :is(pre, .raw-edit-textarea)::-webkit-scrollbar-corner {
   background: var(--bg);
 }
 

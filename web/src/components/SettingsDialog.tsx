@@ -29,7 +29,6 @@ interface SettingsEdit {
   tid: number;
   text: string;
   etag: string | null;
-  height?: number;
   saving?: boolean;
   error?: string;
   previewRevision?: symbol;
@@ -370,11 +369,6 @@ function SettingsContent({
         <textarea
           class="text-input edit-textarea raw-edit-textarea"
           aria-label={`Edit ${edit.file}`}
-          style={
-            edit.height === undefined
-              ? undefined
-              : { height: `${edit.height}px` }
-          }
           value={edit.text}
           readOnly={edit.saving}
           ref={focusEditor}
@@ -395,14 +389,13 @@ function SettingsContent({
           editPending={fileRead?.previewRevision !== previewRevision}
           onEdit={
             file && filePath && composerTarget
-              ? (text, etag, height) => {
+              ? (text, etag) => {
                   onEdit({
                     kind: "edit",
                     url: liveFileUrl(composerTarget.tid, filePath),
                     file,
                     text,
                     etag,
-                    height,
                     tid: composerTarget.tid,
                   });
                 }
@@ -510,26 +503,31 @@ function SettingsFile({
   result: SettingsFileResult | undefined;
   preparing: boolean;
   editPending: boolean;
-  onEdit?: (text: string, etag: string | null, height?: number) => void;
+  onEdit?: (text: string, etag: string | null) => void;
 }) {
-  const previewRef = useRef<HTMLDivElement>(null);
   const text = result && "text" in result ? result.text : "";
   const { tokens, pending } = useHighlight(text, "yaml");
-  if (!result) return preparing ? <p role="status">Preparing…</p> : null;
-  if ("error" in result) return <p>{result.error}</p>;
+  if (!result)
+    return preparing ? (
+      <div class="code-pre-wrap">
+        <p role="status">Preparing…</p>
+      </div>
+    ) : null;
+  if ("error" in result)
+    return (
+      <div class="code-pre-wrap">
+        <p>{result.error}</p>
+      </div>
+    );
   return (
-    <div class="code-pre-wrap" ref={previewRef}>
+    <div class="code-pre-wrap">
       {"text" in result && <CopyButton text={text} />}
       {onEdit && (
         <EditButton
           title="Edit configuration file"
           disabled={editPending}
           onClick={() => {
-            onEdit(
-              text,
-              "etag" in result ? result.etag : null,
-              "text" in result ? previewRef.current?.offsetHeight : undefined,
-            );
+            onEdit(text, "etag" in result ? result.etag : null);
           }}
         />
       )}

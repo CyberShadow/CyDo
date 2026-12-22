@@ -1,7 +1,14 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import type { ControlMessage, TaskListEntry } from "../../web/src/protocol";
 import { serverEndpoints } from "../../web/src/serverEndpoints";
-import { assistantText, expect, sendMessage, test } from "./fixtures";
+import { withTestAgentEnvironment } from "../lib/config";
+import {
+  assistantText,
+  expect,
+  sendMessage,
+  test,
+  type Locator,
+} from "./fixtures";
 
 test("Settings explains how to enable the configuration editor", async ({
   page,
@@ -174,5 +181,101 @@ ui: {config_editor: true, sidebar: {order: oldest_first}}
     await expect(
       assistantText(page, /^configuration summarized$/),
     ).toBeVisible();
+  });
+
+  test.describe("with short and long configuration files", () => {
+    const shortFile = `${marker}\ntask_types: {}\n# End of short file\n`;
+    const configEnd = "# End of long file";
+    test.use({
+      viewport: { width: 1440, height: 900 },
+      cydoConfig: async ({ agentType }, use) => {
+        writeFileSync(
+          "/tmp/playwright-home/.config/cydo/task-types.yaml",
+          shortFile,
+        );
+        const config = `default_agent: ${agentType}
+workspaces: {}
+ui: {config_editor: true}
+`;
+        const lines = withTestAgentEnvironment(config).trimEnd().split("\n");
+        await use(
+          config + "# Padding\n".repeat(199 - lines.length) + configEnd,
+        );
+      },
+    });
+
+    test("Settings keeps its height across files and edit modes", async ({
+      page,
+    }) => {
+      await page.goto("/");
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+
+      const dialog = page.getByRole("dialog", { name: "Settings" });
+      const viewer = dialog.locator("pre");
+      const pencil = dialog.getByRole("button", {
+        name: "Edit configuration file",
+      });
+
+      async function textOrigin(surface: Locator) {
+        return surface.evaluate((element) => {
+          const { x, y } = element.getBoundingClientRect();
+          const style = getComputedStyle(element);
+          return {
+            x:
+              x +
+              parseFloat(style.borderLeftWidth) +
+              parseFloat(style.paddingLeft),
+            y:
+              y +
+              parseFloat(style.borderTopWidth) +
+              parseFloat(style.paddingTop),
+          };
+        });
+      }
+
+      await expect(viewer).toContainText(configEnd);
+      const dialogHeight = (await dialog.boundingBox())!.height;
+      const viewBox = (await viewer.boundingBox())!;
+      const viewText = await textOrigin(viewer);
+
+      await dialog
+        .getByRole("button", { name: "task-types.yaml", exact: true })
+        .click();
+      await expect(viewer).toContainText(marker);
+      expect(
+        (await dialog.boundingBox())!.height,
+        "short file in view mode",
+      ).toBe(dialogHeight);
+      expect(await viewer.boundingBox()).toEqual(viewBox);
+
+      await pencil.click();
+      const shortEditor = dialog.getByRole("textbox", {
+        name: "Edit task-types.yaml",
+      });
+      await expect(shortEditor).toHaveValue(shortFile);
+      const editBox = (await shortEditor.boundingBox())!;
+      expect(
+        (await dialog.boundingBox())!.height,
+        "short file in edit mode",
+      ).toBe(dialogHeight);
+      expect(editBox.height).toBeGreaterThan(viewBox.height);
+      expect(await textOrigin(shortEditor)).toEqual(viewText);
+
+      await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+      await dialog
+        .getByRole("button", { name: "config.yaml", exact: true })
+        .click();
+      await expect(viewer).toContainText(configEnd);
+      await pencil.click();
+      const longEditor = dialog.getByRole("textbox", {
+        name: "Edit config.yaml",
+      });
+      await expect(longEditor).toHaveValue(new RegExp(configEnd));
+      expect(
+        (await dialog.boundingBox())!.height,
+        "long file in edit mode",
+      ).toBe(dialogHeight);
+      expect(await longEditor.boundingBox()).toEqual(editBox);
+    });
   });
 });
