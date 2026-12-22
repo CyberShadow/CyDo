@@ -71,6 +71,13 @@ struct EventFacts
                 EventFlag.sidechain | EventFlag.pending));
     }
 
+    /// A confirmed prompt or main-chain agent output. Native history holds both.
+    bool advancesConversation() const
+    {
+        return isConversationUser
+            || (isAssistantStart && !(flags & (EventFlag.nested | EventFlag.sidechain)));
+    }
+
     bool isCompactSummary() const
     {
         assert(kind == EventKind.userStart);

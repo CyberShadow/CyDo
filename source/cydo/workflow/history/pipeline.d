@@ -1852,7 +1852,8 @@ class HistoryEventPipeline
 	}
 
 	/// An event CyDo emits about the task outside any session's output.
-	/// No durable source reproduces it, so it survives reloads.
+	/// No durable source reproduces it, so it survives reloads until the
+	/// conversation moves past it.
 	void appendTaskEvent(int tid, TranslatedEvent ev)
 	{
 		import std.datetime : Clock;

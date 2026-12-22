@@ -863,7 +863,8 @@ public:
     ///
     /// history is the durable replay source; live broadcasts must not be treated as
     /// the only delivery path for persisted events.
-    /// Retained events have no durable source and belong to the task across generations.
+    /// Retained events have no durable source and belong to the task across
+    /// generations, until a live event advances the conversation past them.
     size_t appendLive(Data event, string raw, bool acceptedReceipt = false,
         bool retained = false)
     {
@@ -875,6 +876,13 @@ public:
         bool retained = false)
     {
         assertInitialized();
+        if (retainedIndices_.length || retained)
+        {
+            const advances = classify(event).advancesConversation;
+            assert(!(retained && advances), "A retained event cannot be conversation content");
+            if (advances)
+                retainedIndices_ = null;
+        }
         if (retained)
             retainedIndices_ ~= isLoaded ? history_.length : pendingEvents_.length;
         if (!isLoaded)
@@ -890,6 +898,15 @@ public:
         rawSource_ ~= raw;
         sourceLine_ ~= noSourceLine;
         return history_.length - 1;
+    }
+
+    private static EventFacts classify(ref const Data event)
+    {
+        EventFacts facts;
+        event.enter((scope const(ubyte)[] bytes) {
+            facts = ReferenceIndex.classify(cast(const(char)[]) bytes);
+        });
+        return facts;
     }
 
     /// The installed sequences whose accepted receipts still need publication.
@@ -5329,6 +5346,147 @@ unittest
         assert(history.factsAt(seq) == clean.factsAt(seq));
     }
     assert(!history.hasSessionInit);
+}
+
+@("A retained event survives reloads only while it is the conversation tail")
+unittest
+{
+    import std.algorithm : move;
+
+    static struct Case { string event; bool advances; }
+    enum user = `{"event":{"type":"item/started","item_type":"user_message","uuid":"u"}}`;
+    enum diagnostic = `{"event":{"type":"cydo/task_diagnostic","subject":"d"}}`;
+    static Case item(string type, string fields, bool advances)
+    {
+        return Case(`{"event":{"type":"item/started","item_type":"` ~ type ~ `","item_id":"a"`
+            ~ fields ~ `}}`, advances);
+    }
+    static Case other(string type)
+    {
+        return Case(`{"event":{"type":"` ~ type ~ `","item_id":"a","uuid":"a"}}`, false);
+    }
+    foreach (test; [
+        item("user_message", "", true),
+        item("user_message", `,"is_replay":true`, true),
+        item("user_message", `,"pending":true`, false),
+        Case(`{"unconfirmedUserEvent":{"type":"item/started","item_type":"user_message"},`
+            ~ `"browser_nonce":"client"}`, false),
+        item("user_message", `,"is_synthetic":true`, false),
+        item("user_message", `,"is_meta":true`, false),
+        item("user_message", `,"parent_tool_use_id":"p"`, false),
+        item("user_message", `,"is_sidechain":true`, false),
+        item("text", "", true),
+        item("thinking", "", true),
+        item("tool_use", `,"name":"Bash"`, true),
+        item("text", `,"parent_tool_use_id":"p"`, false),
+        item("thinking", `,"is_sidechain":true`, false),
+        item("tool_use", `,"name":"Bash","parent_tool_use_id":"p"`, false),
+        Case(`{"event":{"type":"item/delta","item_id":"a","delta_type":"text_delta","content":"x"}}`,
+            false),
+        other("item/completed"),
+        other("item/result"),
+        other("turn/stop"),
+        other("turn/result"),
+        other("process/exit"),
+        other("process/stderr"),
+        other("session/init"),
+        other("session/metadata"),
+        other("agent/context"),
+        other("cydo/item_enriched"),
+        other("cydo/task_diagnostic"),
+        other("agent/notice"),
+    ])
+    foreach (deferred; [false, true])
+    {
+        HistoryStore history;
+        history.reset(deferred ? Watermark.driverServed() : Watermark.none());
+        history.appendLive(Data(diagnostic), "raw", false, true);
+        history.appendLive(Data(test.event), null);
+        history.reload(Watermark.driverServed());
+        history.reload(Watermark.driverServed());
+        LoadedHistory loaded;
+        loaded.history ~= Data(user);
+        loaded.rawSource ~= null;
+        loaded.sourceLine ~= noSourceLine;
+        history.completeDriverLoad(history.beginDriverLoad(), move(loaded), 0);
+        assert(history.length == (test.advances ? 1 : 2), test.event);
+        if (!test.advances)
+        {
+            assert(cast(string) history[1].unsafeContents == diagnostic, test.event);
+            assert(history.rawAt(1) == "raw", test.event);
+        }
+    }
+}
+
+@("A retained event does not move below a later prompt and reply")
+unittest
+{
+    import std.algorithm : move;
+
+    enum prompt = `{"event":{"type":"item/started","item_type":"user_message","uuid":"u"}}`;
+    enum reply = `{"event":{"type":"item/started","item_type":"text","item_id":"a"}}`;
+
+    static LoadedHistory rows(string[] events...)
+    {
+        LoadedHistory loaded;
+        foreach (event; events)
+        {
+            loaded.history ~= Data(event);
+            loaded.rawSource ~= null;
+            loaded.sourceLine ~= noSourceLine;
+        }
+        return loaded;
+    }
+
+    HistoryStore history;
+    history.reset(Watermark.driverServed());
+    history.appendLive(Data(`{"event":{"type":"cydo/task_diagnostic","subject":"d"}}`), "raw",
+        false, true);
+    auto first = rows();
+    history.completeDriverLoad(history.beginDriverLoad(), move(first), 0);
+    assert(history.length == 1);
+
+    history.appendLive(Data(prompt), null);
+    history.appendLive(Data(reply), null);
+    history.reload(Watermark.driverServed());
+    auto durable = rows(prompt, reply);
+    history.completeDriverLoad(history.beginDriverLoad(), move(durable), 0);
+
+    assert(history.length == 2);
+    assert(cast(string) history[0].unsafeContents == prompt);
+    assert(cast(string) history[1].unsafeContents == reply);
+}
+
+@("A retained event and an accepted receipt keep their order across reloads")
+unittest
+{
+    import std.algorithm : move;
+
+    enum diagnostic = `{"event":{"type":"cydo/task_diagnostic","subject":"d"}}`;
+    enum receipt = `{"unconfirmedUserEvent":{"type":"item/started","item_type":"user_message"},`
+        ~ `"browser_nonce":"client"}`;
+
+    foreach (receiptFirst; [false, true])
+    {
+        HistoryStore history;
+        // Receipts are tracked from the deferred state.
+        history.reset(Watermark.driverServed());
+        if (receiptFirst)
+            history.appendLive(Data(receipt), null, true);
+        history.appendLive(Data(diagnostic), "raw", false, true);
+        if (!receiptFirst)
+            history.appendLive(Data(receipt), null, true);
+        history.reload(Watermark.driverServed());
+        history.reload(Watermark.driverServed());
+        LoadedHistory loaded;
+        history.completeDriverLoad(history.beginDriverLoad(), move(loaded), 0);
+
+        assert(history.length == 2);
+        auto diagnosticAt = receiptFirst ? 1 : 0;
+        assert(cast(string) history[diagnosticAt].unsafeContents == diagnostic);
+        assert(history.rawAt(diagnosticAt) == "raw");
+        assert(cast(string) history[1 - diagnosticAt].unsafeContents == receipt);
+    }
 }
 
 @("History reset and reload restore the configured driver before replaying events")

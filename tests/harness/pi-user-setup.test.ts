@@ -9,6 +9,7 @@ import type { TaskState } from "../../web/src/types";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { harnessTest } from "../lib/harness";
 import { historyPathForTask } from "../lib/history";
+import { endTask } from "../lib/session-lifecycle";
 
 const skillCommand = "/skill:probe args";
 const skillBody = "Pi harness expanded skill body sentinel";
@@ -457,6 +458,32 @@ harnessTest(
     client.sendMessage(tid, 'reply with "resumed-after-replace"');
     await waitForReply(client, tid, "resumed-after-replace");
     assert.equal(historyPathForTask(tid), journal);
+
+    const beforeEnd = client.frames.length;
+    await endTask(client, tid);
+    await client.waitFor("history invalidated by the exit", () =>
+      client.frames
+        .slice(beforeEnd)
+        .some(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "task_reload" &&
+            frame.tid === tid,
+        ),
+    );
+    const ended = await client.reloadHistory(tid);
+    assert.ok(
+      transcript(ended).some(
+        ({ role, text }) =>
+          role === "assistant" && text === "resumed-after-replace",
+      ),
+    );
+    assert.ok(
+      !ended.messages.some(
+        (message) =>
+          message.diagnostic?.subject === "Pi extension replaced the session",
+      ),
+    );
   },
 );
 

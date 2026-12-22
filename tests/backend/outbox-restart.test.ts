@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { rmSync, writeFileSync } from "node:fs";
+import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { harnessTest } from "../lib/harness";
+import { endTask } from "../lib/session-lifecycle";
 
 const workspace = "/tmp/cydo-test-workspace";
 const launcher = `${workspace}/outbox-restart-agent`;
@@ -104,6 +106,34 @@ agents:
           text: "The server restarted before the message was sent",
         },
       ]);
+
+      // Text only: not every agent accepts the image attachment.
+      client.seal(tid, reloaded.draftRev, "a\n\nb");
+      await client.waitForTurnIdle(tid, (task) =>
+        task.messages.some((message) => message.type === "assistant"),
+      );
+      const beforeEnd = client.frames.length;
+      await endTask(client, tid);
+      await client.waitFor("history invalidated by the exit", () =>
+        client.frames
+          .slice(beforeEnd)
+          .some(
+            (frame) =>
+              "type" in frame &&
+              frame.type === "task_reload" &&
+              frame.tid === tid,
+          ),
+      );
+      const ended = await client.reloadHistory(tid);
+      assert.ok(
+        ended.messages.some(
+          (message) =>
+            message.type === "user" &&
+            canonicalUserTextFromDisplayMessage(message).includes("a\n\nb"),
+        ),
+      );
+      assert.ok(ended.messages.some((message) => message.type === "assistant"));
+      assert.equal(returnedDiagnostic(ended).length, 0);
     } finally {
       rmSync(hold, { force: true });
     }
