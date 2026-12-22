@@ -49,6 +49,14 @@ function isPlainLeftClick(e: MouseEvent): boolean {
   );
 }
 
+// Match the typed letter so that shortcuts follow the keyboard layout. Use the
+// key position when Alt types a symbol (macOS) or the layout is not Latin.
+function shortcutLetter(e: KeyboardEvent): string {
+  return /^[a-z]$/i.test(e.key)
+    ? e.key.toUpperCase()
+    : e.code.replace(/^Key/, "");
+}
+
 export function selectSearchResults<
   TaskWithTid extends Pick<
     TaskState,
@@ -234,15 +242,14 @@ export function SearchPopup({
   const handlePopupKeyDown = (e: KeyboardEvent) => {
     if (e.key === "Alt") setAltHeld(true);
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
-      const option = scopeOptions.find(
-        ({ shortcut }) => e.code === `Key${shortcut}`,
-      );
-      if (e.code === "KeyS") {
+      const letter = shortcutLetter(e);
+      const option = scopeOptions.find(({ shortcut }) => shortcut === letter);
+      if (letter === "S") {
         e.preventDefault();
         toggleIncludeSubtasks();
         return;
       }
-      if (e.code === "KeyA") {
+      if (letter === "A") {
         e.preventDefault();
         toggleIncludeArchived();
         return;

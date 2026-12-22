@@ -768,6 +768,28 @@ describe("SearchPopup", () => {
     }
   });
 
+  it("matches shortcuts by the typed letter on a Dvorak layout", () => {
+    mount(taskMap(...scopedTasks()), true, projectContext);
+
+    for (const { key, code, label } of [
+      { key: "p", code: "KeyR", label: "Project" },
+      { key: "w", code: "Comma", label: "Workspace" },
+      { key: "g", code: "KeyU", label: "Global" },
+    ]) {
+      expect(keydown(key, { altKey: true, code }).defaultPrevented).toBe(true);
+      expect(scopeButton(label).getAttribute("aria-pressed")).toBe("true");
+    }
+
+    keydown("s", { altKey: true, code: "Semicolon" });
+    expect(subtasksCheckbox().checked).toBe(true);
+
+    // The physical S key types "o".
+    expect(keydown("o", { altKey: true, code: "KeyS" }).defaultPrevented).toBe(
+      false,
+    );
+    expect(subtasksCheckbox().checked).toBe(true);
+  });
+
   it("temporarily uses Workspace when the saved Project scope cannot resolve", () => {
     localStorage.setItem("searchScope", "project");
     mount(taskMap(...scopedTasks()), true, {
