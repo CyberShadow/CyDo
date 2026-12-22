@@ -14,6 +14,7 @@ export const serverEndpoints = {
   rawSource: `${serverPrefix}/api/raw-source`,
   liveFile: `${serverPrefix}/api/live-file`,
   usageHistory: `${serverPrefix}/api/usage-history`,
+  usageCapacity: `${serverPrefix}/api/usage-capacity`,
   gitCommit: `${serverPrefix}/api/git-commit`,
   gitCommitFile: `${serverPrefix}/api/git-commit-file`,
   gitCommitSubjects: `${serverPrefix}/api/git-commit-subjects`,

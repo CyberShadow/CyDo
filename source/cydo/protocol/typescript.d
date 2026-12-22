@@ -319,7 +319,7 @@ alias BrowserRequests = AliasSeq!(AgentDialogResponseRequest, RequestHistory, Lo
 	AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptResponse);
 alias HttpPayloads = AliasSeq!(DirectoryListing, GitCommitView, GitFileDiff,
 	GitCommitSubjectsRequest, GitCommitSubjects, DraftImageUploadResponse, SessionInfo, RawHistorySource, WebSocketAttemptStatus,
-	UsageHistoryResponse);
+	UsageHistoryResponse, UsageCapacityResponse);
 
 alias ItemInputPayloads = AliasSeq!(CommandInput, CollabAgentInput, SubAgentActivityInput);
 

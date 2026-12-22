@@ -8,7 +8,7 @@ import ae.sys.database : Database;
 import ae.sys.dataset : DataVec;
 import ae.sys.sqlite3 : SQLite;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
-import cydo.protocol : DraftImage, TaskStatus;
+import cydo.protocol : DraftImage, TaskStatus, UsageCapacityTokens;
 
 package(cydo) ubyte[32] draftHash(string text)
 {
@@ -109,6 +109,13 @@ struct PlanUsageRun
 	Nullable!double utilization;
 	Nullable!long resetsAt;
 	Nullable!long periodSeconds;
+}
+
+struct RawUsageTokenBucket
+{
+	long midpoint;
+	bool imported;
+	UsageCapacityTokens tokens;
 }
 
 struct Persistence
@@ -936,6 +943,34 @@ struct Persistence
 				"WHERE account = ? ORDER BY row_id").iterate(account))
 			rows ~= PlanUsageRow(id, label, models, periodSeconds);
 		return rows;
+	}
+
+	struct AccountPlanUsageRow
+	{
+		string account;
+		PlanUsageRow row;
+	}
+
+	AccountPlanUsageRow[] listAllPlanUsageRows()
+	{
+		AccountPlanUsageRow[] rows;
+		foreach (string account, string id, string label, Nullable!string models, Nullable!long periodSeconds;
+			db.stmt!("SELECT account, row_id, label, models, period_s FROM plan_usage_rows " ~
+				"ORDER BY account, row_id").iterate())
+			rows ~= AccountPlanUsageRow(account, PlanUsageRow(id, label, models, periodSeconds));
+		return rows;
+	}
+
+	RawUsageTokenBucket[] listRawUsageTokenBuckets(string account, long from, long to)
+	{
+		RawUsageTokenBucket[] buckets;
+		foreach (string model, long bucket, int origin, long input, long cacheRead, long cacheWrite, long output;
+			db.stmt!("SELECT model, bucket, origin, input, cache_read, cache_write, output " ~
+				"FROM token_usage_buckets WHERE account = ? AND bucket >= ? AND bucket < ? ORDER BY bucket")
+				.iterate(account, from, to))
+			buckets ~= RawUsageTokenBucket(bucket + 150, origin != 0,
+				UsageCapacityTokens(model, input, cacheRead, cacheWrite, output));
+		return buckets;
 	}
 
 	struct UsageTokenBucket

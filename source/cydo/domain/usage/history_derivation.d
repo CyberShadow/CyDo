@@ -10,7 +10,7 @@ import cydo.protocol : UsageHistoryPacePoint, UsageHistoryRun;
 enum RUN_GAP = 3600;
 enum usageHistoryMaxBuckets = 400;
 enum resetTolerance = 600;
-private enum usageEpsilon = 1e-6;
+enum usageEpsilon = 1e-6;
 
 struct HistoryRun
 {
@@ -18,6 +18,7 @@ struct HistoryRun
 	Nullable!long periodSeconds;
 	Nullable!long earlyStart;
 	long id;
+	bool imported;
 	alias wire this;
 }
 

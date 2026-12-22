@@ -35,7 +35,9 @@ import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : McpContentItem, McpContentResult, WaitTaskRequest;
 import cydo.protocol : CatalogBase, TaskStatus, GitCommitSubjectsRequest;
 import cydo.domain.storage.persistence : Persistence;
-import cydo.protocol : DraftImage, DraftImageUploadResponse, UsageHistoryResponse, WebSocketAttemptStatus;
+import cydo.domain.usage.capacity_evidence : UtcOffset, parseUtcOffsets;
+import cydo.protocol : DraftImage, DraftImageUploadResponse, WebSocketAttemptStatus;
+import cydo.workflow.usage.history : UsageHistoryQueries;
 import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, validateGitReference, validateGitCommitFile,
 	buildSubjectsCommand, maxGitSubjectsBodyBytes;
 import cydo.workflow.show : showMaxBytes;
@@ -225,7 +227,7 @@ class TransportAdapter
 	private void delegate(int tid, size_t seq, RawSourceReady ready) rawSourceLookup_;
 	private void delegate(int tid, string path, SandboxReadReady ready) liveFileLookup_;
 	private LiveFileWrite liveFileWrite_;
-	private UsageHistoryResponse delegate(string account, long from, long to) usageHistoryQuery_;
+	private UsageHistoryQueries usageQueries_;
 	private McpCallbacks mcpCallbacks_;
 	private ContentRoutes content_;
 	private GitRoutes git_;
@@ -245,7 +247,7 @@ class TransportAdapter
 		Nullable!(Persistence.StoredDraftImage) delegate(int tid, string id) loadDraftImage = null,
 		void delegate(int, string, string, string, immutable(ubyte)[], DraftImageUploadReady) uploadDraftImage = null,
 		LiveFileWrite liveFileWrite = null,
-		UsageHistoryResponse delegate(string account, long from, long to) usageHistoryQuery = null,
+		UsageHistoryQueries usageQueries = UsageHistoryQueries.init,
 	)
 	{
 		webDistDir_ = webDistDir;
@@ -253,7 +255,7 @@ class TransportAdapter
 		rawSourceLookup_ = rawSourceLookup;
 		liveFileLookup_ = liveFileLookup;
 		liveFileWrite_ = liveFileWrite;
-		usageHistoryQuery_ = usageHistoryQuery;
+		usageQueries_ = usageQueries;
 		mcpCallbacks_ = mcpCallbacks;
 		auth_ = auth;
 		content_ = content;
@@ -510,6 +512,9 @@ class TransportAdapter
 					return;
 				case usageHistory:
 					handleUsageHistoryRequest(request, conn, response);
+					return;
+				case usageCapacity:
+					handleUsageCapacityRequest(request, conn, response);
 					return;
 				case gitCommit, gitCommitFile:
 					handleGitRequest(request, conn, response, endpoint.kind == gitCommit);
@@ -915,7 +920,43 @@ class TransportAdapter
 			return;
 		}
 
-		conn.sendResponse(response.serveData(toJson(usageHistoryQuery_(account, from, toTime)), "application/json"));
+		conn.sendResponse(response.serveData(toJson(usageQueries_.history(account, from, toTime)), "application/json"));
+	}
+
+	private void handleUsageCapacityRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response)
+	{
+		import std.exception : enforce;
+
+		string account, row;
+		UtcOffset[] utcOffsets;
+		response.headers["Cache-Control"] = "no-store";
+		try
+		{
+			auto params = request.urlParameters;
+			auto accounts = params.valuesOf("account");
+			auto rows = params.valuesOf("row");
+			auto offsetValues = params.valuesOf("utcOffsets");
+			enforce!ConvException(accounts.length == 1 && rows.length == 1 && offsetValues.length == 1,
+				"Expected one account, row and utcOffsets");
+			account = accounts[0];
+			row = rows[0];
+			utcOffsets = parseUtcOffsets(offsetValues[0]);
+		}
+		catch (ConvException e)
+		{
+			response.setStatus(HttpStatusCode.BadRequest);
+			conn.sendResponse(response.serveText(e.msg));
+			return;
+		}
+
+		auto result = usageQueries_.capacity(account, row, utcOffsets);
+		if (result.isNull)
+		{
+			response.setStatus(HttpStatusCode.NotFound);
+			conn.sendResponse(response.serveText("Unknown usage row"));
+			return;
+		}
+		conn.sendResponse(response.serveData(toJson(result.get), "application/json"));
 	}
 
 	private void handleLiveFileRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response)

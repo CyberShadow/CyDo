@@ -1,6 +1,6 @@
 module cydo.workflow.usage.history;
 
-import std.algorithm : map;
+import std.algorithm : any, map, min;
 import std.array : array;
 import std.conv : to;
 import std.traits : EnumMembers;
@@ -8,12 +8,22 @@ import std.math : abs;
 import std.typecons : Nullable, nullable;
 
 import cydo.domain.storage.persistence : Persistence;
+import cydo.domain.usage.capacity_evidence :
+	CapacityRowInput, LocalDays, TOKEN_LAG, UtcOffset, capacityEvidence, closedBlock;
 import cydo.domain.usage.history_derivation :
 	HistoryRun, RUN_GAP, clipReturnedRuns, connectUsageRuns, derivePace, mergeUsageRuns, resetTolerance, usageEpisodes, usageHistoryStep;
+import cydo.domain.usage.model_keys : usageRowDriver;
 import cydo.domain.usage.plan_usage : PlanUsageReport;
 import cydo.domain.usage.token_usage : TokenCounts, TokenUsageObservation, accountCumulative;
 import cydo.foundation.json : jsonParse, toJson;
-import cydo.protocol : UsageHistoryResponse, UsageHistoryRow, UsageHistoryRun, UsageTokenKind, UsageTokenSeries;
+import cydo.protocol :
+	UsageCapacityResponse, UsageHistoryResponse, UsageHistoryRow, UsageHistoryRun, UsageTokenKind, UsageTokenSeries;
+
+struct UsageHistoryQueries
+{
+	UsageHistoryResponse delegate(string account, long from, long to) history;
+	Nullable!UsageCapacityResponse delegate(string account, string rowId, const UtcOffset[] utcOffsets) capacity;
+}
 
 final class UsageHistory
 {
@@ -80,6 +90,61 @@ final class UsageHistory
 				series.values[bucket.index] = bucket.counts[i];
 		}
 		return result;
+	}
+
+	/// Null when the account has no such plan row.
+	Nullable!UsageCapacityResponse capacity(string account, string rowId, const UtcOffset[] utcOffsets)
+	{
+		CapacityRowInput[][string] rowsByAccount;
+		string[] accounts;
+		bool known;
+		foreach (ref stored; persistence_.listAllPlanUsageRows())
+		{
+			if (stored.account !in rowsByAccount)
+				accounts ~= stored.account;
+			auto models = stored.row.models.isNull ? Nullable!(string[]).init
+				: nullable(jsonParse!(string[])(stored.row.models.get));
+			rowsByAccount[stored.account] ~= CapacityRowInput(stored.row.id, stored.row.label, models);
+			known |= stored.account == account && stored.row.id == rowId;
+		}
+		if (!known)
+			return Nullable!UsageCapacityResponse.init;
+
+		const provider = usageRowDriver(rowId);
+		const days = LocalDays(utcOffsets);
+		const block = closedBlock(days, nowUnix_());
+		auto result = UsageCapacityResponse(block.to, block.next);
+		foreach (name; accounts)
+		{
+			// Rows of other providers are still needed: they share suspect days.
+			auto rows = rowsByAccount[name];
+			if (!rows.any!(row => usageRowDriver(row.id) == provider))
+				continue;
+
+			long first = block.to;
+			HistoryRun[][string] runsByRow;
+			foreach (ref run; persistence_.listPlanUsageEpisodeRuns(name, long.min, long.max))
+			{
+				first = min(first, run.firstObservedAt);
+				runsByRow[run.rowId] ~= HistoryRun(UsageHistoryRun(run.firstObservedAt,
+					run.lastObservedAt, run.utilization, run.resetsAt),
+					run.periodSeconds, Nullable!long.init, run.id, run.origin != 0);
+			}
+			foreach (ref row; rows)
+				row.runs = runsByRow.get(row.id, null);
+
+			const buckets = persistence_.listRawUsageTokenBuckets(name, first - 150 - TOKEN_LAG, block.to);
+			foreach (row; capacityEvidence(name, rows, buckets, days, block.to))
+			{
+				if (usageRowDriver(row.id) != provider)
+					continue;
+				if (name == account && row.id == rowId)
+					result.row = row;
+				else
+					result.siblings ~= row;
+			}
+		}
+		return nullable(result);
 	}
 
 	void recordTokenUsage(string account, TokenUsageObservation observation)

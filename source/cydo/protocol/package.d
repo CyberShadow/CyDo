@@ -417,6 +417,60 @@ struct UsageHistoryResponse
 	UsageTokenSeries[] tokens;
 }
 
+enum UsageOrigin : string
+{
+	live = "live",
+	imported = "imported",
+	mixed = "mixed",
+}
+
+struct UsageCapacityTokens
+{
+	@WireSemantics("The model's usage key on the row's provider: the family for Claude, the model slug for Codex. A model without a key keeps its recorded name. Reasoning is part of output.")
+	string model;
+	long input, cacheRead, cacheWrite, output;
+}
+
+struct UsageCapacityBlock
+{
+	@WireSemantics("A block is the part of one span inside one local block of time. Blocks cut each span at local midnights and every 3 hours after each midnight, so two spans can give two blocks for the same hours. Rise is the reading held at the block's end minus the one held at its start, in percentage points. A span begins with its first reading, and every other cut holds the last reading at or before it, so a reading taken at a block's end counts for that block. Tokens counted at that instant belong to the next one. A block with neither rise nor tokens is omitted.")
+	double rise;
+	@WireSemantics("Recorded tokens whose five-minute bucket midpoint plus 450 seconds lies in the block, because plan readings trail tokens. A model-specific row counts only its own models. Sorted by model. Models with no tokens are omitted.")
+	UsageCapacityTokens[] tokens;
+}
+
+struct UsageCapacityDay
+{
+	@WireSemantics("The local day in Unix seconds, from the first instant of its date to the first instant of the next, by the request's utcOffsets. The last day can end after to.")
+	long start, end;
+	@WireSemantics("The number of spans with time before to in this day, including those whose blocks here are all omitted. It drives the rounding error of the day's rise.")
+	int pieces;
+	@WireSemantics("For each increase between consecutive readings of a span that one of the day's blocks carries, the tokens per point since the earlier reading are compared with the row's median, weighted by points. Under a tenth of it is dry. A day is suspect when its dry increases are at least 2 points and over 25 percent of its increases. An increase belongs to the day of the block that carries it, so one whose later reading falls exactly at local midnight belongs to the day that ends there, and one at the first second of a span to the day of that second. A suspect day of an unscoped row, one without a model restriction, applies to every unscoped row of the account. A model-specific row has only its own suspect days: it neither receives another row's nor passes its own to other rows.")
+	bool suspect;
+	@WireSemantics("Origin of the plan runs and token buckets behind the day. Mixed means both live and imported data contribute.")
+	UsageOrigin origin;
+	UsageCapacityBlock[] blocks;
+}
+
+struct UsageCapacityRow
+{
+	string account, id, label;
+	@WireSemantics("All recorded history up to to, oldest first, without a range limit. A span is a stretch of one reset episode whose readings are at most 3600 seconds apart, below 100 percent and not below the episode's earlier readings. A reset episode is skipped unless a matching token lies inside one of its spans before to. A token in a gap does not count. Days without a block are omitted.")
+	UsageCapacityDay[] days;
+}
+
+@WireSemantics("The response to GET /_/api/usage-capacity?account=&row=&utcOffsets=, with each parameter exactly once. utcOffsets is a comma-separated list of unix:seconds entries with strictly increasing times. Each gives the offset from UTC, of magnitude below 86400 seconds, from that time on, and the first one also covers everything earlier. A missing or repeated account, row or utcOffsets, or a malformed utcOffsets, gives status 400. Other query keys are ignored. An account without that row gives 404. Stored readings carry rounding noise, so differences of up to 1e-6 percentage points count as equal: a reading that much below an earlier one of its episode is not a dip, one that close to 100 is at the cap, an increase that small is not counted by the suspect screen, a block without tokens whose rise is that small is omitted, a rise is never below zero, and the suspect thresholds of 2 points and 25 percent allow the same difference.")
+struct UsageCapacityResponse
+{
+	@WireSemantics("The end of the last completed block. Readings after it and tokens at or after it are excluded, but later readings decide whether the span before it continues and how its last readings are classified, by the 30-minute confirmation of a drop. The evidence just before to can therefore still change until next.")
+	long to;
+	@WireSemantics("When the next block closes.")
+	long next;
+	UsageCapacityRow row;
+	@WireSemantics("Every other row of the same provider, across all accounts, ordered by account and row ID. The row ID gives the provider: five_hour, seven_day* and model_scoped: rows are Claude, model: rows are Antigravity, and rows ending in :primary or :secondary are Codex. A row without evidence has no days.")
+	UsageCapacityRow[] siblings;
+}
+
 enum TaskResourceKind : string
 {
 	whole_session = "whole_session",

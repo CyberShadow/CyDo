@@ -1,6 +1,7 @@
 module cydo.domain.usage.model_keys;
 
-import std.algorithm : canFind, startsWith;
+import std.algorithm : canFind, endsWith, startsWith;
+import std.exception : enforce;
 import std.typecons : Nullable;
 
 import cydo.domain.usage.claude_usage : claudeModelFamily;
@@ -28,9 +29,72 @@ Nullable!string usageModelKey(AgentDriver driver, string model)
 	}
 }
 
+/// The driver whose parser produces the row ID. This needs no configured agent,
+/// so it also covers imported accounts.
+AgentDriver usageRowDriver(string rowId) pure
+{
+	if (rowId == "five_hour" || rowId.startsWith("seven_day") || rowId.startsWith("model_scoped:"))
+		return AgentDriver.claude;
+	if (rowId.startsWith("model:"))
+		return AgentDriver.agy;
+	enforce(rowId.endsWith(":primary") || rowId.endsWith(":secondary"), "Unknown plan usage row " ~ rowId);
+	return AgentDriver.codex;
+}
+
+private bool appliesTo(scope const(string)[] models, Nullable!string modelKey)
+{
+	return !modelKey.isNull && models.canFind(modelKey.get);
+}
+
 bool appliesTo(ref const PlanUsageRow row, Nullable!string modelKey)
 {
-	return row.models.isNull || (!modelKey.isNull && row.models.get.canFind(modelKey.get));
+	return row.models.isNull || appliesTo(row.models.get, modelKey);
+}
+
+/// Whether the tokens of a recorded model count towards a stored plan row.
+bool tokenAppliesTo(string rowId, ref const Nullable!(string[]) models, string model)
+{
+	return models.isNull || appliesTo(models.get, usageModelKey(usageRowDriver(rowId), model));
+}
+
+unittest // Each documented row ID maps to its driver.
+{
+	import std.exception : assertThrown;
+
+	foreach (rowId, driver; [
+		"five_hour": AgentDriver.claude, "seven_day": AgentDriver.claude,
+		"seven_day_opus": AgentDriver.claude, "seven_day_sonnet": AgentDriver.claude,
+		"model_scoped:Fable": AgentDriver.claude,
+		"model:gemini-weekly": AgentDriver.agy, "model:3p-5h": AgentDriver.agy,
+		"codex:primary": AgentDriver.codex, "codex_spark:secondary": AgentDriver.codex,
+	])
+		assert(usageRowDriver(rowId) == driver, rowId);
+	assertThrown(usageRowDriver("seven"));
+}
+
+unittest // A model-specific row counts only its own model's tokens.
+{
+	const fable = Nullable!(string[])(["fable"]);
+	assert(tokenAppliesTo("model_scoped:Fable", fable, "claude-fable-5-2"));
+	assert(!tokenAppliesTo("model_scoped:Fable", fable, "claude-opus-5-5"));
+	assert(!tokenAppliesTo("model_scoped:Fable", fable, ""));
+	const spark = Nullable!(string[])(["gpt-5.3-codex-spark"]);
+	assert(tokenAppliesTo("codex_spark:primary", spark, "gpt-5.3-codex-spark"));
+	assert(!tokenAppliesTo("codex_spark:primary", spark, "gpt-5.3-codex"));
+	Nullable!(string[]) unscoped;
+	assert(tokenAppliesTo("five_hour", unscoped, ""));
+}
+
+unittest // Antigravity token models match the quota family of the row.
+{
+	const gemini = Nullable!(string[])(["gemini"]);
+	const thirdParty = Nullable!(string[])(["3p"]);
+	assert(tokenAppliesTo("model:gemini-5h", gemini, "gemini-4-neon"));
+	assert(!tokenAppliesTo("model:gemini-5h", gemini, "claude-opus-5-5"));
+	assert(tokenAppliesTo("model:3p-5h", thirdParty, "claude-opus-5-5"));
+	assert(!tokenAppliesTo("model:3p-5h", thirdParty, "gemini-4-neon"));
+	assert(!tokenAppliesTo("model:gemini-5h", gemini, ""));
+	assert(!tokenAppliesTo("model:3p-5h", thirdParty, ""));
 }
 
 unittest // An omitted launch model has no usage key on any driver.

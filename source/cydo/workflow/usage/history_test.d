@@ -8,6 +8,7 @@ import std.typecons : Nullable, nullable;
 import ae.sys.database : selectValue;
 
 import cydo.domain.storage.persistence : Durability, Persistence;
+import cydo.domain.usage.capacity_evidence : UtcOffset;
 import cydo.domain.usage.plan_usage : PlanUsageMeasure, PlanUsageReport, PlanUsageRow,
 	PlanUsageMeasureKind, PlanUsageStatus;
 import cydo.foundation.json : SerializedObject, jsonParse;
@@ -399,4 +400,170 @@ unittest
 	series = history.query("codex", 9_900, 10_500).rows[0];
 	assert(series.pace[0].value.get == 80);
 	assert(series.pace[$ - 1].t == 10_200 && series.pace[$ - 1].value.isNull);
+}
+
+@("capacity evidence ends at the last closed block and lists the provider's other rows")
+unittest
+{
+	import std.algorithm : map;
+	import std.array : array;
+
+	auto persistence = Persistence(":memory:", Durability.fast);
+	long nowUnix;
+	auto history = new UsageHistory(&persistence, () => nowUnix);
+
+	void report(string account, string id, long at, double used, string[] models = null)
+	{
+		auto row = PlanUsageRow(id: id, label: id,
+			measure: PlanUsageMeasure(PlanUsageMeasureKind.percent, nullable(used)),
+			resetsAt: nullable(100_000L));
+		if (models)
+			row.models = nullable(cast(immutable(string)[]) models);
+		history.recordPlanReport(account, PlanUsageReport([row]), at);
+	}
+
+	void tokens(string account, long bucket)
+	{
+		persistence.addLiveTokenUsage(account, "claude-opus-5-5", bucket, 100, 0, 0, 0, 0);
+	}
+
+	// The block from 10800 is still open.
+	report("first", "five_hour", 9_000, 10);
+	report("first", "five_hour", 10_000, 12);
+	report("first", "five_hour", 11_000, 20);
+	report("first", "model_scoped:Fable", 9_000, 1, ["fable"]);
+	report("second", "seven_day", 9_000, 30);
+	report("second", "seven_day", 10_000, 31);
+	report("third", "codex:primary", 9_000, 1);
+	tokens("first", 8_400);
+	tokens("first", 10_200);
+	tokens("second", 8_400);
+
+	const utc = [UtcOffset(0, 0)];
+	nowUnix = 12_000;
+	auto response = history.capacity("first", "five_hour", utc).get;
+	assert(response.to == 10_800 && response.next == 21_600);
+	assert(response.row.account == "first" && response.row.id == "five_hour");
+	assert(response.row.days.length == 1);
+	assert(response.row.days[0].blocks.length == 1 && response.row.days[0].blocks[0].rise == 2);
+	// The later bucket counts exactly at `to`, so it belongs to the next block.
+	assert(response.row.days[0].blocks[0].tokens[0].input == 100);
+	assert(response.siblings.map!(row => row.account ~ "/" ~ row.id).array
+		== ["first/model_scoped:Fable", "second/seven_day"]);
+	assert(!response.siblings[0].days.length);
+	assert(response.siblings[1].days[0].blocks[0].rise == 1);
+
+	assert(history.capacity("first", "seven_day", utc).isNull);
+	assert(history.capacity("unknown", "five_hour", utc).isNull);
+}
+
+@("a closed capacity block is the same whether it ends at `to` or at an internal cut")
+unittest
+{
+	import cydo.protocol : UsageCapacityBlock, UsageCapacityDay, UsageCapacityTokens;
+
+	struct Reading { long at; double used; }
+	struct Tokens { long at; long input; }
+
+	// The days of the same stored rows, asked for at each of the two times.
+	UsageCapacityDay[][2] evidence(Reading[] readings, Tokens[] tokens, long[2] clocks)
+	{
+		auto persistence = Persistence(":memory:", Durability.fast);
+		long nowUnix;
+		auto history = new UsageHistory(&persistence, () => nowUnix);
+		foreach (reading; readings)
+			history.recordPlanReport("first", PlanUsageReport([PlanUsageRow(id: "five_hour", label: "5h",
+				measure: PlanUsageMeasure(PlanUsageMeasureKind.percent, nullable(reading.used)),
+				resetsAt: nullable(1_000_000L))]), reading.at);
+		// A bucket counts 600 seconds after its start.
+		foreach (sample; tokens)
+			persistence.addLiveTokenUsage("first", "claude-opus-5-5", sample.at - 600,
+				sample.input, 0, 0, 0, 0);
+
+		UsageCapacityDay[][2] days;
+		foreach (i, clock; clocks)
+		{
+			nowUnix = clock;
+			days[i] = history.capacity("first", "five_hour", [UtcOffset(0, 0)]).get.row.days;
+		}
+		return days;
+	}
+
+	auto block(double rise, long input)
+	{
+		return UsageCapacityBlock(rise, [UsageCapacityTokens("opus", input)]);
+	}
+
+	// An internal cut of the later request, once inside a day and once at midnight.
+	foreach (cut; [10_800L, 86_400L])
+	{
+		const long[2] clocks = [cut + 1_200, cut + 12_000];
+		auto tokens = [Tokens(cut - 1_800, 100), Tokens(cut - 300, 50), Tokens(cut, 7)];
+		auto start = [Reading(cut - 1_800, 10), Reading(cut - 600, 12)];
+
+		// A reading exactly at the cut belongs to the block that ends there.
+		auto days = evidence(start ~ [Reading(cut, 15), Reading(cut + 600, 25)], tokens, clocks);
+		assert(days[0].length == 1 && days[0][0].blocks == [block(5, 150)]);
+		assert(days[1][0].blocks[0] == block(5, 150));
+
+		// A later connected reading continues the span up to the cut without adding its value.
+		days = evidence(start ~ [Reading(cut + 600, 15)], tokens, clocks);
+		assert(days[0].length == 1 && days[0][0].blocks == [block(2, 150)]);
+		assert(days[1][0].blocks[0] == block(2, 150));
+
+		// A reading more than an hour after the previous one does not.
+		days = evidence(start ~ [Reading(cut + 3_400, 15)], tokens, clocks);
+		assert(days[0].length == 1 && days[0][0].blocks == [block(2, 100)]);
+		assert(days[1][0].blocks[0] == block(2, 100));
+
+		// An episode's first matching tokens can arrive after `to`; only then does it appear.
+		days = evidence(start ~ [Reading(cut + 600, 15)], [Tokens(cut + 300, 100)], clocks);
+		assert(!days[0].length);
+		assert(days[1][0].blocks[0] == UsageCapacityBlock(2, null));
+	}
+}
+
+@("a suspect capacity day does not carry to another account")
+unittest
+{
+	auto persistence = Persistence(":memory:", Durability.fast);
+	long nowUnix = 20_000;
+	auto history = new UsageHistory(&persistence, () => nowUnix);
+	foreach (account; ["first", "second"])
+		foreach (i, used; [10.0, 13.0, 16.0])
+			history.recordPlanReport(account, PlanUsageReport([PlanUsageRow(id: "five_hour", label: "5h",
+				measure: PlanUsageMeasure(PlanUsageMeasureKind.percent, nullable(used)),
+				resetsAt: nullable(100_000L))]), 1_000 * (i + 1));
+	// Only the second account has tokens for the first of its two increases.
+	persistence.addLiveTokenUsage("first", "claude-opus-5-5", 1_800, 100, 0, 0, 0, 0);
+	persistence.addLiveTokenUsage("second", "claude-opus-5-5", 900, 100, 0, 0, 0, 0);
+	persistence.addLiveTokenUsage("second", "claude-opus-5-5", 1_800, 100, 0, 0, 0, 0);
+
+	foreach (account, other; ["first": "second", "second": "first"])
+	{
+		auto response = history.capacity(account, "five_hour", [UtcOffset(0, 0)]).get;
+		assert(response.row.days[0].suspect == (account == "first"));
+		assert(response.siblings.length == 1 && response.siblings[0].account == other);
+		assert(response.siblings[0].days[0].suspect == (other == "first"));
+	}
+}
+
+@("capacity evidence includes history older than 90 days")
+unittest
+{
+	import cydo.protocol : UsageCapacityBlock, UsageCapacityTokens;
+
+	enum day = 86_400L;
+	auto persistence = Persistence(":memory:", Durability.fast);
+	long nowUnix = 200 * day;
+	auto history = new UsageHistory(&persistence, () => nowUnix);
+	foreach (i, used; [10.0, 15.0])
+		history.recordPlanReport("first", PlanUsageReport([PlanUsageRow(id: "five_hour", label: "5h",
+			measure: PlanUsageMeasure(PlanUsageMeasureKind.percent, nullable(used)),
+			resetsAt: nullable(10 * day + 18_000))]), 10 * day + 1_000 * (i + 1));
+	persistence.addLiveTokenUsage("first", "claude-opus-5-5", 10 * day + 900, 100, 0, 0, 0, 0);
+
+	const days = history.capacity("first", "five_hour", [UtcOffset(0, 0)]).get.row.days;
+	assert(days.length == 1 && days[0].start == 10 * day);
+	assert(days[0].blocks == [UsageCapacityBlock(5, [UsageCapacityTokens("opus", 100)])]);
 }

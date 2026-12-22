@@ -25,7 +25,7 @@ import cydo.server.config_resolution : loadRuntimeConfig, prepareRuntimePools;
 import cydo.web.snapshots : buildServerStatus;
 import cydo.workflow.history.native_history : HistoryIndexScans, PreparedNativeHistoryEnv, historyIndexTargets, prepareHistoryIndexesNow;
 import cydo.domain.usage.token_usage : TokenUsageProducer, TokenUsageObservation;
-import cydo.workflow.usage.history : UsageHistory;
+import cydo.workflow.usage.history : UsageHistory, UsageHistoryQueries;
 import cydo.workflow.usage.service : PlanUsageService;
 
 version (unittest) import cydo.foundation.testing : drainNextTicks;
@@ -146,7 +146,7 @@ final class RuntimeState
 
 	auto usageHistoryQuery()
 	{
-		return &usageHistory_.query;
+		return UsageHistoryQueries(&usageHistory_.query, &usageHistory_.capacity);
 	}
 
 	Agent registeredAgent(string name)
