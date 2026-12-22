@@ -435,7 +435,8 @@ function SettingsContent({
         <>
           {saveConfirmation}
           <p class="task-settings-note">
-            Ask an agent to change CyDo’s configuration.
+            Request a change in your own words, or ask a question about how CyDo
+            is configured. An agent will help.
           </p>
           <AgentPicker
             id="settings-agent"

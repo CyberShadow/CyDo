@@ -781,6 +781,8 @@ it.each(["config", "task-types"] as const)(
 );
 
 it("saves to the task where the edit began after the default agent changes", async () => {
+  const invitation =
+    "Request a change in your own words, or ask a question about how CyDo is configured. An agent will help.";
   const settings = openSettings({
     target: "draft",
     knownAgents: ["agent", "alias"],
@@ -799,6 +801,7 @@ it("saves to the task where the edit began after the default agent changes", asy
   await actWaitFor("configuration viewer", () => {
     expect(edit()).not.toBeNull();
   });
+  expect(root.textContent).toContain(invitation);
   await act(() => {
     edit()!.click();
   });
@@ -812,7 +815,7 @@ it("saves to the task where the edit began after the default agent changes", asy
   expect(root.querySelector("label[for='settings-agent']")).toBeNull();
   expect(root.querySelector("#settings-agent")).toBeNull();
   expect(root.querySelector("textarea.input-textarea")).toBeNull();
-  expect(root.textContent).not.toContain("Ask an agent");
+  expect(root.textContent).not.toContain(invitation);
   expect(settings.fetchFile).toHaveBeenCalledTimes(1);
   const save = [...root.querySelectorAll("button")].find(
     (button) => button.textContent === "Save",
