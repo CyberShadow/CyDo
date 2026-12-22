@@ -1138,8 +1138,9 @@ class TransportAdapter
 			auto bodyText = cast(string) request.data[].joinData().toGC();
 			call = jsonParse!McpCallRequest(bodyText);
 		}
-		catch (Exception)
+		catch (Exception e)
 		{
+			warningf("Rejected malformed MCP tool request: %s", e.msg);
 			conn.sendResponse(response.serveData(
 				`{"content":[{"type":"text","text":"Invalid request"}],"isError":true}`));
 			return;
@@ -1710,6 +1711,50 @@ unittest
 	assertMcpCleanupFailureEscapes(false, false);
 	assertMcpCleanupFailureEscapes(false, true);
 	assertDeferredRawSourceReplyOwnsItsRequest();
+}
+
+@("A malformed MCP tool request is rejected with one warning naming the parse error")
+unittest
+{
+	import std.algorithm.searching : canFind;
+	import std.exception : collectException;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+	import cydo.agent.process : DiagnosticTestLogger;
+
+	enum invalidJson = "{";
+	static struct Probe { string tid; }
+	auto parseError = collectException(jsonParse!Probe(invalidJson));
+	assert(parseError !is null);
+
+	auto scratch = TestDir("w");
+	auto adapter = new TransportAdapter("", WebSocketCallbacks.init, null, null,
+		McpCallbacks.init, new AuthGate(false, null, Nullable!PasswordCredential.init));
+	auto endpoint = startMcpTransportTestServer(adapter, scratch.path);
+	auto server = endpoint.server;
+
+	auto log = new DiagnosticTestLogger(LogLevel.warning);
+	auto previousLog = stdThreadLocalLog;
+	stdThreadLocalLog = log;
+	scope (exit) stdThreadLocalLog = previousLog;
+
+	HttpResponse observedResponse;
+	auto client = new HttpClient(hangTimeout, localEndpointConnector(endpoint.address));
+	client.handleResponse = (HttpResponse response, string reason) {
+		observedResponse = response;
+		server.close();
+	};
+	auto request = mcpTransportTestRequest();
+	request.data = DataVec(Data(invalidJson.asBytes));
+	client.request(request);
+
+	socketManager.loop();
+
+	assert(observedResponse !is null);
+	auto result = (cast(string) observedResponse.getContent().toGC()).jsonParse!McpContentResult;
+	assert(result.isError);
+	assert(result.content.length == 1 && result.content[0].text == "Invalid request");
+	assert(log.messages.length == 1, format!"%s"(log.messages));
+	assert(log.messages[0].canFind(parseError.msg), log.messages[0]);
 }
 
 version (linux) unittest // An empty Unix socket path requests a connectable abstract address.
