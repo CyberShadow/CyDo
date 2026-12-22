@@ -684,3 +684,31 @@ unittest // Native prefix and resumed live rows compose like cold lifecycle repl
 			assert(!lifecycle(rows).length);
 	}
 }
+
+@("Copilot closes the owner turn when a background child's turn end arrives before idle")
+unittest
+{
+	// Copilot 1.0.123 background interrupt (ledger 7dp). The capture retains
+	// the delivery order and native IDs through the owner's session.idle.
+	auto events = copilotCapture!"background-interrupt-live"();
+	auto test = new TestCopilotEchoOrder(false, "SYSTEM", false,
+		events[0].data["content"].deserializeTo!string);
+	TranslatedEvent[] rows;
+	test.session.onOutput = (row) { rows ~= row; };
+
+	foreach (event; events[0 .. $ - 1])
+		test.feedCopilotCapture(event);
+	drainNextTicksAndDueTimers();
+	assert(translated!ItemCompletedEvent(rows, "item/completed")
+		.canFind!(item => item.text == "spawn child done"));
+	assert(translated!TurnResultEvent(rows, "turn/result").empty);
+
+	auto idle = events[$ - 1];
+	test.feedCopilotCapture(idle);
+	drainNextTicksAndDueTimers();
+
+	auto results = translated!TurnResultEvent(rows, "turn/result").array;
+	assert(results.length == 1,
+		"Expected one owner turn/result after session.idle " ~ idle.id
+		~ " (parent " ~ idle.parentId ~ "), got " ~ toJson(results));
+}

@@ -197,38 +197,50 @@ final class CopilotAgentScopes
 	}
 }
 
-// Copilot can deliver a durable ancestor after its descendants.
+// Every scope shares one durable parent chain, and Copilot can deliver an
+// ancestor after its descendants. The tip is the latest event of the
+// projection's own scope.
 private struct CopilotDurableChain
 {
+	private struct Link { string parent; bool own; }
+
 	SdkEvent tip;
-	private string[string] parents;
+	private Link[string] links;
 	private bool[string] named;
 
-	bool advance(SdkEvent event)
+	void advance(SdkEvent event, bool own)
 	{
-		const late = (event.id in named) !is null;
-		parents[event.id] = event.parentId;
+		links[event.id] = Link(event.parentId, own);
 		if (event.parentId.length)
 			named[event.parentId] = true;
-		if (!late)
+		// Only a named event can precede the tip. The lookup spares the
+		// ordinary event a walk over the whole run.
+		if (own && !(event.id in named && precedes(event.id, tip.id)))
 			tip = event;
-		return late;
 	}
 
 	bool precedes(string ancestor, string descendant) const
 	{
-		while (auto parent = descendant in parents)
+		while (auto link = descendant in links)
 		{
-			if (*parent == ancestor)
+			if (link.parent == ancestor)
 				return true;
-			descendant = *parent;
+			descendant = link.parent;
 		}
 		return false;
 	}
 
+	// The nearest event at or above `id` that no other scope is known to own.
+	string ownPosition(string id) const
+	{
+		for (auto link = id in links; link && !link.own; link = id in links)
+			id = link.parent;
+		return id;
+	}
+
 	void retire()
 	{
-		parents = null;
+		links = null;
 		named = null;
 	}
 }
@@ -317,15 +329,16 @@ struct CopilotHistoryCore
 
 	TranslatedEvent[] project(SdkEvent event, bool replay = false)
 	{
-		bool late;
-		if (projectionAgent.length)
-			chain.tip = event;
-		else
-			late = chain.advance(event);
-		auto source = translatedSource(event);
-		TranslatedEvent[] rows;
 		const agent = CopilotAgentScopes.scopeOf(event);
 		const own = agent == projectionAgent;
+		string parent = historicalParentToolCallId(event);
+		const advancesOwnTip = own && !parent.length;
+		if (!projectionAgent.length)
+			chain.advance(event, advancesOwnTip);
+		else if (advancesOwnTip)
+			chain.tip = event;
+		auto source = translatedSource(event);
+		TranslatedEvent[] rows;
 		switch (event.type)
 		{
 			case "subagent.started":
@@ -356,7 +369,6 @@ struct CopilotHistoryCore
 			default:
 				break;
 		}
-		string parent = historicalParentToolCallId(event);
 		if (!own)
 		{
 			if (!projectionAgent.length && agent.length && !scopes.invocation(agent))
@@ -435,7 +447,7 @@ struct CopilotHistoryCore
 				aborted = false;
 				break;
 			case "abort":
-				if (!(late && chain.precedes(event.id, subTurnStart)))
+				if (!chain.precedes(event.id, subTurnStart))
 					aborted = runOpen;
 				break;
 			case "assistant.message":
@@ -625,7 +637,7 @@ struct CopilotHistoryCore
 	bool ownsIdle(SdkEvent idle) const
 	{
 		assert(idle.ephemeral && idle.parentId.length, "Copilot idle has no durable parent");
-		return runOpen && idle.parentId == chain.tip.id;
+		return runOpen && chain.ownPosition(idle.parentId) == chain.tip.id;
 	}
 
 	TranslatedEvent[] endRun(SdkEvent idle)
@@ -1078,7 +1090,7 @@ unittest // A completed child fold does not retain later owner events.
 		core.feed(event, true);
 		if (isCopilotRootEvent(event))
 			++ownerEvents;
-		assert(!core.chain.parents.length && !core.chain.named.length, event.type);
+		assert(!core.chain.links.length && !core.chain.named.length, event.type);
 	}
 	assert(ownerEvents);
 }

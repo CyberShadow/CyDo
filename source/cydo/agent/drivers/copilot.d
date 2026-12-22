@@ -7140,9 +7140,113 @@ unittest
 	}
 }
 
-version (unittest) private SdkEvent historyTestAgentEvent(string agentId, string type, string id, string data = "{}")
+version (unittest) private CopilotHistoryCore copilotOwnerWithBackgroundChild()
 {
-	auto event = historyTestEvent(type, id, data);
+	auto core = CopilotHistoryCore(new CopilotAgentScopes);
+	core.systemKeyword = "SYSTEM";
+	core.feed(historyTestEvent("user.message", "prompt", `{"content":"Prompt"}`));
+	core.feed(historyTestEvent("assistant.turn_start", "start", "{}", false, "prompt"));
+	core.feed(historyTestAgentEvent("child", "subagent.started", "child-started", `{"toolCallId":"task"}`, "start"));
+	return core;
+}
+
+@("Copilot owner idle resolves through child events that advanced the durable chain")
+unittest
+{
+	foreach (parent; ["checkpoint", "child-start", "child-end"])
+	{
+		auto core = copilotOwnerWithBackgroundChild();
+		core.feed(historyTestEvent("session.usage_checkpoint", "checkpoint", "{}", false, "child-started"));
+		core.feed(historyTestAgentEvent("child", "assistant.turn_start", "child-start", "{}", "checkpoint"));
+		core.feed(historyTestAgentEvent("child", "assistant.turn_end", "child-end", "{}", "child-start"));
+		assert(core.lastDurableId == "checkpoint");
+		assert(core.endRun(historyTestEvent("session.idle", "idle", "{}", true, parent)).length == 1, parent);
+	}
+}
+
+@("Copilot rejects an idle whose child parent resolves to a superseded owner position")
+unittest
+{
+	auto core = copilotOwnerWithBackgroundChild();
+	core.feed(historyTestAgentEvent("child", "assistant.turn_start", "child-start", "{}", "child-started"));
+	auto stale = historyTestEvent("session.idle", "stale", "{}", true, "child-start");
+	core.feed(historyTestEvent("assistant.turn_end", "end", "{}", false, "child-start"));
+	core.feed(historyTestAgentEvent("child", "assistant.turn_end", "child-end", "{}", "end"));
+	assert(!core.ownsIdle(stale));
+	assert(core.endRun(historyTestEvent("session.idle", "idle", "{}", true, "child-end")).length == 1);
+	assert(!core.ownsIdle(stale));
+
+	core.feed(historyTestEvent("user.message", "prompt2", `{"content":"Again"}`, false, "child-end"));
+	assert(core.runOpen && !core.ownsIdle(stale));
+	assert(!core.ownsIdle(historyTestEvent("session.idle", "duplicate", "{}", true, "child-end")));
+
+	// This prompt closes the open run itself, without an idle in between.
+	core.feed(historyTestAgentEvent("child", "assistant.turn_start", "child-start2", "{}", "prompt2"));
+	core.feed(historyTestEvent("user.message", "prompt3", `{"content":"More"}`, false, "child-start2"));
+	assert(!core.ownsIdle(historyTestEvent("session.idle", "stale2", "{}", true, "child-start2")));
+	core.feed(historyTestAgentEvent("child", "assistant.turn_end", "child-end2", "{}", "prompt3"));
+	assert(core.ownsIdle(historyTestEvent("session.idle", "idle2", "{}", true, "child-end2")));
+}
+
+@("Copilot owner event delivered after a child that names it becomes the owner tip")
+unittest
+{
+	auto core = copilotOwnerWithBackgroundChild();
+	core.feed(historyTestAgentEvent("child", "assistant.turn_start", "child-start", "{}", "end"));
+	core.feed(historyTestEvent("assistant.turn_end", "end", "{}", false, "child-started"));
+	assert(core.ownsIdle(historyTestEvent("session.idle", "idle", "{}", true, "child-start")));
+	assert(core.ownsIdle(historyTestEvent("session.idle", "idle", "{}", true, "end")));
+	assert(!core.ownsIdle(historyTestEvent("session.idle", "stale", "{}", true, "child-started")));
+	assert(core.lastDurableId == "end");
+}
+
+@("Copilot late owner event does not supersede an owner descendant reached through a child")
+unittest
+{
+	auto core = copilotOwnerWithBackgroundChild();
+	core.feed(historyTestAgentEvent("child", "assistant.turn_start", "child-start", "{}", "end"));
+	core.feed(historyTestEvent("session.usage_checkpoint", "checkpoint", "{}", false, "child-start"));
+	core.feed(historyTestEvent("assistant.turn_end", "end", "{}", false, "child-started"));
+	assert(core.lastDurableId == "checkpoint");
+	assert(core.ownsIdle(historyTestEvent("session.idle", "idle", "{}", true, "checkpoint")));
+	foreach (parent; ["end", "child-start"])
+		assert(!core.ownsIdle(historyTestEvent("session.idle", "stale", "{}", true, parent)), parent);
+}
+
+@("Copilot attributes an unfinished owner run to its last owner event")
+unittest
+{
+	auto checkpoint = historyTestEvent("session.usage_checkpoint", "checkpoint", "{}", false, "child-started");
+	foreach (finish; [false, true])
+	{
+		auto core = copilotOwnerWithBackgroundChild();
+		core.feed(historyTestEvent("tool.execution_start", "tool",
+			`{"toolCallId":"bash","toolName":"bash","arguments":{}}`, false, "child-started"));
+		core.feed(checkpoint);
+		core.feed(historyTestAgentEvent("child", "assistant.turn_start", "child-start", "{}", "checkpoint"));
+		auto rows = finish ? core.finish() : core.interruptRun();
+		assert(rows.length == (finish ? 4 : 3));
+		foreach (row; rows)
+			assert(row.raw == toJson(checkpoint));
+	}
+}
+
+@("Copilot attributes an unfinished child run to its last child event")
+unittest
+{
+	auto childStart = historyTestAgentEvent("child", "assistant.turn_start", "child-start", "{}", "child-started");
+	auto core = CopilotHistoryCore(new CopilotAgentScopes, "child");
+	core.feed(historyTestAgentEvent("child", "subagent.started", "child-started", `{"toolCallId":"task"}`));
+	core.feed(childStart);
+	core.feed(historyTestEvent("session.usage_checkpoint", "checkpoint", "{}", false, "child-start"));
+	auto rows = core.finish();
+	assert(rows.length == 1 && rows[0].raw == toJson(childStart));
+}
+
+version (unittest) private SdkEvent historyTestAgentEvent(string agentId, string type, string id, string data = "{}",
+	string parent = null)
+{
+	auto event = historyTestEvent(type, id, data, false, parent);
 	event.agentId = agentId;
 	return event;
 }
