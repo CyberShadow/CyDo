@@ -2526,6 +2526,7 @@ unittest
 	import std.file : getSize, remove, write;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.agent.contract : HistoryAccess;
+	import cydo.domain.tasks.model : assertNoTaskDiagnostic;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
 	auto scratch = TestDir("jt");
@@ -2547,9 +2548,6 @@ unittest
 			HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "session", path)),
 		normalizeKnownSystemMessageMeta: (string translated, int) => translated,
 		broadcastHistoryOperations: (int) {},
-		makeTaskDiagnosticEventJson: delegate string(string subject, string body) {
-			assert(0, subject ~ ": " ~ body);
-		},
 	));
 	pipeline.ensureHistoryLoaded(1);
 	ClaudeContextKey[] replayed;
@@ -2594,6 +2592,7 @@ unittest
 	assert(rows == [attachment, legacy]);
 	assert(resolved == ["line:5"]);
 	assert(duplicateDiagnostics == 1);
+	assertNoTaskDiagnostic(replayTask);
 }
 
 @("Claude exit reconciles unmirrored UUIDs and resolves pending boundaries")

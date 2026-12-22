@@ -2581,7 +2581,6 @@ unittest
 			},
 			resourceHistoryInvalidated: &app.publishResourceHistoryReset,
 			reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
-			makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
 			normalizeKnownSystemMessageMeta: (string event, int) => event,
 			sendToSubscribed: &app.clientHub.sendToSubscribed,
 			subscribe: (Client ws, int tid, Nullable!HistoryOperations ops, ulong generation) =>
@@ -4487,7 +4486,6 @@ unittest
 		resourceHistoryInvalidated: &app.publishResourceHistoryReset,
 		reloadResourceSubscriber: &app.clientHub.reloadResourceSubscriber,
 		reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
-		makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 		subscribe: (Client ws, int tid, Nullable!HistoryOperations ops, ulong generation) =>

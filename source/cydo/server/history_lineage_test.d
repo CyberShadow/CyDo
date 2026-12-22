@@ -16,10 +16,10 @@ import cydo.agent.drivers.codex : CodexAgent;
 import cydo.agent.drivers.codex.history : CodexHistoryMode;
 import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.domain.tasks.model : TaskData, Watermark;
-import cydo.foundation.json : jsonParse, toJson;
+import cydo.foundation.json : jsonParse;
 import cydo.foundation.testing : drainNextTicks, TestDir;
 import cydo.foundation.testing.websocket : TestWebSocket;
-import cydo.protocol : HistoryOperations, HistoryOperationsMessage, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskReloadReason, TaskStatus;
+import cydo.protocol : HistoryOperations, HistoryOperationsMessage, TaskReloadReason, TaskStatus;
 import cydo.runtime.launch.types : NativeHistoryProfile;
 import cydo.server.history_lineage : HistoryLineage, HistoryLineageHost;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher, HistoryOperationsPublisherHost;
@@ -59,8 +59,6 @@ private final class Fixture
 		runner = makeTestTaskSessionRunner(TaskSessionRunnerHost());
 		pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: &getTask,
-			makeTaskDiagnosticEventJson: (string subject, string body) =>
-				toJson(TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.error, subject: subject, body: body)),
 			sendToSubscribed: &hub.sendToSubscribed,
 		));
 		publisher = new HistoryOperationsPublisher(HistoryOperationsPublisherHost(

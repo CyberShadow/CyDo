@@ -1,6 +1,7 @@
 module cydo.workflow.history.pipeline;
 
 version (unittest) import cydo.foundation.client : TestClient;
+version (unittest) import cydo.domain.tasks.model : assertNoTaskDiagnostic;
 
 version (unittest) import std.path : buildPath;
 
@@ -98,7 +99,6 @@ struct HistoryEventPipelineHost
 	string delegate(string translated, int tid) normalizeKnownSystemMessageMeta;
 	string delegate(ref const UserEventInput event, int tid) replayMetaJson;
 	string[] delegate() configuredAgentNames;
-	string delegate(string subject, string body) makeTaskDiagnosticEventJson;
 	bool delegate(int tid) latchClaudeHistoryRejection;
 	void delegate(int tid) onHistoryQueueDrained;
 	void delegate(int tid, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) sendToSubscribed;
@@ -1059,8 +1059,8 @@ class HistoryEventPipeline
 		const UnavailableHistory unavailable)
 	{
 		import std.datetime : Clock;
-		auto translated = host_.makeTaskDiagnosticEventJson("Failed to load session history",
-			unavailableHistoryBody(unavailable));
+		auto translated = toJson(TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.error,
+			subject: "Failed to load session history", body: unavailableHistoryBody(unavailable)));
 		loaded.history ~= Data(toJson(TaskEventEnvelope(tid, Clock.currStdTime,
 			JSONFragment(translated))).representation);
 	}
@@ -1889,7 +1889,8 @@ class HistoryEventPipeline
 		if (host_.getTask(tid) is null)
 			return;
 		appendAndBroadcastTaskEvent(tid, TranslatedEvent(
-			host_.makeTaskDiagnosticEventJson(subject, body), raw, AbsTime(Clock.currStdTime)),
+			toJson(TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.error,
+				subject: subject, body: body)), raw, AbsTime(Clock.currStdTime)),
 			retention: retention, publish: publish);
 	}
 
@@ -2990,7 +2991,6 @@ unittest
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, td.agentSessionId, jsonlPath));
 	host.normalizeKnownSystemMessageMeta = (string translated, int t) => translated;
-	host.makeTaskDiagnosticEventJson = (string subject, string body) => "";
 	host.sendToSubscribed = (int t, Data d, Nullable!ulong generation, scope void delegate() onEnqueued) {};
 	host.subscribe = (Client ws, int t, Nullable!HistoryOperations, ulong generation) {};
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
@@ -3081,9 +3081,6 @@ unittest
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		broadcastHistoryOperations: (int) {},
-		makeTaskDiagnosticEventJson: delegate string(string subject, string body) {
-			assert(0, subject ~ " " ~ body);
-		},
 	);
 	auto pipeline = new HistoryEventPipeline(host);
 	pipeline.ensureHistoryLoaded(tid);
@@ -3131,6 +3128,7 @@ unittest
 	auto snapshot = pipeline.readHistorySnapshot(tid, access);
 	assert(snapshot.find("X", message));
 	assert(message.firstLine == 1 && message.lastLine == 3);
+	assertNoTaskDiagnostic(task);
 }
 
 @("Claude replay preserves source lines and stops before the next prompt")
@@ -3193,7 +3191,6 @@ unittest
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, td.agentSessionId, jsonlPath));
 	host.normalizeKnownSystemMessageMeta = (string translated, int t) => translated;
-	host.makeTaskDiagnosticEventJson = (string subject, string body) => "";
 	host.sendToSubscribed = (int t, Data d, Nullable!ulong generation, scope void delegate() onEnqueued) {};
 	host.subscribe = (Client ws, int t, Nullable!HistoryOperations, ulong generation) {};
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
@@ -3511,7 +3508,6 @@ unittest
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, td.agentSessionId, jsonlPath));
 	host.normalizeKnownSystemMessageMeta = (string translated, int t) => translated;
-	host.makeTaskDiagnosticEventJson = (string subject, string body) => "";
 	host.sendToSubscribed = (int t, Data d, Nullable!ulong generation, scope void delegate() onEnqueued) {};
 	host.subscribe = (Client ws, int t, Nullable!HistoryOperations, ulong generation) {};
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
@@ -3741,7 +3737,6 @@ unittest
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, td.agentSessionId, path));
 	host.normalizeKnownSystemMessageMeta = (string translated, int t) => translated;
-	host.makeTaskDiagnosticEventJson = (string subject, string body) => "";
 	host.broadcastHistoryOperations = (int t) {};
 	auto pipeline = new HistoryEventPipeline(host);
 
@@ -4315,8 +4310,6 @@ version (unittest) private void assertDeferredClaudePromptVerdict(bool discovery
 	if (discoveryDiagnostic)
 	{
 		f.addSidecar(scratch.path);
-		f.pipeline.host_.makeTaskDiagnosticEventJson = (string title, string body) =>
-			`{"type":"cydo/task_diagnostic","subject":` ~ cast(string) toJson(title).representation ~ "}";
 		f.pipeline.host_.discoverResources = (int tid, ResourceDiscovery[] discoveries) {
 			assert(tid == f.owner && discoveries.any!(entry => entry.resource.id == "child"));
 			f.pipeline.appendTaskDiagnostic(tid, subject, "Missing ancestor");
@@ -4342,7 +4335,10 @@ version (unittest) private void assertDeferredClaudePromptVerdict(bool discovery
 	assert(prompt.native_uuid_ambiguous && prompt.history_boundary.anchor.length == 0);
 	if (discoveryDiagnostic)
 	{
-		assert(events.filter!(event => event.canFind(subject)).array.length == 1);
+		auto diagnostics = events.filter!(event => event.canFind(subject)).array;
+		assert(diagnostics.length == 1);
+		assert(jsonParse!TaskDiagnosticEvent(diagnostics[0]) == TaskDiagnosticEvent(
+			severity: TaskDiagnosticSeverity.error, subject: subject, body: "Missing ancestor"));
 		assert(f.publications.length == 1 && f.publications[0].canFind(subject));
 	}
 	auto retained = observeNewerVerdict.newerVerdict();
@@ -4381,10 +4377,6 @@ unittest
 		latched = true;
 		return first;
 	};
-	f.pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string body) {
-		assert(body.canFind("missing required field [line 1, field leafUuid]"));
-		return `{"type":"cydo/task_diagnostic","subject":` ~ cast(string) toJson(subject).representation ~ "}";
-	};
 	write(f.sessionAccess.path, malformed);
 	auto watermark = Watermark.atBytes(malformed.length);
 	f.session.history.reload(watermark);
@@ -4392,7 +4384,11 @@ unittest
 	assert(!latched && f.client.sent.length == 0);
 	f.jobs.release();
 	auto events = f.assertReply();
-	assert(latched && events.length == 1 && events[0].canFind("Failed to load session history"));
+	assert(latched && events.length == 1);
+	auto diagnostic = jsonParse!TaskDiagnosticEvent(events[0]);
+	assert(diagnostic.severity == TaskDiagnosticSeverity.error);
+	assert(diagnostic.subject == "Failed to load session history");
+	assert(diagnostic.body.canFind("missing required field [line 1, field leafUuid]"));
 
 	f.client.sent = null;
 	f.session.history.reload(watermark);
@@ -5095,8 +5091,6 @@ unittest
 {
 	import ae.net.asockets : DisconnectType;
 	import std.algorithm : canFind;
-	import cydo.protocol : TaskDiagnosticEvent;
-
 	@JSONPartial static struct Frame { @JSONOptional string type; @JSONOptional JSONFragment event; }
 	auto f = new DriverHistoryPipelineFixture(true);
 	auto pipeline = f.pipeline;
@@ -5118,12 +5112,6 @@ unittest
 	pipeline.host_.resourceHistoryInvalidated = (int, Client[], TaskReloadReason, string) {};
 	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	pipeline.host_.subscribe = (Client, int, Nullable!HistoryOperations, ulong generation) {};
-	pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string body) {
-		TaskDiagnosticEvent diagnostic;
-		diagnostic.subject = subject;
-		diagnostic.body = body;
-		return toJson(diagnostic);
-	};
 
 	auto first = new TestClient;
 	scope (exit) first.disconnect("test complete", DisconnectType.requested);
@@ -5143,6 +5131,7 @@ unittest
 	assertTaskDetails(second.sent[0], f.tid);
 	assert(jsonParse!Frame(second.sent[1]).type == "task_history_start");
 	auto diagnostic = jsonParse!TaskDiagnosticEvent(jsonParse!Frame(second.sent[2]).event.json);
+	assert(diagnostic.severity == TaskDiagnosticSeverity.error);
 	assert(diagnostic.subject == "Failed to load session history");
 	assert(diagnostic.body.canFind("Target adapter failed"));
 	assert(jsonParse!Frame(second.sent[3]).type == "task_state");
@@ -5689,9 +5678,6 @@ unittest
 	auto fixture = new DriverHistoryPipelineFixture;
 	auto pipeline = fixture.pipeline;
 	enum tid = fixture.tid;
-	@JSONPartial static struct Diagnostic { string type, subject, body; }
-	pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string body) =>
-		toJson(Diagnostic("cydo/task_diagnostic", subject, body));
 	pipeline.host_.reportUnavailableHistory = (int taskId, const ref TaskHistoryResolution resolution) {
 		assert(resolution.requireUnavailable().kind == UnavailableHistoryKind.driverRead);
 		pipeline.appendLoadDiagnostic(taskId, "Failed to load session history",
@@ -5709,8 +5695,9 @@ unittest
 
 	rejectRead();
 	auto diagnostic = historyEvent(fixture.task.history[0]).idup;
-	assert(jsonParse!Diagnostic(diagnostic) ==
-		Diagnostic("cydo/task_diagnostic", "Failed to load session history", "driver read failed"));
+	assert(jsonParse!TaskDiagnosticEvent(diagnostic) == TaskDiagnosticEvent(
+		severity: TaskDiagnosticSeverity.error, subject: "Failed to load session history",
+		body: "driver read failed"));
 	fixture.task.history.reload(Watermark.driverServed());
 	rejectRead();
 	assert(historyEvent(fixture.task.history[0]) == diagnostic);
@@ -5722,8 +5709,8 @@ unittest
 	auto fixture = new DriverHistoryPipelineFixture;
 	auto pipeline = fixture.pipeline;
 	enum tid = fixture.tid;
-	enum diagnostic = `{"type":"cydo/task_diagnostic","subject":"Conversation not saved","body":"save failed"}`;
-	pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string body) => diagnostic;
+	const diagnostic = toJson(TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.error,
+		subject: "Conversation not saved", body: "save failed"));
 	pipeline.whenHistoryLoaded(tid, () {});
 	finishEnrichmentHistoryRead(fixture, []);
 
@@ -6098,9 +6085,6 @@ unittest
 		HistoryAccess(agent, profile, sessionId, jsonlPath));
 	host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
 	host.broadcastHistoryOperations = (int) {};
-	host.makeTaskDiagnosticEventJson = (string subject, string body) {
-		assert(0, subject ~ ": " ~ body);
-	};
 
 	auto pipeline = new HistoryEventPipeline(host);
 	pipeline.ensureHistoryLoaded(tid);
@@ -6162,6 +6146,7 @@ unittest
 		auto seq = task.history.appendLive(Data(toJson(envelope).representation), null);
 		assert(task.history.baseAt(seq) == Base(Base.missing));
 	}
+	assertNoTaskDiagnostic(task);
 }
 
 @("an inconsistent Claude steering edit reports a history diagnostic on its task")
@@ -6196,9 +6181,6 @@ JSONL");
 	host.getTask = (int t) => t == tid ? &task : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, sessionId, path));
-	@JSONPartial static struct Diagnostic { string type, subject, body; }
-	host.makeTaskDiagnosticEventJson = (string subject, string body) =>
-		toJson(Diagnostic("cydo/task_diagnostic", subject, body));
 
 	host.sendToSubscribed = (int t, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) {
 		assert(t == tid);
@@ -6213,7 +6195,8 @@ JSONL");
 	assert(published.length == 1);
 	auto live = jsonParse!TaskEventSeqEnvelope(published[0]);
 	assert(live.seq == 0 && live.ts == envelope.ts && live.event.json == envelope.event.json);
-	auto diagnostic = jsonParse!Diagnostic(envelope.event.json);
+	auto diagnostic = jsonParse!TaskDiagnosticEvent(envelope.event.json);
+	assert(diagnostic.severity == TaskDiagnosticSeverity.error);
 	assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
 	assert(diagnostic.subject == "Failed to load session history");
 	assert(diagnostic.body == "Claude history " ~ path
@@ -6266,9 +6249,6 @@ JSONL");
 	host.getTask = (int t) => t == tid ? &task : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, sessionId, path));
-	@JSONPartial static struct Diagnostic { string type, subject, body; }
-	host.makeTaskDiagnosticEventJson = (string subject, string body) =>
-		toJson(Diagnostic("cydo/task_diagnostic", subject, body));
 
 	auto pipeline = new HistoryEventPipeline(host);
 	tracker.onHistoryError = (int t, string body) {
@@ -6278,7 +6258,8 @@ JSONL");
 	pipeline.whenHistoryLoaded(tid, () { loaded = true; });
 	assert(loaded && task.history.isLoaded && task.history.length == 1);
 	auto envelope = jsonParse!TaskEventEnvelope(cast(string) task.history[0].toGC());
-	auto diagnostic = jsonParse!Diagnostic(envelope.event.json);
+	auto diagnostic = jsonParse!TaskDiagnosticEvent(envelope.event.json);
+	assert(diagnostic.severity == TaskDiagnosticSeverity.error);
 	assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
 	assert(diagnostic.subject == "Failed to load session history");
 	assert(diagnostic.body == "Claude API message records must be contiguous among boundaries [line 8, field message.id]");
@@ -6354,15 +6335,12 @@ unittest
 		tracker.resolveLiveHistoryWatch = (int) =>
 			LiveHistoryWatchResolution.target(LiveHistoryWatchTarget(live, path));
 		tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(access);
-		@JSONPartial static struct Diagnostic { string type, subject, body; }
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: tracker.getTask,
 			resolveTaskHistory: tracker.resolveTaskHistory,
 			latchClaudeHistoryRejection: &tracker.latchClaudeHistoryRejection,
 			broadcastHistoryOperations: (int) {},
 			sendToSubscribed: (int, Data, Nullable!ulong generation, scope void delegate() onEnqueued) {},
-			makeTaskDiagnosticEventJson: (string subject, string body) =>
-				toJson(Diagnostic("cydo/task_diagnostic", subject, body)),
 		));
 		tracker.onHistoryError = (int t, string body) {
 			pipeline.appendTaskDiagnostic(t, "Failed to load session history", body);
@@ -6388,7 +6366,8 @@ unittest
 		}
 		assert(task.history.length == replayed + 1);
 		auto envelope = jsonParse!TaskEventEnvelope(cast(string) task.history[replayed].toGC());
-		auto diagnostic = jsonParse!Diagnostic(envelope.event.json);
+		auto diagnostic = jsonParse!TaskDiagnosticEvent(envelope.event.json);
+		assert(diagnostic.severity == TaskDiagnosticSeverity.error);
 		assert(envelope.tid == tid && diagnostic.subject == "Failed to load session history");
 		assert(diagnostic.body == (delivery == Delivery.mirror
 			? "Claude API message records must be contiguous among boundaries [field message.id]"
@@ -6446,9 +6425,6 @@ JSONL");
 		HistoryAccess(agent, profile, sessionId, path));
 	host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
 	host.broadcastHistoryOperations = (int) {};
-	host.makeTaskDiagnosticEventJson = (string subject, string body) {
-		assert(0, subject ~ ": " ~ body);
-	};
 
 	auto pipeline = new HistoryEventPipeline(host);
 	pipeline.ensureHistoryLoaded(tid);
@@ -6494,6 +6470,7 @@ JSONL");
 		}
 	}
 	assert(sequence == ["provisional", "turn start", "meta delivery"]);
+	assertNoTaskDiagnostic(task);
 }
 
 @("Claude history confirms the native UUID of the queued delivery")
@@ -6529,7 +6506,6 @@ unittest
 		task.agentSessionId = sessionId;
 		task.history.reset(Watermark.atBytes(getSize(path)));
 
-		@JSONPartial static struct Diagnostic { string type, subject, body; }
 		size_t published;
 		HistoryEventPipelineHost host;
 		host.getTask = (int t) => t == tid ? &task : null;
@@ -6537,8 +6513,6 @@ unittest
 			HistoryAccess(agent, profile, sessionId, path));
 		host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
 		host.broadcastHistoryOperations = (int) {};
-		host.makeTaskDiagnosticEventJson = (string subject, string body) =>
-			toJson(Diagnostic("cydo/task_diagnostic", subject, body));
 
 		host.sendToSubscribed = (int t, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) {
 			assert(t == tid);
@@ -6569,7 +6543,8 @@ unittest
 				confirmations ~= jsonParse!UserMessageConsumedEvent(json);
 			else if (probe.type == "cydo/task_diagnostic")
 			{
-				auto diagnostic = jsonParse!Diagnostic(json);
+				auto diagnostic = jsonParse!TaskDiagnosticEvent(json);
+				assert(diagnostic.severity == TaskDiagnosticSeverity.error);
 				assert(envelope.tid == tid && diagnostic.subject == "Failed to load session history", label);
 				assert(expectedDiagnostic.length && (expectedDiagnostic.startsWith("Claude history ")
 					? diagnostic.body == expectedDiagnostic : diagnostic.body.canFind(expectedDiagnostic)),
@@ -6911,9 +6886,6 @@ unittest
 			HistoryAccess(agent, profile, sessionId, path));
 		host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
 		host.broadcastHistoryOperations = (int) {};
-		host.makeTaskDiagnosticEventJson = (string subject, string body) {
-			assert(0, subject ~ ": " ~ body);
-		};
 
 		auto pipeline = new HistoryEventPipeline(host);
 		pipeline.ensureHistoryLoaded(tid);
@@ -6932,6 +6904,7 @@ unittest
 			}
 			events ~= json;
 		}
+		assertNoTaskDiagnostic(task);
 		return events;
 	}
 
@@ -7579,9 +7552,6 @@ unittest
 			HistoryAccess(agent, profile, "verify", path));
 		host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
 		host.broadcastHistoryOperations = (int) {};
-		host.makeTaskDiagnosticEventJson = delegate string(string subject, string body) {
-			assert(false, name ~ ": " ~ subject ~ ": " ~ body);
-		};
 		auto pipeline = new HistoryEventPipeline(host);
 		pipeline.ensureHistoryLoaded(1);
 
@@ -7637,6 +7607,7 @@ unittest
 			assert(actualDigest == expectedDisplayDigest,
 				name ~ ": ordered display replay digest differs: " ~ actualDigest);
 		}
+		assertNoTaskDiagnostic(task);
 	}
 
 	// Display digests hash the ordered physical line and envelope bytes from
@@ -8168,16 +8139,14 @@ unittest
 	host.getTask = (int t) => t == tid ? &task : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, sessionId, path));
-	@JSONPartial static struct Diagnostic { string type, subject, body; }
-	host.makeTaskDiagnosticEventJson = (string subject, string body) =>
-		toJson(Diagnostic("cydo/task_diagnostic", subject, body));
 
 	auto pipeline = new HistoryEventPipeline(host);
 	bool loaded;
 	pipeline.whenHistoryLoaded(tid, () { loaded = true; });
 	assert(loaded && task.history.isLoaded && task.history.length == 1);
 	auto envelope = jsonParse!TaskEventEnvelope(cast(string) task.history[0].toGC());
-	auto diagnostic = jsonParse!Diagnostic(envelope.event.json);
+	auto diagnostic = jsonParse!TaskDiagnosticEvent(envelope.event.json);
+	assert(diagnostic.severity == TaskDiagnosticSeverity.error);
 	assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
 	assert(diagnostic.subject == "Failed to load session history");
 	assert(diagnostic.body == "Claude rewind marker names a leaf not recorded before it: missing [line 2, field leafUuid]");
@@ -8664,7 +8633,6 @@ unittest
 		getTask: (int) => &task, resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		broadcastHistoryOperations: (int) {},
-		makeTaskDiagnosticEventJson: delegate string(string subject, string body) { assert(false, subject ~ ": " ~ body); },
 	));
 	pipeline.ensureHistoryLoaded(1);
 
@@ -8680,6 +8648,7 @@ unittest
 	}
 	assert(stops == ["msg-inspect", "msg-summary", "msg-followup"]);
 	assert(prompts == ["Inspect the sample", "Summarize the result"]);
+	assertNoTaskDiagnostic(task);
 }
 
 @("Claude replay still rejects closed message IDs when a resumed row differs in timestamp or content")
@@ -8745,9 +8714,7 @@ private void withLoadedLegacyClaudeHistory(string content,
 		getTask: (int) => &task,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 		sendToSubscribed: (int, Data, Nullable!ulong, scope void delegate()) {},
-		broadcastHistoryOperations: (int) {},
-		makeTaskDiagnosticEventJson: (string subject, string body) =>
-			toJson(["type": "cydo/task_diagnostic", "subject": subject, "body": body])));
+		broadcastHistoryOperations: (int) {},));
 	pipeline.ensureHistoryLoaded(1);
 	assert(task.history.isLoaded);
 	check(task, pipeline, access);
@@ -8850,10 +8817,11 @@ unittest
 		auto error = collectException!ClaudeHistoryError(pipeline.validateHistorySnapshot(1, access, content));
 		assert(error !is null && error.field == "apiBlockIndex" && error.physicalLine == 5 && error.msg == message);
 
-		@JSONPartial static struct Diagnostic { string type, body; }
+		@JSONPartial static struct Diagnostic { string type, severity, body; }
 		assert(task.history.length == 1);
 		auto event = parseTaskEnvelope!Diagnostic(cast(string) task.history[0].toGC()).event;
-		assert(event.type == "cydo/task_diagnostic" && event.body == message);
+		assert(event.type == "cydo/task_diagnostic" && event.severity == TaskDiagnosticSeverity.error
+			&& event.body == message);
 	});
 }
 
@@ -8866,10 +8834,10 @@ unittest
 		`"parentUuid":"X1","message":{"id":"Y"`).replace(`"parentUuid":"X1","message":{"id":"X"`,
 		`"parentUuid":"Y1","message":{"id":"X"`);
 	withLoadedLegacyClaudeHistory(content, (ref TaskData task, HistoryEventPipeline, HistoryAccess) {
-		@JSONPartial static struct Diagnostic { string type, body; }
+		@JSONPartial static struct Diagnostic { string type, severity, body; }
 		assert(task.history.length == 1);
 		auto event = parseTaskEnvelope!Diagnostic(cast(string) task.history[0].toGC()).event;
-		assert(event.type == "cydo/task_diagnostic");
+		assert(event.type == "cydo/task_diagnostic" && event.severity == TaskDiagnosticSeverity.error);
 		assert(event.body == "Claude API message records must be contiguous among boundaries [line 4, field message.id]");
 	});
 }

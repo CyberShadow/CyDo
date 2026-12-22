@@ -800,13 +800,6 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			},
 			resolveTaskHistory: &app.resolveTaskHistory,
 			reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
-			makeTaskDiagnosticEventJson: (string subject, string body) {
-				TaskDiagnosticEvent event;
-				event.severity = TaskDiagnosticSeverity.error;
-				event.subject = subject;
-				event.body = body;
-				return toJson(event);
-			},
 			latchClaudeHistoryRejection: &app.jsonlTracker.latchClaudeHistoryRejection,
 			captureClaudePromptSeed: &app.jsonlTracker.captureClaudePromptSeed,
 			sendToSubscribed: (int id, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) {
@@ -4705,7 +4698,6 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 			historyOperations: (int taskId, Agent agent) => HistoryOperations.init,
 			sendToSubscribed: &app.clientHub.sendToSubscribed,
 			reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
-			makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
 			isSubscribed: &app.clientHub.isSubscribed,
 			sendBufferedHistory: &app.clientHub.sendToSubscribedExcept,
 			taskState: (int tid) => TaskStateMessage(tid: tid),

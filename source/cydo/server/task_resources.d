@@ -10,7 +10,9 @@ import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.session : NativeRunOutcome, NativeRunView;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.tasks.model : ProcessState, TaskData, TaskProcessQueue, ownerTid, runStateFromOwnerHost, resourceIdentity;
-import cydo.protocol : TaskResourceKind, TaskStatus, TranslatedEvent;
+import cydo.foundation.json : toJson;
+import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskResourceKind, TaskStatus,
+	TranslatedEvent;
 import cydo.runtime.config : AgentDriver;
 import cydo.server.task_list : TaskList;
 import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventRetention;
@@ -33,7 +35,6 @@ struct TaskResourcesHost
 	TaskHistoryResolution delegate(int tid) resolveTaskHistory;
 	void delegate(scope void delegate() work) withMutationTransaction;
 	void delegate(scope const(int)[] tids) markResourceCatalogChanges;
-	string delegate(string subject, string body) makeTaskDiagnosticEventJson;
 }
 
 private bool requiresLaunchToolUse(TaskResourceKind kind) pure
@@ -315,8 +316,8 @@ final class TaskResources
 		ResourceDiscoveryOrigin origin)
 	{
 		auto subject = TaskSessionRunner.resourceKindSubject(discovery.resource.kind);
-		auto message = host.makeTaskDiagnosticEventJson(subject ~ " discovery failed",
-			discovery.resource.id ~ ": " ~ detail);
+		auto message = toJson(TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.error,
+			subject: subject ~ " discovery failed", body: discovery.resource.id ~ ": " ~ detail));
 		auto retention = origin == ResourceDiscoveryOrigin.live
 			? HistoryEventRetention.task : HistoryEventRetention.generation;
 		reportDiagnostic(owner, discovery.resource, TranslatedEvent(message, discovery.discoverySource), retention);
@@ -581,8 +582,9 @@ final class TaskResources
 			if (host.historyPipeline().appendResourceRows(*tid, rows))
 				return;
 		}
-		auto message = host.makeTaskDiagnosticEventJson("Claude subagent mirror rows dropped",
-			"Subagent " ~ resource.id ~ " sent transcript rows outside a live run.");
+		auto message = toJson(TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.error,
+			subject: "Claude subagent mirror rows dropped",
+			body: "Subagent " ~ resource.id ~ " sent transcript rows outside a live run."));
 		reportDiagnostic(owner, resource, TranslatedEvent(message, rows[0]), HistoryEventRetention.task);
 	}
 

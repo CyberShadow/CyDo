@@ -26,7 +26,7 @@ import cydo.agent.contract : Agent, DriverHistory, HistoryTarget;
 
 import cydo.domain.tasks.model : PendingPermission, permissionPromptPayload;
 import cydo.protocol : AskQuestion, AskUserQuestionDraft, AskUserQuestionDraftAnswer, PermissionPromptDraft;
-import cydo.domain.tasks.model : TaskData, Watermark, parseRawTaskEnvelope;
+import cydo.domain.tasks.model : TaskData, Watermark, extractEventFromEnvelope, parseRawTaskEnvelope;
 import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.protocol : TaskStateMessage, AskUserQuestionPayload, PermissionPromptPayload;
 import cydo.protocol : TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent, historyFrame, ErrorMessage, HistoryOperations, HistoryOperationsMessage, TaskHistoryEndMessage, TaskHistoryStartMessage;
@@ -176,7 +176,6 @@ unittest
 	import ae.net.asockets : DisconnectType;
 	import cydo.foundation.json : OwnedJSONFragment, JSONFragment, jsonParse, toJson;
 	import cydo.domain.tasks.model : Watermark;
-	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity;
 	import cydo.web.client_hub : ClientHub, addTestClient;
 
 	// A synthesized diagnostic is an in-memory history event, rather than a
@@ -199,15 +198,6 @@ unittest
 	host.getTask = (int t) => t == tid ? &td : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.noSession();
 	host.normalizeKnownSystemMessageMeta = (string translated, int t) => translated;
-	host.makeTaskDiagnosticEventJson = (string actualSubject, string actualBody) {
-		assert(actualSubject == subject);
-		assert(actualBody == body);
-		TaskDiagnosticEvent diagnostic;
-		diagnostic.severity = TaskDiagnosticSeverity.error;
-		diagnostic.subject = actualSubject;
-		diagnostic.body = actualBody;
-		return toJson(diagnostic);
-	};
 	host.sendToSubscribed = &hub.sendToSubscribed;
 	host.subscribe = (Client ws, int t, Nullable!HistoryOperations, ulong generation) {};
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
@@ -320,8 +310,6 @@ unittest
 		pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 
 		auto recordUnavailable = pipeline.host_.reportUnavailableHistory;
-		pipeline.host_.makeTaskDiagnosticEventJson =
-			(string subject, string body) => `{"type":"cydo/task_diagnostic"}`;
 		pipeline.host_.reportUnavailableHistory = (int t, const ref TaskHistoryResolution resolution) {
 			recordUnavailable(t, resolution);
 			pipeline.appendTaskDiagnostic(t, "Failed to load session history", "");
@@ -389,8 +377,6 @@ unittest
 
 		string[] types(string[] frames)
 		{
-			import cydo.domain.tasks.model : extractEventFromEnvelope;
-
 			string[] result;
 			foreach (frame; frames)
 			{
@@ -634,9 +620,6 @@ unittest
 		pipeline.resolveResource(f.tid, invalidate: true);
 		assert(tabs.survivor.sent == [reload] && tabs.requester.sent == [reload]);
 		tabs.requester.sent = null;
-		pipeline.host_.makeTaskDiagnosticEventJson = delegate string(string subject, string body) {
-			assert(0, "The superseded read cannot publish its error");
-		};
 		auto first = tabs.requester;
 		auto second = new TestWebSocket;
 		scope (exit) second.disconnectIfConnected("test complete", DisconnectType.requested);
@@ -672,6 +655,7 @@ unittest
 		assert(tabs.survivor.sent == [reload]);
 		pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 		tabs.assertReply(f.tid, tabs.survivor.sent[1 .. $], [current]);
+		// The only row is the current one: the superseded read published no error.
 		assert(f.task.history.length == 1 && f.task.history.rawAt(0) == "current");
 	}
 }
@@ -821,7 +805,6 @@ unittest
 {
 	import std.file : mkdir, remove, write;
 
-	enum diagnostic = `{"type":"turn/stop","uuid":"diagnostic"}`;
 	enum Outcome { success, missing, readError, unavailable }
 	foreach (outcome; [Outcome.success, Outcome.missing, Outcome.readError, Outcome.unavailable])
 	{
@@ -832,7 +815,6 @@ unittest
 		auto pipeline = f.pipeline;
 		auto tabs = new ResourceHistoryTabs(pipeline);
 		scope (exit) tabs.close();
-		pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string detail) => diagnostic;
 		pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 		tabs.assertReply(f.tid, tabs.survivor.sent, []);
 		tabs.survivor.sent = null;
@@ -852,11 +834,9 @@ unittest
 			// A directory at the file path raises EISDIR even when run as root.
 			remove(path);
 			mkdir(path);
-			expected = [diagnostic];
 			break;
 		case Outcome.unavailable:
 			resolution = TaskHistoryResolution.unavailableResourceLookup("resource unavailable");
-			expected = [diagnostic];
 			break;
 		}
 		pipeline.host_.resolveTaskHistory = (int) => resolution;
@@ -869,6 +849,10 @@ unittest
 		pipeline.handleRequestHistory(tabs.requester.client, f.tid);
 
 		assert(f.task.resourceMissing == (outcome == Outcome.missing));
+		if (outcome == Outcome.readError)
+			expected = [loadFailureEvent(f.task, "child.jsonl")];
+		if (outcome == Outcome.unavailable)
+			expected = [loadFailureEvent(f.task, "resource unavailable")];
 		f.assertEvents(expected);
 		assert(tabs.survivor.sent == [reload]);
 		assert(tabs.requester.sent[0] == reload);
@@ -917,6 +901,19 @@ unittest
 	tabs.assertReply(f.tid, tabs.requester.sent[1 .. $], [prefix, live]);
 	pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 	tabs.assertReply(f.tid, tabs.survivor.sent[1 .. $], [prefix, live]);
+}
+
+version (unittest) private string loadFailureEvent(ref TaskData task, string detail)
+{
+	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity;
+
+	auto event = extractEventFromEnvelope(cast(string) task.history[0].toGC());
+	auto diagnostic = jsonParse!TaskDiagnosticEvent(event);
+	assert(diagnostic.type == "cydo/task_diagnostic"
+		&& diagnostic.severity == TaskDiagnosticSeverity.error
+		&& diagnostic.subject == "Failed to load session history");
+	assert(diagnostic.body.canFind(detail), diagnostic.body);
+	return event;
 }
 
 version (unittest) private string resourceHistoryReloadFrame(int tid)
@@ -999,16 +996,11 @@ unittest
 @("A failed provisional child read reloads the peer and replays the diagnostic to the requester")
 unittest
 {
-	enum diagnostic = `{"type":"turn/stop","uuid":"diagnostic"}`;
 	auto f = new DriverHistoryPipelineFixture(true);
 	auto pipeline = f.pipeline;
 	auto tabs = new ResourceHistoryTabs(pipeline);
 	scope (exit) tabs.close();
 	openProvisionalResourceTabs(f, tabs);
-	pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string detail) {
-		assert(detail.canFind("child history fault"));
-		return diagnostic;
-	};
 	pipeline.handleRequestHistory(tabs.requester.client, f.tid);
 	assert(f.reads.length == 3);
 	f.reads[2].reject(new Exception("child history fault"));
@@ -1017,6 +1009,7 @@ unittest
 	auto reload = resourceHistoryReloadFrame(f.tid);
 	assert(tabs.survivor.sent == [reload]);
 	assert(!tabs.hub.isSubscribed(tabs.survivor.client, f.tid));
+	auto diagnostic = loadFailureEvent(f.task, "child history fault");
 	tabs.assertReply(f.tid, tabs.requester.sent, [diagnostic]);
 	pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 	tabs.assertReply(f.tid, tabs.survivor.sent[1 .. $], [diagnostic]);

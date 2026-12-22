@@ -4348,6 +4348,16 @@ package(cydo) RawTaskEnvelope parseRawTaskEnvelope(C)(scope C[] envelope)
 	return RawTaskEnvelope(view.tid, view.ts, view.isUnconfirmed, view.eventValue.json.idup);
 }
 
+version (unittest) package(cydo) void assertNoTaskDiagnostic(ref TaskData task)
+{
+	@JSONPartial static struct Event { string type; }
+	foreach (ref const(Data) entry; task.history)
+	{
+		auto event = extractEventFromEnvelope(cast(string) entry.toGC());
+		assert(event.length == 0 || jsonParse!Event(event).type != "cydo/task_diagnostic", event);
+	}
+}
+
 /// Read an optional event from a replay fixture.
 version (unittest) package(cydo) string extractEventFromEnvelope(string envelope)
 {

@@ -112,8 +112,10 @@ unittest
 unittest
 {
 	import cydo.agent.contract : ResourceDiscovery, TaskHistoryResolution;
-	import cydo.foundation.json : toJson;
-	import cydo.protocol : TaskDiagnosticEvent;
+	import cydo.domain.storage.persistence : LoadedHistory;
+	import cydo.domain.tasks.model : parseRawTaskEnvelope;
+	import cydo.foundation.json : jsonParse;
+	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity;
 	import cydo.server.task_resources : ResourceDiscoveryOrigin;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 	import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, TaskSessionRunnerHost;
@@ -125,7 +127,6 @@ unittest
 	tasks[2].resource = TaskResource(TaskResourceKind.agy_subagent, tasks[2].resource.id);
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost.init);
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(getTask: tid => tid in tasks));
-	string[] diagnostics;
 	auto resources = new TaskResources(TaskResourcesHost(
 		getTask: tid => tid in tasks,
 		forEachTask: (scope void delegate(ref TaskData) visit) {
@@ -137,17 +138,18 @@ unittest
 		},
 		taskSessionRunner: () => runner,
 		historyPipeline: () => pipeline,
-		makeTaskDiagnosticEventJson: (string subject, string body) {
-			diagnostics ~= body;
-			return toJson(TaskDiagnosticEvent(subject: subject, body: body));
-		},
 	));
 	resources.indexLoaded();
 
 	auto child = ResourceDiscovery(resource: tasks[2].resource,
 		title: "Child", toolUseId: "different-tool");
 	assert(resources.discover(1, [child], ResourceDiscoveryOrigin.historyReplay).length == 0);
-	assert(diagnostics == ["child: Launch identity changed."]);
+	LoadedHistory loaded, feeds;
+	auto installed = tasks[2].history.installResource(tasks[2].history.generation, loaded, null, 0, feeds);
+	assert(installed);
+	assert(jsonParse!TaskDiagnosticEvent(parseRawTaskEnvelope(tasks[2].history.lastEventContents()).event)
+		== TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.error,
+			subject: "Antigravity subagent discovery failed", body: "child: Launch identity changed."));
 	assert(tasks[2].resourceToolUseId == "tool-child");
 }
 

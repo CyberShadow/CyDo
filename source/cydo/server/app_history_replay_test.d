@@ -1677,7 +1677,6 @@ version (unittest)
 				getTask: &app.lookupTask,
 				resolveTaskHistory: &app.resolveTaskHistory,
 				reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
-				makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
 				normalizeKnownSystemMessageMeta: (string event, int) => event,
 				planBroadcast: (int, TranslatedEvent event) => HistoryBroadcastPlan(currentEvent: event),
 				historyOperations: (int, Agent) => HistoryOperations.init,

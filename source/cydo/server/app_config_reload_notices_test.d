@@ -1029,7 +1029,6 @@ unittest // Sending the first message to a pending task requires a project snaps
 		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		getTask: (int id) => id in app.tasks,
-		makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 	));
 	app.tasks[tid].taskType = "worker";
@@ -1687,7 +1686,6 @@ unittest
 			},
 			resolveTaskHistory: &app.resolveTaskHistory,
 			reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
-			makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
 			sendToSubscribed: &app.clientHub.sendToSubscribed,
 		));
 		app.jsonlTracker.getTask = (int lookupTid) {

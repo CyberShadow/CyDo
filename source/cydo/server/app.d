@@ -102,8 +102,8 @@ import cydo.protocol : WsRequestType, WsMessage, RequestHistory, ErrorMessage, F
 import cydo.protocol : CatalogBase, CydoMeta, KillScope, McpStatusSnapshot, ProjectInfo, RawHistorySource, TaskReloadReason, TaskStateMessage, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
-	HistoryBoundary, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
-	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
+	HistoryBoundary, SessionRateLimitEvent, TaskCapabilities, TaskResourceKind,
+	TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure;
@@ -463,7 +463,6 @@ class App
 			resolveTaskHistory: &resolveTaskHistory,
 			withMutationTransaction: &withTaskMutationTransaction,
 			markResourceCatalogChanges: &markResourceCatalogChanges,
-			makeTaskDiagnosticEventJson: &makeTaskDiagnosticEventJson,
 		));
 		liveToolCalls = new LiveToolCalls(LiveToolCallsHost(
 			appendTaskEvent: (int tid, TranslatedEvent ev) {
@@ -856,7 +855,6 @@ class App
 				import std.array : array;
 				return config.agents.byKey.array;
 			},
-			makeTaskDiagnosticEventJson: &makeTaskDiagnosticEventJson,
 			latchClaudeHistoryRejection: &jsonlTracker.latchClaudeHistoryRejection,
 			onHistoryQueueDrained: &historyLineage.schedule,
 			captureClaudePromptSeed: &jsonlTracker.captureClaudePromptSeed,
@@ -3062,15 +3060,6 @@ class App
 		tasks[tid].history.invalidateCheckpoints();
 		tasks[tid].clearSubmissionCorrelationState();
 		clientHub.unsubscribeAll(tid);
-	}
-
-	package(cydo.server) string makeTaskDiagnosticEventJson(string subject, string body)
-	{
-		TaskDiagnosticEvent event;
-		event.severity = TaskDiagnosticSeverity.error;
-		event.subject = subject;
-		event.body = body;
-		return toJson(event);
 	}
 
 	private struct ImportPreparation

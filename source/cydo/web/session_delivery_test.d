@@ -1256,7 +1256,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.domain.tasks.model : Watermark, parseRawTaskEnvelope, watermarkFromPath;
 	import cydo.protocol : TaskHistoryEndMessage, TaskHistoryStartMessage;
-	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskReloadMessage, TaskReloadReason, TranslatedEventHead;
+	import cydo.protocol : TaskDiagnosticSeverity, TaskReloadMessage, TaskReloadReason, TranslatedEventHead;
 	import cydo.agent.contract : HistoryAccess, TaskHistoryResolutionKind;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline, HistoryEventPipelineHost;
@@ -1334,9 +1334,6 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		normalizeKnownSystemMessageMeta: (string event, int tid) => event,
 		sendTaskDetails: (Client socket, int tid) => hub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		taskState: (int tid) => TaskStateMessage(tid: tid),
-		makeTaskDiagnosticEventJson: (string subject, string body) =>
-			toJson(TaskDiagnosticEvent("cydo/task_diagnostic",
-				TaskDiagnosticSeverity.error, subject, body)),
 	));
 	with (runner.host_)
 	{
