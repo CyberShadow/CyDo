@@ -908,6 +908,39 @@
             '';
           });
 
+          protocol-conformance = pkgs.buildDubPackage (nativeDubCache pkgs "debug" // {
+            pname = "cydo-protocol-conformance";
+            inherit version;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./dub.sdl
+                ./dub.selections.json
+                ./source/cydo/foundation/json.d
+                ./source/cydo/protocol/package.d
+                ./source/cydo/protocol/typescript.d
+                ./tools/protocol-conformance
+              ];
+            };
+            CYDO_SKIP_VERSION_GENERATION = "1";
+            dubLock = ./dub-lock.json;
+            dontStrip = true;
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.openssl pkgs.zlib ];
+
+            buildPhase = ''
+              runHook preBuild
+              dub build cydo:protocol-conformance --skip-registry=all "''${dubFlags[@]}"
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+              install -Dm755 build/cydo_protocol-conformance $out/bin/protocol-conformance
+              runHook postInstall
+            '';
+          });
+
           backend = buildLayeredBackend pkgs "backend" (backendCommon // nativeDubCache pkgs "release-checked" // {
             dubBuildType = "release-checked";
           }) {};
@@ -1288,7 +1321,7 @@
         in
         {
           claude-sdk-inventory = claudeSdkInventory;
-          inherit frontend frontendSrc exportCdnFixtures backend backendDebug protocol-codegen reference-parity codex-cli copilot-cli copilot-extracted cydo cydoDebug cydoTest service fake-bwrap screenshots;
+          inherit frontend frontendSrc exportCdnFixtures backend backendDebug protocol-codegen reference-parity protocol-conformance codex-cli copilot-cli copilot-extracted cydo cydoDebug cydoTest service fake-bwrap screenshots;
           pi-cli = pkgs.callPackage ./nix/pi.nix {};
           opencode-cli = pkgs.opencode-cli;
           default = cydo;
@@ -2730,6 +2763,7 @@
             buildPhase = ''
               runHook preBuild
               npx tsc --noEmit
+              sh scripts/test-protocol.sh ${lib.getExe' self.packages.${system}.protocol-conformance "protocol-conformance"}
               runHook postBuild
             '';
 

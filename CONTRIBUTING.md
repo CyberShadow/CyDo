@@ -53,6 +53,9 @@ HOME, and runs from an empty private cwd with a private TMPDIR. Tests pass
 private config directories explicitly. Tests that exercise HOME or other
 environment inputs set them through `ScopedEnv` or `sandbox.env`.
 
+The `typecheck` check also type-checks samples serialized by the backend
+against the generated protocol. Run it locally with
+`nix develop -ic env -C web npm run test:protocol`.
 The `frontend-unit-tests` check compares captured test-stream bases with the D index. Run it locally with `nix develop -ic env -C web npm run test:references`.
 Each e2e test is its own check, named
 `e2e-<kind>-<agent>-<spec>-L<line>` (for example,

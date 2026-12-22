@@ -129,3 +129,15 @@ subPackage {
 	sourceFiles "source/cydo/foundation/json.d" "source/cydo/protocol/package.d" "source/cydo/protocol/references.d" "source/cydo/protocol/context_order.d" "source/cydo/protocol/ask_user_question.d"
 	dependency "ae" version="~>0.0.4190"
 }
+
+subPackage {
+	name "protocol-conformance"
+	description "Serialize sample protocol messages for tsc to check against the generated types"
+	targetType "executable"
+	targetPath "build"
+	sourcePaths "tools/protocol-conformance"
+	importPaths "source"
+	sourceFiles "source/cydo/foundation/json.d" "source/cydo/protocol/package.d" "source/cydo/protocol/typescript.d"
+	dflags "-lowmem" platform="ldc"
+	dependency "ae" version="~>0.0.4190"
+}
