@@ -5,6 +5,7 @@ import std.typecons : Nullable;
 import cydo.foundation.json : JSONOptional, JSONPartial, isOwnedJson;
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.codex.history : CodexHistoryMode;
+import cydo.domain.tasks.model : TaskData;
 import cydo.domain.tasks.history_operations : HistoryOperation, NativeSessionState;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, CompactOperation, CompactionMechanism, HistoryOperationKinds, HistoryOperationMechanism, HistoryOperations;
 import cydo.runtime.config : AgentDriver;
@@ -75,6 +76,33 @@ bool supportsRawEventEditing(Agent agent)
 	}
 }
 
+ubyte servedNativeHistoryMode(ref TaskData task)
+{
+	auto history = &task.history();
+	return history.isLoaded && history.isDriverServed ? history.historyMode : 0;
+}
+
+string nativeHistoryReadinessRefusal(AgentDriver driver, NativeSessionState session,
+	ubyte historyMode, HistoryOperation operation) pure
+{
+	const busy = session == NativeSessionState.liveBusy || session == NativeSessionState.liveSubtreeBusy;
+	if (operation == HistoryOperation.fork)
+	{
+		if (driver == AgentDriver.opencode && session == NativeSessionState.liveBusy)
+			return "Wait for the OpenCode session to become idle before forking";
+		if ((driver == AgentDriver.copilot || driver == AgentDriver.codex || driver == AgentDriver.agy) && busy)
+			return "Wait for the session to become idle before forking";
+	}
+	else
+	{
+		if (driver == AgentDriver.opencode && busy)
+			return "Undo needs the OpenCode session and its subagents idle";
+		if (driver == AgentDriver.codex && historyMode == CodexHistoryMode.legacy)
+			return "Undo needs a Codex thread with indexed history";
+	}
+	return null;
+}
+
 /// `historyMode` is what the driver said of the history it served, 0 when it
 /// served none (a file-backed history, or a conversation that began in this
 /// session).
@@ -104,7 +132,7 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 	case AgentDriver.copilot:
 		// The standalone import cell (session-import.spec.ts:551) sends on both
 		// sides of a first-prompt cut and verifies each model reply.
-		if (!busy)
+		if (!nativeHistoryReadinessRefusal(driver, session, historyMode, HistoryOperation.fork))
 			result.fork = HistoryOperationKinds(HistoryOperationMechanism.copilot_native,
 				HistoryOperationMechanism.copilot_native, HistoryOperationMechanism.none,
 				HistoryOperationMechanism.copilot_native);
@@ -119,15 +147,15 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 	case AgentDriver.opencode:
 		enum native = HistoryOperationMechanism.opencode_native;
 		enum kinds = HistoryOperationKinds(native, native, HistoryOperationMechanism.none, native);
-		if (session != NativeSessionState.liveBusy)
+		if (!nativeHistoryReadinessRefusal(driver, session, historyMode, HistoryOperation.fork))
 			result.fork = kinds;
-		if (session == NativeSessionState.dead || session == NativeSessionState.liveReady)
+		if (!nativeHistoryReadinessRefusal(driver, session, historyMode, HistoryOperation.undo))
 			result.undo = kinds;
 		return result;
 
 	case AgentDriver.agy:
 		// Antigravity forks whole user turns on a separate worker.
-		if (!busy)
+		if (!nativeHistoryReadinessRefusal(driver, session, historyMode, HistoryOperation.fork))
 		{
 			result.fork.user = HistoryOperationMechanism.agy_native;
 			result.fork.agent_turn = HistoryOperationMechanism.agy_native;
@@ -138,13 +166,13 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 	case AgentDriver.codex:
 		// Codex forks before a user turn or through an agent turn. A running
 		// turn blocks forks, while undo stops it before reverting.
-		if (!busy)
+		if (!nativeHistoryReadinessRefusal(driver, session, historyMode, HistoryOperation.fork))
 		{
 			result.fork.user = HistoryOperationMechanism.codex_native;
 			result.fork.agent_turn = HistoryOperationMechanism.codex_native;
 		}
 		// Codex reverts only the threads it keeps a history index of.
-		if (historyMode != CodexHistoryMode.legacy)
+		if (!nativeHistoryReadinessRefusal(driver, session, historyMode, HistoryOperation.undo))
 			result.undo.user = HistoryOperationMechanism.codex_native;
 		result.fork.first_user = HistoryOperationMechanism.none;
 		result.undo.first_user = result.undo.user;
@@ -423,6 +451,9 @@ unittest
 		}
 		expected.undo.user = HistoryOperationMechanism.agy_native;
 		assert(selectHistoryOperations(AgentDriver.agy, state, 0) == expected);
+		assert((nativeHistoryReadinessRefusal(AgentDriver.agy, state, 0, HistoryOperation.fork) is null)
+			== (expected.fork.user == HistoryOperationMechanism.agy_native));
+		assert(nativeHistoryReadinessRefusal(AgentDriver.agy, state, 0, HistoryOperation.undo) is null);
 	}
 	assert(!hasPersistedBoundaryOperations(AgentDriver.agy));
 }

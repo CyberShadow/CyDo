@@ -3,7 +3,8 @@ module cydo.workflow.sessions.task_runner;
 import std.traits : FieldNameTuple;
 import cydo.workflow.workspace.project_repos : ProjectRepoResolution, probeProjectRepo;
 
-import cydo.domain.tasks.model : TaskTable, TurnLedger;
+import cydo.domain.tasks.model : HistoryLeaseKind, OwnHistoryLease, TaskTable, TurnLedger;
+import cydo.domain.tasks.history_operations : HistoryOperation, NativeSessionState;
 import cydo.foundation.platform.process : EnvironmentEntry;
 
 version (unittest) import cydo.agent.resolver : resolveTaskAgentName, testTaskAgent;
@@ -13,6 +14,7 @@ version (unittest) import cydo.domain.tasks.model : receiveForTest, withTestProc
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, checkedTestGit, testGitEnvironment, TestDir;
 
 
+import std.traits : EnumMembers;
 import std.conv : to;
 import std.algorithm : canFind;
 import std.file : exists, isFile, mkdirRecurse, tempDir;
@@ -28,7 +30,7 @@ import cydo.foundation.json : isOwnedJson, OwnedJSONFragment, JSONFragment, JSON
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.concurrency : threadAsync;
 
-import cydo.agent.contract : ActionState, HistoryTarget, Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, NativeTitleAgent, SessionConfig;
+import cydo.agent.contract : ActionState, ActionSupport, HistoryTarget, Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, NativeTitleAgent, SessionConfig;
 import cydo.workflow.sessions.condition_waits : ConditionWaits, WakeOrigin;
 import cydo.workflow.sessions.capabilities : taskCapabilities;
 import cydo.protocol : LiveModelStatus, TaskLiveModel;
@@ -407,15 +409,261 @@ enum TaskAction
 {
 	send, interrupt, stop, resume, fork, undo, edit_message, edit_raw_event,
 	unsend, send_now, draft, configure, respond, approve_retry, manage, promote, ask_target, background_tool_call,
+	file_revert, archive, overrides,
 	mcp_status, mcp_reconnect, mcp_toggle, disk_cleanup,
 }
 
+TaskAction undoAction(bool revertConversation, bool revertFiles) pure
+{
+	return revertFiles && !revertConversation ? TaskAction.file_revert : TaskAction.undo;
+}
+
+enum Gate
+{
+	paused, sleeping, archived, archiving, archiveRunningWork,
+	historySourceBusy, firstSubmission, launchPrerequisites, resumeSessionId, agentSessionId,
+	nativeUndoBusy, nativeUndoPending, historyLease, liveHistoryOwner,
+	startingDraft, writableSession, nativeUndoDelivery, diskCleanupBusy, cleanupTreeKilled, stopEnding,
+}
+
+private template gateRow(gates...)
+{
+	static immutable Gate[] gateRow = [gates];
+	static foreach (i; 1 .. gates.length)
+		static assert(gates[i - 1] < gates[i], "Admission gates must follow global precedence");
+}
+
+/// Task-wide browser command preconditions belong here. Handlers validate
+/// their target, re-admit through admitTaskAction after awaiting a change,
+/// and assert conditions guaranteed by admission.
+private immutable(Gate)[] gatesFor(TaskAction action, bool virtualTask) pure
+{
+	alias G = Gate;
+	final switch (action)
+	{
+	case TaskAction.send:
+		return gateRow!(G.paused, G.archived, G.archiving, G.historySourceBusy, G.launchPrerequisites, G.nativeUndoDelivery);
+	case TaskAction.interrupt:
+		return virtualTask ? gateRow!(G.paused) : gateRow!(G.paused, G.writableSession);
+	case TaskAction.stop:
+		return gateRow!(G.paused, G.stopEnding);
+	case TaskAction.resume:
+		return gateRow!(G.paused, G.sleeping, G.archived, G.archiving, G.historySourceBusy, G.firstSubmission, G.launchPrerequisites, G.resumeSessionId);
+	case TaskAction.fork:
+		return virtualTask ? gateRow!(G.paused, G.nativeUndoPending)
+			: gateRow!(G.paused, G.agentSessionId, G.nativeUndoPending);
+	case TaskAction.undo, TaskAction.file_revert:
+		return virtualTask ? gateRow!(G.paused, G.sleeping, G.nativeUndoBusy, G.nativeUndoPending, G.historyLease)
+			: gateRow!(G.paused, G.sleeping, G.agentSessionId, G.nativeUndoBusy, G.nativeUndoPending, G.historyLease);
+	case TaskAction.edit_message, TaskAction.edit_raw_event:
+		return gateRow!(G.paused, G.sleeping, G.agentSessionId, G.historyLease, G.liveHistoryOwner);
+	case TaskAction.unsend, TaskAction.send_now, TaskAction.background_tool_call,
+		TaskAction.mcp_status, TaskAction.mcp_reconnect, TaskAction.mcp_toggle:
+		return gateRow!(G.paused, G.writableSession);
+	case TaskAction.disk_cleanup:
+		return gateRow!(G.paused, G.sleeping, G.archived, G.archiving, G.historySourceBusy, G.firstSubmission,
+			G.launchPrerequisites, G.nativeUndoDelivery, G.diskCleanupBusy, G.cleanupTreeKilled);
+	case TaskAction.approve_retry:
+		return gateRow!(G.paused, G.writableSession, G.nativeUndoDelivery);
+	case TaskAction.archive:
+		return gateRow!(G.paused, G.archiving, G.archiveRunningWork);
+	case TaskAction.overrides:
+		return gateRow!(G.paused, G.startingDraft);
+	case TaskAction.configure:
+		return gateRow!(G.startingDraft);
+	case TaskAction.draft, TaskAction.respond, TaskAction.manage, TaskAction.promote, TaskAction.ask_target:
+		return [];
+	}
+}
+
+struct UserGate
+{
+	string archiveRunningRefusal;
+	bool paused;
+	bool ownPause;
+	bool archived;
+	bool archiving;
+	bool sleeping;
+	bool pendingWait;
+	bool writableSessionAlive;
+	bool historyOwned;
+	bool historyMutations;
+	bool startingDraft;
+	bool virtualTask;
+	bool hasAgentSessionId;
+	NativeUndoState nativeUndoState;
+	bool nativeHistoryMutation;
+	bool historySourceBusy;
+	bool firstSubmissionAccepted;
+	bool diskCleanupBusy;
+	bool treeKilled;
+	bool ending;
+	bool resumeNeedsSessionId;
+
+	private Nullable!TaskRefusal pauseRefusal(TaskAction action) const pure
+	{
+		if (paused
+			&& !(action == TaskAction.stop && (sleeping || pendingWait)))
+			return Nullable!TaskRefusal(TaskRefusal(TaskRefusal.Kind.paused, ownPause: ownPause));
+		return Nullable!TaskRefusal.init;
+	}
+
+	Nullable!TaskRefusal sendHistoryRefusal() const pure
+	{
+		auto refusal = historySourceRefusal();
+		return refusal.isNull ? nativeUndoDeliveryBlock(nativeUndoState) : refusal;
+	}
+
+	private Nullable!TaskRefusal historySourceRefusal() const pure
+	{
+		return historySourceBusy ? sessionRefusal(TaskRefusal.Session.historySourceBusy) : Nullable!TaskRefusal.init;
+	}
+
+	Nullable!TaskRefusal archivedRefusal() const pure
+	{
+		return archived ? Nullable!TaskRefusal(TaskRefusal(TaskRefusal.Kind.archived)) : Nullable!TaskRefusal.init;
+	}
+
+	Nullable!TaskRefusal outboxRefusal() const pure
+	{
+		auto refusal = archivedRefusal();
+		if (refusal.isNull)
+			refusal = pauseRefusal(TaskAction.send);
+		return refusal.isNull ? sendHistoryRefusal() : refusal;
+	}
+
+}
+
+enum noSavedSessionToResume = "This task has no saved session to resume";
+
 struct TaskRefusal
 {
-	enum Kind { importable, unsupported, unavailableAgent, destination, launch }
+	enum Kind
+	{
+		importable, unsupported, unavailableAgent, poolUnassigned, paused, archived,
+		archiving, resourceState, session, launch, retryableLaunch, destination,
+	}
+
+	enum Session
+	{
+		sleeping, noAgentSessionId, historyOwned, historyLease, startingDraft, noWritableSession, archiveRunningWork,
+		nativeUndoInProgress, undoInProgress,
+		historySourceBusy, nativeUndoDelivery, nativeUndoUnverified,
+		resumeBeforeFirstSubmission, resumeWithoutSessionId, diskCleanupBusy, cleanupTreeKilled, stopEnding,
+	}
 	Kind kind;
 	string reason;
 	TaskAgentState agentState;
+	ActionState state;
+	Session session;
+	bool ownPause;
+}
+
+string refusalText(const TaskRefusal refusal, TaskAction action, bool virtualTask)
+{
+	final switch (refusal.kind)
+	{
+		case TaskRefusal.Kind.importable, TaskRefusal.Kind.unavailableAgent,
+			TaskRefusal.Kind.launch, TaskRefusal.Kind.retryableLaunch, TaskRefusal.Kind.destination:
+			return refusal.reason;
+		case TaskRefusal.Kind.unsupported:
+			string noun;
+			final switch (action)
+			{
+				case TaskAction.send: noun = "sending messages"; break;
+				case TaskAction.interrupt: noun = "interrupting turns"; break;
+				case TaskAction.stop: noun = "ending sessions"; break;
+				case TaskAction.resume: noun = "resuming sessions"; break;
+				case TaskAction.fork: noun = "forking"; break;
+				case TaskAction.undo: noun = "undo"; break;
+				case TaskAction.file_revert: noun = "reverting files"; break;
+				case TaskAction.edit_message: noun = "editing messages"; break;
+				case TaskAction.edit_raw_event: noun = "editing raw events"; break;
+				case TaskAction.send_now: noun = "sending queued messages now"; break;
+				case TaskAction.unsend: noun = "un-sending messages"; break;
+				case TaskAction.draft: noun = "drafts"; break;
+				case TaskAction.configure: noun = "task settings"; break;
+				case TaskAction.overrides: noun = "task settings"; break;
+				case TaskAction.respond: noun = "answering prompts"; break;
+				case TaskAction.approve_retry: noun = "approving denied tool calls"; break;
+				case TaskAction.manage: noun = "managing tasks"; break;
+				case TaskAction.archive: noun = "archiving"; break;
+				case TaskAction.promote: noun = "importing sessions"; break;
+				case TaskAction.ask_target: noun = "questions from other tasks"; break;
+				case TaskAction.mcp_status: noun = "checking MCP server status"; break;
+				case TaskAction.mcp_reconnect: noun = "reconnecting MCP servers"; break;
+				case TaskAction.mcp_toggle: noun = "enabling or disabling MCP servers"; break;
+				case TaskAction.disk_cleanup: noun = "requesting disk cleanup"; break;
+				case TaskAction.background_tool_call: noun = "moving tool calls to the background"; break;
+			}
+			return (virtualTask ? "This kind of task does not support "
+				: "This agent does not support ") ~ noun;
+		case TaskRefusal.Kind.poolUnassigned:
+			return "The agent is assigned when the first message is sent";
+		case TaskRefusal.Kind.paused:
+			return virtualTask && !refusal.ownPause ? "The owning task is paused" : "Task is paused";
+		case TaskRefusal.Kind.archived:
+			return "Task is archived";
+		case TaskRefusal.Kind.archiving:
+			return action == TaskAction.archive ? "Archive or unarchive is in progress" : "Task is being archived";
+		case TaskRefusal.Kind.resourceState:
+			final switch (refusal.state)
+			{
+				case ActionState.unsupported, ActionState.available: assert(0);
+				case ActionState.ownerStopped: return "The owning session is not running";
+				case ActionState.routeDetached: return "The owning session is not tracking this task";
+				case ActionState.routeInputClosed: return "The owning session cannot accept input now";
+				case ActionState.notRunning: return "This task is not running";
+				case ActionState.running: return "Wait for this task's turn to finish";
+				case ActionState.endPending: return "This task is already ending";
+			}
+		case TaskRefusal.Kind.session:
+			final switch (refusal.session)
+			{
+				case TaskRefusal.Session.archiveRunningWork: return refusal.reason;
+				case TaskRefusal.Session.sleeping:
+					switch (action)
+					{
+					case TaskAction.resume: return "Use Wake to end the wait";
+					case TaskAction.undo, TaskAction.file_revert: return "Wake or end the wait before undoing";
+					case TaskAction.disk_cleanup: return "Wake or end the wait before requesting disk cleanup";
+					case TaskAction.edit_message, TaskAction.edit_raw_event:
+						return "Wake or end the wait before editing";
+					default: return "Wake or end the wait first";
+					}
+				case TaskRefusal.Session.nativeUndoInProgress: return "Native undo is already in progress";
+				case TaskRefusal.Session.undoInProgress: return "An undo is already in progress";
+				case TaskRefusal.Session.noAgentSessionId: return "Task has no agent session ID";
+				case TaskRefusal.Session.historyLease: return "Fork or undo is in progress";
+				case TaskRefusal.Session.startingDraft: return "The task is starting";
+				case TaskRefusal.Session.historyOwned: return "Stop the session before editing messages";
+				case TaskRefusal.Session.noWritableSession: return "The session is not running";
+				case TaskRefusal.Session.historySourceBusy:
+					return action == TaskAction.resume ? "Wait for the history operation before resuming this session"
+						: "Wait for the history operation before sending a message";
+				case TaskRefusal.Session.nativeUndoDelivery: return "Native undo is in progress";
+				case TaskRefusal.Session.nativeUndoUnverified: return "The agent may already have changed or lost history; sends are blocked only in this running CyDo process";
+				case TaskRefusal.Session.resumeBeforeFirstSubmission: return "Send a message to start this task";
+				case TaskRefusal.Session.resumeWithoutSessionId: return noSavedSessionToResume;
+				case TaskRefusal.Session.diskCleanupBusy: return "Task is busy";
+				case TaskRefusal.Session.cleanupTreeKilled: return "Task was killed";
+				case TaskRefusal.Session.stopEnding: return "The session is already ending";
+			}
+	}
+}
+
+private Nullable!TaskRefusal sessionRefusal(TaskRefusal.Session session) pure
+{
+	return Nullable!TaskRefusal(TaskRefusal(TaskRefusal.Kind.session, session: session));
+}
+
+Nullable!TaskRefusal nativeUndoDeliveryBlock(NativeUndoState state) pure
+{
+	if (state == NativeUndoState.idle)
+		return Nullable!TaskRefusal.init;
+	return Nullable!TaskRefusal(TaskRefusal(TaskRefusal.Kind.session,
+		session: state == NativeUndoState.unverified ? TaskRefusal.Session.nativeUndoUnverified
+			: TaskRefusal.Session.nativeUndoDelivery));
 }
 
 struct TaskActionDecision
@@ -444,22 +692,133 @@ struct TaskAdmission
 	// every action would put the full table on the MCP fiber stack.
 	private HistoryOperationLaunchContext child;
 	private bool inPlace;
-	private bool fileRevert;
+	private bool userOverlayApplied;
+	private Nullable!TaskRefusal launchRefusal;
 
 	TaskActionDecision decide(TaskAction action)
 	{
-		auto decision = TaskActionDecision(action, refusals[action], agent, agentName, launchTid, sourceProfile);
+		auto refusal = refusals[action];
+		if (!userOverlayApplied && refusal.isNull && !launchRefusal.isNull
+			&& gatesFor(action, false).canFind(Gate.launchPrerequisites)
+			&& (action != TaskAction.resume || launchRefusal.get.kind == TaskRefusal.Kind.launch))
+			refusal = launchRefusal;
+		auto decision = TaskActionDecision(action, refusal, agent, agentName, launchTid, sourceProfile);
 		if (decision.admitted)
 		{
-			if (action == TaskAction.undo)
+			const undo = action == TaskAction.undo || action == TaskAction.file_revert;
+			if (undo)
 			{
 				decision.inPlace = inPlace;
-				decision.fileRevert = fileRevert;
+				decision.fileRevert = refusals[TaskAction.file_revert].isNull;
 			}
-			if (action == TaskAction.fork || (action == TaskAction.undo && !inPlace))
+			if (action == TaskAction.fork || (undo && !inPlace))
 				decision.destination = child;
 		}
 		return decision;
+	}
+
+	void forUser(UserGate gate) pure
+	{
+		assert(!userOverlayApplied);
+		userOverlayApplied = true;
+		foreach (action; EnumMembers!TaskAction)
+		{
+			auto intrinsic = refusals[action];
+			if (!intrinsic.isNull && intrinsic.get.kind <= TaskRefusal.Kind.poolUnassigned)
+				continue;
+
+			foreach (kind; gatesFor(action, gate.virtualTask))
+			{
+				if (kind > Gate.archiveRunningWork && !intrinsic.isNull
+					&& intrinsic.get.kind == TaskRefusal.Kind.resourceState)
+					break;
+				auto refusal = gateRefusal(kind, action, gate, intrinsic.isNull);
+				if (!refusal.isNull)
+				{
+					refusals[action] = refusal;
+					break;
+				}
+			}
+		}
+	}
+
+	private Nullable!TaskRefusal gateRefusal(Gate kind, TaskAction action, ref const UserGate gate,
+		bool intrinsicallyAdmitted) const pure
+	{
+		alias S = TaskRefusal.Session;
+		alias K = TaskRefusal.Kind;
+		final switch (kind)
+		{
+		case Gate.paused:
+			return gate.pauseRefusal(action);
+		case Gate.sleeping:
+			if (gate.sleeping) return sessionRefusal(S.sleeping);
+			break;
+		case Gate.archived:
+			return gate.archivedRefusal();
+		case Gate.archiving:
+			if (gate.archiving) return Nullable!TaskRefusal(TaskRefusal(K.archiving));
+			break;
+		case Gate.archiveRunningWork:
+			if (gate.archiveRunningRefusal.length)
+				return Nullable!TaskRefusal(TaskRefusal(K.session, gate.archiveRunningRefusal, session: S.archiveRunningWork));
+			break;
+		case Gate.historySourceBusy:
+			return gate.historySourceRefusal();
+		case Gate.firstSubmission:
+			if (!gate.firstSubmissionAccepted) return sessionRefusal(S.resumeBeforeFirstSubmission);
+			break;
+		case Gate.launchPrerequisites:
+			return launchRefusal;
+		case Gate.resumeSessionId:
+			if (intrinsicallyAdmitted && gate.resumeNeedsSessionId && !gate.hasAgentSessionId)
+				return sessionRefusal(S.resumeWithoutSessionId);
+			break;
+		case Gate.agentSessionId:
+			if (!gate.hasAgentSessionId) return sessionRefusal(S.noAgentSessionId);
+			break;
+		case Gate.nativeUndoBusy:
+			if (gate.nativeUndoState == NativeUndoState.backingUp || gate.nativeUndoState == NativeUndoState.inFlight)
+				return sessionRefusal(S.nativeUndoInProgress);
+			break;
+		case Gate.nativeUndoPending:
+			if (gate.nativeUndoState != NativeUndoState.idle && gate.nativeHistoryMutation)
+				return sessionRefusal(S.undoInProgress);
+			break;
+		case Gate.historyLease:
+			if (gate.historyMutations) return sessionRefusal(S.historyLease);
+			break;
+		case Gate.liveHistoryOwner:
+			if (gate.historyOwned) return sessionRefusal(S.historyOwned);
+			break;
+		case Gate.startingDraft:
+			if (gate.startingDraft) return sessionRefusal(S.startingDraft);
+			break;
+		case Gate.writableSession:
+			if (!gate.writableSessionAlive) return sessionRefusal(S.noWritableSession);
+			break;
+		case Gate.nativeUndoDelivery:
+			return nativeUndoDeliveryBlock(gate.nativeUndoState);
+		case Gate.diskCleanupBusy:
+			if (gate.diskCleanupBusy) return sessionRefusal(S.diskCleanupBusy);
+			break;
+		case Gate.cleanupTreeKilled:
+			if (gate.treeKilled) return sessionRefusal(S.cleanupTreeKilled);
+			break;
+		case Gate.stopEnding:
+			if (gate.ending && !gate.sleeping) return sessionRefusal(S.stopEnding);
+			break;
+		}
+		return Nullable!TaskRefusal.init;
+	}
+
+	// Kill uses the Stop row up to, but excluding, the final closing gate.
+	static assert(gatesFor(TaskAction.stop, false)[$ - 1] == Gate.stopEnding);
+	bool killDecision() const
+	{
+		auto refusal = refusals[TaskAction.stop];
+		return refusal.isNull || (refusal.get.kind == TaskRefusal.Kind.session
+			&& refusal.get.session == TaskRefusal.Session.stopEnding);
 	}
 
 	Agent displayAgent() => configuredAgent;
@@ -468,9 +827,9 @@ struct TaskAdmission
 	TaskCapabilities capabilities()
 	{
 		TaskCapabilities result;
-		static foreach (name; __traits(allMembers, TaskAction))
-			__traits(getMember, result, name) = refusals[__traits(getMember, TaskAction, name)].isNull;
-		result.file_revert = result.undo && fileRevert;
+		static foreach (name; __traits(allMembers, TaskCapabilities))
+			static if (__traits(hasMember, TaskAction, name))
+				__traits(getMember, result, name) = refusals[__traits(getMember, TaskAction, name)].isNull;
 		return result;
 	}
 }
@@ -608,6 +967,7 @@ struct TaskSessionRunnerHost
 	void delegate(int, bool) persistTaskPaused;
 	PermissionSettings delegate(const TaskData*) permissionSettings;
 	string delegate(const TaskData*) taskCreationRefusal;
+	string delegate(string projectPath) taskTypeLoadRefusal;
 	void delegate(string projectPath, string taskType,
 		ToolDescriptionViolation[] violations) reportMcpToolDescriptionLimit;
 	string delegate(int tid) resolveSharedTmpPath;
@@ -633,6 +993,7 @@ struct TaskSessionRunnerHost
 		TaskDiagnosticSeverity severity = TaskDiagnosticSeverity.error) appendTaskDiagnostic;
 	void delegate(int tid) catalogChanged;
 	void delegate(int tid, bool classifyOnly) liveModelReady;
+	void delegate(int tid, bool held) historyLeaseChanged;
 	void delegate(int tid, string reason) taskLaunchFailed;
 	void delegate(int tid) taskStopRequested;
 	void delegate(int tid) sessionRemoving;
@@ -888,6 +1249,8 @@ version (unittest) package(cydo) TaskSessionRunnerHost withTestAdmissionDefaults
 		host.currentAgentScopeHost = () => Nullable!AgentScopeHost.init;
 	if (host.taskCreationRefusal is null)
 		host.taskCreationRefusal = (const TaskData*) => null;
+	if (host.taskTypeLoadRefusal is null)
+		host.taskTypeLoadRefusal = (string) => null;
 	if (host.permissionSettings is null)
 		host.permissionSettings = (const TaskData*) => PermissionSettings.init;
 	if (host.catalogChanged is null)
@@ -1470,7 +1833,13 @@ class TaskSessionRunner
 
 	bool canWrite(int tid, AgentSession target)
 	{
-		return target !is null && sessionForTask(tid) is target && !sessionEnding(tid) && !target.inputClosed;
+		return target !is null && sessionForTask(tid) is target
+			&& writableBinding(*requireTask(tid, "Mapped task must exist"), target);
+	}
+
+	static bool writableBinding(ref TaskData task, AgentSession session)
+	{
+		return session !is null && !task.sessionEndPending && !session.inputClosed;
 	}
 
 	AgentSession writableSession(int tid)
@@ -1582,8 +1951,7 @@ class TaskSessionRunner
 			host_.broadcastHistoryOperations !is null && !host_.shuttingDown())
 		{
 			const copilot = cast(CopilotSession) session !is null;
-			if (copilot || (cast(NativeHistoryMutationSession) session !is null
-				&& !admitTask(*requireTask(tid, "History operations require a mapped task")).decide(TaskAction.fork).admitted))
+			if (cast(NativeHistoryMutationSession) session !is null)
 				host_.catalogChanged(tid);
 			if (copilot)
 				markCopilotChildInputChanged(tid);
@@ -1827,14 +2195,89 @@ class TaskSessionRunner
 		return ResolvedNativeHistoryContext(configured, profile: profile);
 	}
 
+	NativeSessionState nativeHistoryState(ref TaskData task)
+	{
+		auto owner = task.resource.isVirtual ? ownerTid(task, host_.getTask) : task.tid;
+		auto mapped = sessionForTask(owner);
+		auto route = task.resource.isVirtual ? resourceSessionForTask(task) : null;
+		return nativeHistoryState(task, mapped, route);
+	}
+
+	private NativeSessionState nativeHistoryState(ref TaskData task, AgentSession mapped, AgentSession route)
+	{
+		const ownerAlive = mapped !is null && mapped.alive;
+		// Native history remains owned by a closing binding until it unmaps.
+		if (cast(NativeHistoryMutationSession) mapped !is null
+			&& (!ownerAlive || mapped.inputClosed || (!task.resource.isVirtual && !writableBinding(task, mapped))))
+			return NativeSessionState.liveBusy;
+		if (task.resource.kind == TaskResourceKind.codex_thread)
+			return ownerAlive && !task.isRunning(false) && route !is null
+				? NativeSessionState.liveReady : NativeSessionState.liveBusy;
+		if (task.resource.isVirtual && !ownerAlive)
+			return NativeSessionState.dead;
+		auto session = task.resource.isVirtual ? route : writableBinding(task, mapped) ? mapped : null;
+		if (task.resource.isVirtual && session is null)
+			return NativeSessionState.liveBusy;
+		if (auto claude = cast(ClaudeCodeSession) session)
+			return claude.canRewindConversation
+				? NativeSessionState.liveReady : NativeSessionState.liveBusy;
+		if (task.nativeUndoBlocksDelivery || nativeHistorySourceOperationInProgress(task.tid))
+			return NativeSessionState.liveBusy;
+		if (auto copilot = cast(CopilotSession) session)
+			return copilot.nativeHistoryBoundaryIdle ? NativeSessionState.liveReady : NativeSessionState.liveBusy;
+		if (auto native = cast(NativeHistoryMutationSession) session)
+		{
+			if (!native.nativeHistoryIdle)
+				return NativeSessionState.liveBusy;
+			return native.nativeHistoryTreeIdle
+				? NativeSessionState.liveReady : NativeSessionState.liveSubtreeBusy;
+		}
+		return NativeSessionState.dead;
+	}
+
+	TaskAdmission admitTaskForUser(ref TaskData task, UserGate gate, OwnHistoryLease own = OwnHistoryLease.none)
+	{
+		AgentSession session;
+		auto admission = admitTask(task, &session);
+		const writable = writableBinding(task, session);
+		const joining = task.treeKilled ? task.currentUserWakePending : task.processQueue !is null && task.processQueue.alivePending;
+		const driver = admission.runtimeAgent is null ? AgentDriver.init : admission.runtimeAgent.driver;
+		gate.sleeping = task.status == TaskStatus.sleeping;
+		gate.pendingWait = task.hasPendingWait;
+		gate.writableSessionAlive = writable && session.alive;
+		gate.historyOwned = session !is null;
+		assert(own != OwnHistoryLease.mutation || task.historyMutations > 0);
+		assert(own != OwnHistoryLease.preview || task.historyOperations > task.historyMutations);
+		gate.historyMutations = task.historyMutations > (own == OwnHistoryLease.mutation);
+		gate.startingDraft = !task.firstSubmissionAccepted && (task.outbox.length || session !is null);
+		gate.virtualTask = task.resource.isVirtual;
+		gate.nativeHistoryMutation = driver == AgentDriver.codex || driver == AgentDriver.copilot || driver == AgentDriver.agy;
+		gate.hasAgentSessionId = task.agentSessionId.length != 0;
+		gate.firstSubmissionAccepted = task.firstSubmissionAccepted;
+		gate.diskCleanupBusy = task.turns.busy || task.ending || task.turns.endRequested
+			|| task.tid in pendingDiskExits_ || task.tid in endScans_;
+		gate.treeKilled = task.treeKilled;
+		gate.ending = task.ending || (task.processQueue !is null && task.processQueue.deadPending);
+		gate.resumeNeedsSessionId = (task.treeKilled || !writable) && !joining;
+		admission.forUser(gate);
+		return admission;
+	}
+
+	TaskActionDecision admitOutboxSend(ref TaskData task)
+	{
+		return admitTask(task, null, false).decide(TaskAction.send);
+	}
+
 	/// Decides config and binding eligibility. A handler can still refuse
-	/// request arguments, transient operation state, missing history or launch
+	/// request targets or late execution failures. Re-admit after an await and assert
+	/// conditions guaranteed by admission. Intrinsic checks cover config and launch
 	/// failures. A send refused for an unavailable alias records a launch
 	/// failure if the task had no live process. At an asynchronous launch or copy boundary,
 	/// recheck typed alias availability and, for a fork handoff, workspace eligibility.
-	TaskAdmission admitTask(ref TaskData task)
+	TaskAdmission admitTask(ref TaskData task, AgentSession* mappedTaskSession = null,
+		bool checkRetryableLaunch = true)
 	{
-		import cydo.workflow.history.operations : supportsMessageEditing, supportsRawEventEditing;
+		import cydo.workflow.history.operations : nativeHistoryReadinessRefusal, servedNativeHistoryMode, supportsMessageEditing, supportsRawEventEditing;
 
 		auto launchTask = task.resource.isVirtual
 			? host_.getTask(ownerTid(task, host_.getTask)) : &task;
@@ -1844,6 +2287,8 @@ class TaskSessionRunner
 		if (task.resource.isVirtual && agent !is null && agent.driver != resourceDriver(task.resource.kind))
 			agent = null;
 		auto mappedSession = binding is null ? null : cast(AgentSession) binding.session;
+		if (mappedTaskSession !is null)
+			*mappedTaskSession = task.resource.isVirtual ? sessionForTask(task.tid) : mappedSession;
 		const alive = mappedSession !is null && mappedSession.alive;
 		auto route = task.resource.isVirtual ? resourceSessionForTask(task) : null;
 		const childDeliveryBlocked = task.resource.kind == TaskResourceKind.copilot_subagent
@@ -1853,20 +2298,33 @@ class TaskSessionRunner
 			route !is null && routeInputOpen(launchTask.tid, task.tid, route),
 			mappedSession !is null && mappedSession.inputClosed,
 			claude !is null && !claude.supportsSendNow);
+		const poolUnassigned = !task.resource.isVirtual
+			&& selected.name.state == TaskAgentState.unallocatedPool && task.status != TaskStatus.importable;
 		TaskCapabilities base;
-		static foreach (name; __traits(allMembers, typeof(support)))
+		static foreach (name; __traits(allMembers, ActionSupport))
 			__traits(getMember, base, name) = __traits(getMember, support, name) == ActionState.available;
-		if (!task.resource.isVirtual && selected.name.state == TaskAgentState.unallocatedPool && task.status != TaskStatus.importable)
+		if (poolUnassigned)
+		{
 			base = TaskCapabilities(send: true, draft: true, configure: true, manage: true,
 				ask_target: base.ask_target);
+			support.send = support.draft = support.configure = support.manage = ActionState.available;
+		}
 
 		auto copilot = cast(CopilotSession) mappedSession;
 		const compacting = copilot !is null && copilot.manualCompactionInProgress;
 		const subagentHistoryBusy = !task.resource.isVirtual && copilot !is null && copilot.subagentHistoryBusy;
 		if (compacting || subagentHistoryBusy)
 		{
-			base.fork = false;
-			base.undo = false;
+			support.fork = support.undo = ActionState.unsupported;
+		}
+
+		string forkReadiness, undoReadiness;
+		if (agent !is null && (support.fork == ActionState.available || support.undo == ActionState.available))
+		{
+			const readiness = nativeHistoryState(task, mappedSession, route);
+			const historyMode = servedNativeHistoryMode(task);
+			forkReadiness = nativeHistoryReadinessRefusal(agent.driver, readiness, historyMode, HistoryOperation.fork);
+			undoReadiness = nativeHistoryReadinessRefusal(agent.driver, readiness, historyMode, HistoryOperation.undo);
 		}
 
 		NativeHistoryProfile source;
@@ -1901,16 +2359,26 @@ class TaskSessionRunner
 				destinationFailure = e.msg;
 		}
 
-		base.stop |= task.hasPendingWait || task.status == TaskStatus.sleeping;
-		base.approve_retry = !task.resource.isVirtual && base.respond;
-		base.disk_cleanup = base.send && selected.name.state == TaskAgentState.configured;
-		string launchFailure;
-		const needsLaunch = !task.resource.isVirtual && (base.send || base.resume)
-			&& (!alive || task.ending || task.processQueue.deadPending);
-		if (base.approve_retry || needsLaunch)
-			launchFailure = host_.taskCreationRefusal(launchTask);
+		support.approve_retry = task.resource.isVirtual ? ActionState.unsupported : support.respond;
+		const needsLaunch = !task.resource.isVirtual
+			&& (support.send == ActionState.available || support.resume == ActionState.available)
+			&& (!alive || task.treeKilled || !writableBinding(task, mappedSession));
+		const launchFailure = needsLaunch || support.approve_retry == ActionState.available
+			? host_.taskCreationRefusal(launchTask) : null;
 
-		Nullable!TaskRefusal refusalFor(TaskAction action, bool supported)
+		Nullable!TaskRefusal launchRefusal;
+		if (needsLaunch)
+		{
+			if (launchFailure.length)
+				launchRefusal = TaskRefusal(TaskRefusal.Kind.launch, launchFailure);
+			else if (auto reason = host_.taskTypeLoadRefusal(launchTask.projectPath))
+				launchRefusal = TaskRefusal(TaskRefusal.Kind.launch, reason);
+			else if (checkRetryableLaunch)
+				if (auto reason = retryableLaunchRefusal(*launchTask))
+					launchRefusal = TaskRefusal(TaskRefusal.Kind.retryableLaunch, reason);
+		}
+
+		Nullable!TaskRefusal refusalFor(TaskAction action, ActionState state)
 		{
 			auto refuse(TaskRefusal.Kind kind, string reason = null,
 				TaskAgentState state = TaskAgentState.init)
@@ -1924,47 +2392,45 @@ class TaskSessionRunner
 			if (childDeliveryBlocked && action == TaskAction.send)
 				return refuse(TaskRefusal.Kind.destination, "Wait for the owner history operation before sending a message");
 
+			const undo = action == TaskAction.undo || action == TaskAction.file_revert;
 			if (subagentHistoryBusy && (action == TaskAction.undo || action == TaskAction.fork))
 				return refuse(TaskRefusal.Kind.destination, CopilotSubagentHistoryRefused.reason);
 
 			if (compacting && (action == TaskAction.undo || action == TaskAction.fork))
 				return refuse(TaskRefusal.Kind.destination, copilotHistoryCompactionRefusal);
 
-			if (action == TaskAction.disk_cleanup)
-			{
-				if (task.resource.isVirtual || !task.firstSubmissionAccepted || task.archived
-					|| task.archiving || task.status == TaskStatus.sleeping)
-					return refuse(TaskRefusal.Kind.unsupported);
-				if (task.paused)
-					return refuse(TaskRefusal.Kind.destination, "Task is paused");
-				if (task.turns.busy || task.ending || task.turns.endRequested
-					|| task.tid in pendingDiskExits_ || task.tid in endScans_)
-					return refuse(TaskRefusal.Kind.destination, "Task is busy");
-			}
-
 			enum family = [TaskAction.send, TaskAction.respond, TaskAction.approve_retry, TaskAction.ask_target,
 				TaskAction.resume, TaskAction.unsend, TaskAction.send_now, TaskAction.background_tool_call, TaskAction.fork,
-				TaskAction.undo, TaskAction.edit_message, TaskAction.edit_raw_event, TaskAction.disk_cleanup];
-			if (!supported && (agent !is null || !family.canFind(action)))
+				TaskAction.undo, TaskAction.file_revert, TaskAction.edit_message, TaskAction.edit_raw_event,
+				TaskAction.mcp_status, TaskAction.mcp_reconnect, TaskAction.mcp_toggle, TaskAction.disk_cleanup];
+			enum poolAllowed = [TaskAction.send, TaskAction.draft, TaskAction.configure,
+				TaskAction.manage, TaskAction.ask_target, TaskAction.archive, TaskAction.overrides];
+			if (poolUnassigned && !poolAllowed.canFind(action))
+				return refuse(TaskRefusal.Kind.poolUnassigned);
+			if (state == ActionState.unsupported && (agent !is null || !family.canFind(action)))
 				return refuse(TaskRefusal.Kind.unsupported);
 			if (family.canFind(action) && (selected.name.state == TaskAgentState.unconfigured
 				|| selected.name.state == TaskAgentState.boundPool))
 				return refuse(TaskRefusal.Kind.unavailableAgent, selected.name.unavailable, selected.name.state);
-			if (!supported)
+			if (state == ActionState.unsupported
+				|| (action == TaskAction.edit_message && !supportsMessageEditing(agent))
+				|| (action == TaskAction.edit_raw_event && !supportsRawEventEditing(agent)))
 				return refuse(TaskRefusal.Kind.unsupported);
+			if (state != ActionState.available)
+				return Nullable!TaskRefusal(TaskRefusal(TaskRefusal.Kind.resourceState, state: state));
 
-			if (launchFailure.length && (action == TaskAction.approve_retry
-				|| (needsLaunch && (action == TaskAction.send || action == TaskAction.resume || action == TaskAction.disk_cleanup))))
+			if (action == TaskAction.fork && forkReadiness.length)
+				return refuse(TaskRefusal.Kind.destination, forkReadiness);
+			if (undo && undoReadiness.length)
+				return refuse(TaskRefusal.Kind.destination, undoReadiness);
+
+			if (launchFailure.length && action == TaskAction.approve_retry)
 				return refuse(TaskRefusal.Kind.launch, launchFailure);
-
-			if (action == TaskAction.edit_message && !supportsMessageEditing(agent)
-				|| action == TaskAction.edit_raw_event && !supportsRawEventEditing(agent))
-				return refuse(TaskRefusal.Kind.unsupported);
 
 			if ((action == TaskAction.edit_message || action == TaskAction.edit_raw_event) && sourceFailure.length)
 				return refuse(TaskRefusal.Kind.destination, "Edit failed: " ~ sourceFailure);
 
-			if (action == TaskAction.fork || (action == TaskAction.undo && !inPlace))
+			if (action == TaskAction.fork || (undo && !inPlace))
 			{
 				auto subject = action == TaskAction.fork ? "Fork failed: " : "Undo failed: ";
 				if (destinationFailure.length)
@@ -1981,10 +2447,17 @@ class TaskSessionRunner
 		admission.sourceProfile = source;
 		admission.child = child;
 		admission.inPlace = inPlace;
-		admission.fileRevert = base.file_revert;
-		static foreach (name; __traits(allMembers, TaskAction))
+		admission.launchRefusal = launchRefusal;
+		if (task.hasPendingWait || task.status == TaskStatus.sleeping)
+			support.stop = ActionState.available;
+		static foreach (name; __traits(allMembers, ActionSupport))
 			admission.refusals[__traits(getMember, TaskAction, name)] =
-				refusalFor(__traits(getMember, TaskAction, name), __traits(getMember, base, name));
+				refusalFor(__traits(getMember, TaskAction, name), __traits(getMember, support, name));
+		admission.refusals[TaskAction.archive] = refusalFor(TaskAction.archive, support.manage);
+		admission.refusals[TaskAction.overrides] = refusalFor(TaskAction.overrides, support.configure);
+		admission.refusals[TaskAction.disk_cleanup] = refusalFor(TaskAction.disk_cleanup,
+			task.resource.isVirtual || selected.name.state != TaskAgentState.configured
+				? ActionState.unsupported : support.send);
 		return admission;
 	}
 
@@ -2115,6 +2588,8 @@ class TaskSessionRunner
 				startup.fulfill();
 			}
 		};
+		if (auto copilot = cast(CopilotSession) session)
+			copilot.onHistoryAdmissionChanged = () => host_.catalogChanged(tid);
 		if (auto mcp = cast(McpStatusSession) session)
 			mcp.onMcpStatusChanged = () {
 				auto binding = tid in sessions_;
@@ -2148,6 +2623,8 @@ class TaskSessionRunner
 			live.onOpenedModel = null;
 		session.onModelChangeReady = null;
 		session.onPublishedStateChanged = null;
+		if (auto copilot = cast(CopilotSession) session)
+			copilot.onHistoryAdmissionChanged = null;
 		if (auto mcp = cast(McpStatusSession) session)
 			mcp.onMcpStatusChanged = null;
 	}
@@ -3241,7 +3718,7 @@ public:
 		return hostReason is null ? session.pauseUnavailable : hostReason;
 	}
 
-	void delegate() beginHistoryOperation(int tid)
+	void delegate() beginHistoryOperation(int tid, HistoryLeaseKind kind)
 	{
 		auto task = requireTask(tid, "History operation requires an existing task");
 		auto owner = ownerTid(*task, host_.getTask);
@@ -3249,13 +3726,15 @@ public:
 			"Paused task must not start a history mutation");
 		void onChanged(int changedTid)
 		{
+			if (host_.historyLeaseChanged)
+				host_.historyLeaseChanged(changedTid, task.historyOperations > 0);
 			host_.catalogChanged(changedTid);
 			if (changedTid != owner)
 				pauseAvailabilityChanged(owner);
 			else if (cast(CopilotSession) sessionForTask(owner) !is null)
 				markCopilotChildInputChanged(owner);
 		}
-		task.acquireHistoryOperation(&onChanged);
+		task.acquireHistoryOperation(kind, &onChanged);
 
 		bool released;
 		return {
@@ -3263,7 +3742,7 @@ public:
 				return;
 			released = true;
 			if (auto current = host_.getTask(tid))
-				current.releaseHistoryOperation(&onChanged);
+				current.releaseHistoryOperation(kind, &onChanged);
 		};
 	}
 
@@ -4970,12 +5449,19 @@ public:
 		return false;
 	}
 
-	/// A user may correct a refused override before asking the queue to launch.
 	void preflightRetryableTaskLaunch(int tid)
 	{
 		auto task = requireTask(tid, "Task must exist before checking a user launch");
-		if (task.overrides == TaskOverrides.init || sessionForTask(tid) !is null)
-			return;
+		if (auto reason = retryableLaunchRefusal(*task))
+			throw new Exception(reason);
+	}
+
+	/// A user may correct a refused override before asking the queue to launch.
+	string retryableLaunchRefusal(ref const TaskData td)
+	{
+		auto task = &td;
+		if (task.overrides == TaskOverrides.init || sessionForTask(task.tid) !is null)
+			return null;
 
 		try
 		{
@@ -4989,11 +5475,12 @@ public:
 				types.isInteractive(entries, task.taskType), selected.require().supportsDeveloperPrompt);
 		}
 		catch (PrivilegedTaskOverrideRefusal e)
-			throw e;
+			return e.msg;
 		catch (Exception)
 		{
 			// The actual launch owns ordinary setup failures and their diagnostics.
 		}
+		return null;
 	}
 
 	private void settleProcessExit(int tid, TaskData* task)
@@ -11615,10 +12102,9 @@ unittest // Only launches that render developer prompts check the stored role te
 		}
 		runner.host_.taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		runner.host_.shuttingDown = () => false;
-		import std.exception : collectException;
-		auto refusal = collectException!PrivilegedTaskOverrideRefusal(runner.preflightRetryableTaskLaunch(1));
-		assert(refusal && refusal.msg.canFind("System prompt template")
-			&& refusal.msg.canFind("sandbox.allow_privileged_task_overrides"));
+		auto refusal = runner.retryableLaunchRefusal(*td);
+		assert(refusal.canFind("System prompt template")
+			&& refusal.canFind("sandbox.allow_privileged_task_overrides"));
 		assert(td.status == TaskStatus.pending && td.overrides.system_prompt_template.get == "Role override");
 
 		auto operation = runner.prepareOperationSessionLaunch(1, agent, type);
@@ -13530,7 +14016,7 @@ unittest
 		));
 		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 
-		auto releaseLease = runner.beginHistoryOperation(tid);
+		auto releaseLease = runner.beginHistoryOperation(tid, HistoryLeaseKind.mutation);
 		auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
 		void delegate(int) confirmedExit;
 		auto session = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
@@ -13597,7 +14083,7 @@ unittest
 			pauseAvailabilityChanged: (int tid) { catalogMarks ~= tid; },
 		));
 
-		auto release = runner.beginHistoryOperation(resource.tid);
+		auto release = runner.beginHistoryOperation(resource.tid, HistoryLeaseKind.mutation);
 		assert(resource.historyOperations == 1 && owner.historyOperations == 0);
 		assert(runner.pauseTask(owner.tid) == "Fork or undo is in progress");
 		assert(!owner.paused && catalogMarks == [resource.tid, owner.tid]);
@@ -14240,7 +14726,7 @@ version (unittest) private void checkKilledForkSourceProbe(bool retry)
 		runner.host_.taskLaunchFailed = (int, string) { ++launchFailures; };
 		fixture.holdWake();
 
-		auto releaseLease = runner.beginHistoryOperation(tid);
+		auto releaseLease = runner.beginHistoryOperation(tid, HistoryLeaseKind.mutation);
 		auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
 		void delegate(int) confirmedExit;
 		auto source = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
@@ -14875,7 +15361,7 @@ unittest
 			recordChildTerminal: (int id) => false,
 		));
 		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
-		auto releaseLease = runner.beginHistoryOperation(tid);
+		auto releaseLease = runner.beginHistoryOperation(tid, HistoryLeaseKind.mutation);
 		auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
 		void delegate(int) confirmedExit;
 		auto source = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
@@ -15808,7 +16294,9 @@ unittest
 	));
 	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid)));
 	owner.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(owner.tid)));
-	auto admitted = () => runner.admitTask(task).decide(TaskAction.disk_cleanup).admitted;
+	auto admitted = () => runner.admitTaskForUser(task,
+		UserGate(paused: task.paused, ownPause: task.paused, archived: task.archived, archiving: task.archiving))
+		.decide(TaskAction.disk_cleanup).admitted;
 
 	runner.sessions_[task.tid] = TaskSessionRunner.SessionBinding(new YieldGateTestSession, agent);
 	assert(admitted(), "idle live task");
@@ -15848,4 +16336,56 @@ unittest
 	task.paused = false;
 	task.resource = TaskResource(TaskResourceKind.codex_thread, "virtual-task");
 	assert(!admitted(), "virtual task");
+}
+
+@("Browser admission applies user gates in precedence order")
+unittest
+{
+	import std.typecons : tuple;
+	alias A = TaskAction;
+	alias K = TaskRefusal.Kind;
+	foreach (cell; [
+		tuple(A.stop, K.unsupported, UserGate(paused: true), K.unsupported),
+		tuple(A.send, K.unavailableAgent, UserGate(paused: true), K.unavailableAgent),
+		tuple(A.fork, K.resourceState, UserGate(paused: true), K.paused),
+		tuple(A.resume, K.launch, UserGate(paused: true), K.paused),
+		tuple(A.undo, K.destination, UserGate(paused: true), K.paused),
+		tuple(A.undo, K.unsupported, UserGate(sleeping: true, historyMutations: true), K.unsupported),
+		tuple(A.undo, K.resourceState, UserGate(sleeping: true), K.session),
+		tuple(A.interrupt, K.resourceState, UserGate(), K.resourceState),
+		tuple(A.configure, K.destination, UserGate(startingDraft: true), K.session),
+	])
+	{
+		TaskAdmission admission;
+		admission.refusals[cell[0]] = TaskRefusal(cell[1]);
+		admission.forUser(cell[2]);
+		assert(admission.decide(cell[0]).refusal.get.kind == cell[3]);
+	}
+
+	foreach (gate; [UserGate(paused: true, sleeping: true), UserGate(paused: true, pendingWait: true)])
+	{
+		TaskAdmission admission;
+		admission.forUser(gate);
+		assert(admission.decide(A.stop).admitted);
+	}
+
+	TaskAdmission archived;
+	archived.forUser(UserGate(archived: true));
+	assert(archived.decide(A.send).refusal.get.kind == K.archived);
+
+	TaskAdmission archiving;
+	archiving.forUser(UserGate(archiving: true));
+	assert(archiving.decide(A.send).refusal.get.kind == K.archiving);
+	assert(archiving.decide(A.archive).refusal.get.kind == K.archiving);
+
+	TaskAdmission sleepingArchive;
+	sleepingArchive.forUser(UserGate(sleeping: true, archived: true));
+	assert(sleepingArchive.decide(A.disk_cleanup).refusal.get.session == TaskRefusal.Session.sleeping);
+
+	TaskAdmission stopped;
+	stopped.forUser(UserGate(firstSubmissionAccepted: true, resumeNeedsSessionId: true));
+	assert(stopped.decide(A.send).admitted);
+	auto resumeRefusal = stopped.decide(A.resume).refusal;
+	assert(!resumeRefusal.isNull && resumeRefusal.get.kind == K.session
+		&& resumeRefusal.get.session == TaskRefusal.Session.resumeWithoutSessionId);
 }

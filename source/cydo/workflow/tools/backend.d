@@ -95,6 +95,7 @@ struct UserTaskSpec
 
 struct WorkflowToolsHost
 {
+	void delegate(int tid) pendingBatchOwnerChanged;
 	Promise!void delegate(const(string)[] paths) admitProjects;
 	ProjectRepoResolution delegate(string projectPath) projectRepo;
 	TaskSessionRunner delegate() taskSessionRunner;
@@ -452,7 +453,7 @@ public:
 	{
 		assert(host.resolveTaskAgentChoice !is null);
 		host_ = host;
-		batchRegistry_ = BatchRegistry(&publishWait);
+		batchRegistry_ = BatchRegistry(&publishWait, host_.pendingBatchOwnerChanged);
 		version (unittest)
 		{
 			import ae.net.asockets : onNextTick, socketManager;
@@ -2393,6 +2394,8 @@ public:
 	{
 		return batchRegistry_.parentOfChild(childTid);
 	}
+
+	int[] pendingBatchChildren() const { return batchRegistry_.pendingChildren(); }
 
 	bool hasBatchChild(int tid)
 	{

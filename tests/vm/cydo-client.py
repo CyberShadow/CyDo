@@ -189,7 +189,7 @@ def run(args):
             while True:
                 frame = receive(ws, deadline, allow_rejection=True)
                 if frame.get("type") == "task_write_result" and frame.get("correlation_id") == nonce:
-                    assert frame["tid"] == tid and frame["error"] == "paused", frame
+                    assert frame["tid"] == tid and frame["error"] == "Task is paused", frame
                     return frame
 
         titles = []

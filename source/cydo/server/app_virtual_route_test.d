@@ -1,5 +1,6 @@
 module cydo.server.app_virtual_route_test;
 
+import std.conv : to;
 import cydo.protocol : TaskReloadReason;
 
 version (unittest):
@@ -18,7 +19,7 @@ import cydo.agent.session : AgentSubmissionReceipt, NativeHistoryMutationSession
 import cydo.agent.drivers.copilot : CopilotAgent;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallDecision, ToolCallRuling;
 import cydo.domain.tasks.history_operations : NativeSessionState;
-import cydo.domain.tasks.model : HistoryReplayDelivery, PendingPermission, ProcessState, TaskData, TaskProcessQueue,
+import cydo.domain.tasks.model : HistoryLeaseKind, HistoryReplayDelivery, PendingPermission, ProcessState, TaskData, TaskProcessQueue,
 	permissionPromptMessage;
 import cydo.foundation.json : OwnedJSONFragment, JSONFragment, jsonParse, toJson;
 import cydo.foundation.testing : TestDir, drainNextTicks;
@@ -953,7 +954,7 @@ unittest
 	}
 
 	auto start = f.base.socket.sent.length;
-	auto release = app.taskSessionRunner.beginHistoryOperation(f.task.tid);
+	auto release = app.taskSessionRunner.beginHistoryOperation(f.task.tid, HistoryLeaseKind.mutation);
 	drainNextTicks();
 	assertOwnerPublication(start, true);
 	start = f.base.socket.sent.length;
@@ -1000,8 +1001,8 @@ unittest
 				assert(f.route.inputClosed);
 				break;
 			case Transition.routeEndingAfterOwnerInputClosed:
-				f.ownerSession.closed_ = true;
-				assert(f.route.inputClosed && f.childSnapshots.length == 1);
+				f.ownerSession.loseInput();
+				assert(f.route.inputClosed);
 				f.route.closeInput();
 				break;
 		}
@@ -1010,7 +1011,8 @@ unittest
 		foreach (action; [TaskAction.send, TaskAction.draft, TaskAction.respond])
 		{
 			auto decision = admission.decide(action);
-			assert(!decision.admitted && decision.refusal.get.kind == TaskRefusal.Kind.unsupported);
+			assert(!decision.admitted && decision.refusal.get.kind == TaskRefusal.Kind.resourceState
+				&& decision.refusal.get.state == ActionState.routeInputClosed);
 		}
 		assert(f.childSnapshots.length == 2);
 		assert(f.childSnapshots[1] == admission.capabilities);
@@ -1023,7 +1025,7 @@ unittest
 			.find!(frame => jsonParse!TestPublicationProbe(frame).type == "task_write_result");
 		assert(rejected.length > 0);
 		auto result = jsonParse!TaskWriteResultMessage(rejected[0]);
-		assert(result.error.canFind("does not support seal_draft"));
+		assert(result.error == "The owning session cannot accept input now");
 		assert(f.route.sendCalls == 0);
 	}
 }
@@ -1127,6 +1129,37 @@ unittest
 	assert(!admission.capabilities.approve_retry);
 	auto retry = admission.decide(TaskAction.approve_retry);
 	assert(!retry.admitted && retry.refusal.get.kind == TaskRefusal.Kind.unsupported);
+}
+
+@("A paused owner blocks virtual interrupt and fork with the same reason as user admission")
+unittest
+{
+	import cydo.server.session_steering : refusalText;
+	import cydo.protocol : ErrorMessage;
+
+	auto scratch = TestDir("vr");
+	auto f = new VirtualRouteHistoryFixture(scratch.path, OwnerKind.codex);
+	scope (exit) f.close();
+	auto app = f.base.app;
+	auto owner = app.lookupTask(f.base.tid);
+	auto tid = f.task.tid;
+	assert(app.userAdmission(*f.task).decide(TaskAction.fork).admitted);
+
+	f.ownerSession.frozenForTest = true;
+	owner.paused = true;
+	app.taskList.publisher.flush();
+	foreach (command, action; ["interrupt": TaskAction.interrupt, "fork_task": TaskAction.fork])
+	{
+		auto decision = app.userAdmission(*f.task).decide(action);
+		auto reason = refusalText(decision.refusal.get, action, true);
+		assert(reason == "The owning task is paused" && !f.task.paused);
+
+		auto before = f.base.socket.sent.length;
+		app.handleWsMessage(f.base.socket.client, toJson(WsMessage(type: to!WsRequestType(command), tid: tid)));
+		assert(f.base.socket.sent.length == before + 1, command);
+		auto error = jsonParse!ErrorMessage(f.base.socket.sent[before]);
+		assert(error.type == "error" && error.tid == tid && error.message == reason, command);
+	}
 }
 
 @("A Codex child retains fork admission during its owner's first End")

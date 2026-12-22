@@ -12,7 +12,7 @@ import cydo.domain.tasks.model : TaskData;
 import cydo.foundation.client : Client;
 import cydo.foundation.json : toJson;
 import cydo.protocol : DiskNixClosureView, DiskUsageView, TaskDiskUsageMessage, WsMessage, WsRequestType;
-import cydo.server.session_steering : finishCorrelatedTaskRefusal;
+import cydo.server.session_steering : refusalText;
 import cydo.web.client_hub : ClientHub;
 import cydo.workflow.sessions.disk_inspection : DiskInspections;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation, measureDiskUsageAsync;
@@ -26,6 +26,7 @@ package(cydo.server):
 struct DiskInspectionRequestsHost
 {
 	TaskData* delegate(int tid) lookupTask;
+	TaskActionDecision delegate(int tid) admitCleanup;
 	void delegate(int tid, const ref TaskActionDecision decision, string command) recordUnavailableAgentRefusal;
 	void delegate(Exception error) failFast;
 	TaskSessionRunner runner;
@@ -57,11 +58,6 @@ final class DiskInspectionRequests
 	void forget(int tid)
 	{
 		inspections_.forget(tid);
-	}
-
-	static bool handles(WsRequestType type)
-	{
-		return type == WsRequestType.request_disk_usage || type == WsRequestType.request_disk_cleanup;
 	}
 
 	void handle(Client ws, WsMessage request)
@@ -112,16 +108,19 @@ final class DiskInspectionRequests
 				finishRequest("Task does not exist");
 				return false;
 			}
-			auto decision = host_.runner.admitTask(*task).decide(TaskAction.disk_cleanup);
+			auto decision = host_.admitCleanup(tid);
 			if (!decision.admitted)
-				finishCorrelatedTaskRefusal(ws,
-					WsMessage(type: WsRequestType.request_disk_cleanup, tid: tid, correlation_id: correlationId),
-					decision, &finish, host_.recordUnavailableAgentRefusal);
+			{
+				finishRequest(refusalText(decision.refusal.get, TaskAction.disk_cleanup,
+					task.resource.isVirtual));
+				host_.recordUnavailableAgentRefusal(tid, decision, WsRequestType.request_disk_cleanup);
+			}
 			return decision.admitted;
 		}
 		auto task = host_.lookupTask(tid);
-		if (!admitted(task))
-			return;
+		if (task is null)
+			return finish(ws, request, "Task does not exist");
+		assert(host_.admitCleanup(tid).admitted);
 		const turnGeneration = task.turns.generation;
 		bool turnStarted(TaskData* current)
 		{

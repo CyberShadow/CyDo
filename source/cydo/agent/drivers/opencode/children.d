@@ -113,9 +113,10 @@ package final class OpencodeRunHost : NativeRunHost
 		return watch;
 	}
 
-	void update(string id, NativeRunView view)
+	void update(string id, NativeRunView view, scope void delegate() stateChanged)
 	{
 		views_[id] = view;
+		stateChanged();
 		if (auto watch = id in watches_)
 			(*watch).push(view);
 	}
@@ -367,6 +368,7 @@ package(cydo) final class OpencodeChildRoute : NativeHistoryMutationSession, Per
 			return;
 		lastNativeIdle_ = idle;
 		lastNativeTreeIdle_ = treeIdle;
+		state_.republish();
 		if (nativeIdleChanged_)
 			output_.afterHeld(nativeIdleChanged_);
 	}

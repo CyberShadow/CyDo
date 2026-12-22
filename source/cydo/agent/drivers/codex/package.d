@@ -2272,9 +2272,10 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		sequencer_.onPublishing = () => inputStateObserver_.sampleModelChange(modelChangeAdmissible());
 		sequencer_.onSettled = () {
 			notifyInputState();
-			notifyThreadIdleChanged();
-			if (alive_ && undoTurnChangedHandler_)
-				undoTurnChangedHandler_();
+			notifyThreadIdleChanged(() {
+				if (alive_ && undoTurnChangedHandler_)
+					undoTurnChangedHandler_();
+			});
 			drainPendingMessages();
 			settleClosingTree();
 		};
@@ -3397,40 +3398,43 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 
 	@property string imageInputRefusal() { return unsupportedImageInput; }
 
-	private void updateThreadIdle(scope void delegate() change)
+	private void updateThreadIdle(scope void delegate() change, scope void delegate() publish = null)
 	{
 		scope (exit) notifyInputState();
+		const wasCompacting = manualCompactionInProgress;
 		string previousTurn;
 		auto wasBound = openNativeTurn(previousTurn);
 		change();
-		if (undoTurnChangedHandler_)
-		{
-			string turn;
-			auto bound = openNativeTurn(turn);
-			if (wasBound != bound || previousTurn != turn)
-				undoTurnChangedHandler_();
-		}
-		notifyThreadIdleChanged();
+		notifyThreadIdleChanged(() {
+			if (publish)
+				publish();
+			if (undoTurnChangedHandler_)
+			{
+				string turn;
+				auto bound = openNativeTurn(turn);
+				if (wasBound != bound || previousTurn != turn)
+					undoTurnChangedHandler_();
+			}
+		}, manualCompactionInProgress != wasCompacting);
 	}
 
-	private void notifyThreadIdleChanged()
+	private void notifyThreadIdleChanged(scope void delegate() publish, bool compactionChanged = false)
 	{
-		auto callback = threadIdleChangedHandler_;
-		if (!callback)
-			return;
 		auto idle = threadIdle;
-		if (idle == lastReportedThreadIdle_)
-			return;
+		const idleChanged = idle != lastReportedThreadIdle_;
 		lastReportedThreadIdle_ = idle;
-		output_.afterHeld(callback);
+		if (idleChanged || compactionChanged)
+			notifyPublishedStateChanged();
+		publish();
+		if (idleChanged)
+			if (auto callback = threadIdleChangedHandler_)
+				output_.afterHeld(callback);
 	}
 
 	/// Whether the live thread can accept an idle-only operation changed.
 	@property void onThreadIdleChanged(void delegate() dg)
 	{
 		threadIdleChangedHandler_ = dg;
-		if (dg)
-			lastReportedThreadIdle_ = threadIdle;
 	}
 
 	/// Published separately from ordinary turn status, including while output is held.
@@ -4072,6 +4076,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		updateThreadIdle(() {
 			observedTurn_ = ObservedTurn.init;
 			turnInProgress = false;
+		}, () {
 			if (ownerKind_ == RouteOwnerKind.child)
 			{
 				if (observed)
@@ -4086,8 +4091,6 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 				output_.afterHeld(callback);
 			publishTurnEnd(turn, rawNotification, finished.output);
 		});
-		if (!compaction_.isNull && compaction_.get == params.turn.id)
-			output_.afterHeld(() { updateThreadIdle(() { compaction_.nullify(); }); });
 		drainPendingMessages();
 	}
 
@@ -4120,7 +4123,13 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		if (lastStoppedRowTurn_.length && lastStoppedRowTurn_ == turn.id)
 			result.turnBoundary = HistoryBoundary("through:" ~ turn.id,
 				HistoryBoundaryKind.agent_turn);
-		output_.publish(result);
+		if (!compaction_.isNull && compaction_.get == turn.id)
+			output_.afterHeld(() {
+				updateThreadIdle(() { compaction_.nullify(); },
+					() { output_.publishInAction(result); });
+			});
+		else
+			output_.publish(result);
 		openRowTurn_ = null;
 		lastStoppedRowTurn_ = null;
 	}
@@ -6030,7 +6039,9 @@ unittest // Revert availability follows the held result and is inline without a 
 	foreach (held; [false, true])
 	{
 		auto test = new TestCodexEchoOrder;
-		test.observeTurn();
+		bool publishedIdle;
+		test.session.onPublishedStateChanged = { publishedIdle = test.session.threadIdle; };
+		test.observeTurn(() { assert(publishedIdle && test.session.threadIdle); });
 		test.session.onThreadIdleChanged = () {
 			assert(test.session.threadIdle);
 			test.order ~= "revert available";
@@ -14615,6 +14626,34 @@ unittest
 	}
 	assert(sources.length == 2 && parseJSON(sources[0]) == parseJSON(start)
 		&& parseJSON(sources[1]) == parseJSON(echo), toJson(sources));
+}
+
+@("Codex republishes each history idle change while draining queued native frames")
+unittest
+{
+	auto f = new CodexChildRouteFixture("owner");
+	auto owner = f.owner;
+	assert(owner.threadIdle);
+	bool publishedIdle = true;
+	owner.onPublishedStateChanged = () { publishedIdle = owner.threadIdle; };
+	bool[] reportedIdle, publishedAtReport;
+	owner.onThreadIdleChanged = () {
+		reportedIdle ~= owner.threadIdle;
+		publishedAtReport ~= publishedIdle;
+	};
+
+	f.status("owner", "active");
+	owner.sequencer_.push(TurnFrameKind.other, null, () {
+		// Queue a native start with an item still behind it when it is delivered.
+		f.router.dispatch(codexWireRequest(`{"method":"turn/started","params":{"threadId":"owner","turn":{"id":"turn","rootTurnId":"turn"}}}`)).ignoreResult();
+		f.router.dispatch(codexWireRequest(`{"method":"item/started","params":{"threadId":"owner","turnId":"turn","item":{"type":"agentMessage","id":"reply","text":""}}}`)).ignoreResult();
+		assert(owner.sequencer_.busy && !owner.turnInProgress && publishedIdle);
+	});
+	f.status("owner", "idle");
+	replayCodexCompletion(f, "owner", "turn", "completed");
+	assert(reportedIdle == [false, true], toJson(reportedIdle));
+	assert(publishedAtReport == reportedIdle,
+		"History idle changed without a matching published-state notification");
 }
 
 @("Codex notifies history idle when descendant output is last in a drain")

@@ -1700,6 +1700,12 @@ unittest
 	}
 	auto gate = &fixture.app.runtimeState.testConfig.workspaces[0].sandbox.allow_privileged_task_overrides;
 	enum gateKey = "sandbox.allow_privileged_task_overrides";
+	void setTestGate(SetInfo!bool allowed)
+	{
+		*gate = allowed;
+		fixture.app.taskList.publisher.taskChangedAll();
+	}
+
 	foreach (field, stored; [
 		"prompt_template": `{"prompt_template":"First message override"}`,
 		"system_prompt_template": `{"system_prompt_template":"Role override"}`,
@@ -1731,13 +1737,13 @@ unittest
 		auto reason = createRejection.error;
 		assert(createRejection.error_field == field && reason.canFind(taskOverrideLabel(field)) && reason.canFind(gateKey), reason);
 
-		*gate = SetInfo!bool(true);
+		setTestGate(SetInfo!bool(true));
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(draft));
 		drainNextTicks();
 		auto tid = latestTid();
 		assert(tid > beforeCreate && jsonParse!TaskOverrides(rowFor(tid).overrides) == replacement);
 
-		*gate = SetInfo!bool(false);
+		setTestGate(SetInfo!bool(false));
 		fixture.app.taskList.publisher.flush();
 		foreach (request; [
 			WsMessage(type: WsRequestType.set_entry_point, tid: tid,
@@ -1786,13 +1792,13 @@ unittest
 		assert(setError.error_field == field && setError.error.canFind(taskOverrideLabel(field)) && setError.error.canFind(gateKey), setError.error);
 		assert(jsonParse!TaskOverrides(rowFor(tid).overrides) == TaskOverrides.init);
 
-		*gate = SetInfo!bool(true);
+		setTestGate(SetInfo!bool(true));
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(settings));
 		assert(jsonParse!TaskOverrides(rowFor(tid).overrides) == replacement);
-		*gate = SetInfo!bool(false);
+		setTestGate(SetInfo!bool(false));
 	}
 
-	*gate = SetInfo!bool(true);
+	setTestGate(SetInfo!bool(true));
 	// Validate direct creation before inserting a task, and preserve the preset through launch.
 	auto invalidTemplate = createMessage("", "10000000-0000-4000-8000-000000000203");
 	invalidTemplate.overrides.prompt_template = "{{ unknown_variable }}";
@@ -2061,7 +2067,7 @@ unittest
 		scope (exit)
 		{
 			td.overrides = previous;
-			*gate = previousGate;
+			setTestGate(previousGate);
 		}
 		{
 			TaskOverrides updatedOverrides = td.overrides;
@@ -2075,7 +2081,7 @@ unittest
 				td.overrides = updatedOverrides;
 			}
 		else
-			*gate = SetInfo!bool(false);
+			setTestGate(SetInfo!bool(false));
 
 		fixture.app.taskList.publisher.flush();
 		fixture.socket.sent = null;
@@ -2101,7 +2107,7 @@ unittest
 	fixture.session.accept(previewSendIndex, AgentSubmissionReceipt.appServerAccepted);
 	drainNextTicks();
 
-	*gate = SetInfo!bool.init;
+	setTestGate(SetInfo!bool.init);
 	// Settings requested by task ID match the entry-point snapshot on the same scope.
 	import cydo.runtime.config : ModelSpec, ModelSpecFields;
 	auto config = &fixture.app.runtimeState.testConfig();
@@ -2446,10 +2452,10 @@ unittest
 		auto path = worktreePathForTaskDir(fixture.app.taskPathResolver.taskDir(task));
 		auto overrideRequest = WsMessage(type: WsRequestType.set_task_overrides, correlation_id: "settings-test", tid: tid,
 			overrides: TaskOverrides(prompt_template: Nullable!string("Override {{ task_description }}")));
-		*gate = SetInfo!bool(true);
+		setTestGate(SetInfo!bool(true));
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(overrideRequest));
 		assert(task.overrides == overrideRequest.overrides);
-		*gate = SetInfo!bool(false);
+		setTestGate(SetInfo!bool(false));
 
 		auto sends = fixture.session.sendCalls;
 		fixture.socket.sent = null;
@@ -2474,7 +2480,7 @@ unittest
 		assert(fixture.session.sendCalls == sends + 1);
 		fixture.session.accept(sends, AgentSubmissionReceipt.appServerAccepted);
 		drainNextTicks();
-		*gate = SetInfo!bool(true);
+		setTestGate(SetInfo!bool(true));
 	}
 
 	{
@@ -2483,7 +2489,7 @@ unittest
 		auto task = &fixture.app.tasks[tid];
 		auto overrideRequest = WsMessage(type: WsRequestType.set_task_overrides, correlation_id: "settings-test", tid: tid,
 			overrides: TaskOverrides(prompt_template: Nullable!string("Image prompt")));
-		*gate = SetInfo!bool(true);
+		setTestGate(SetInfo!bool(true));
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(overrideRequest));
 		assert(task.overrides == overrideRequest.overrides);
 
@@ -2503,7 +2509,7 @@ unittest
 		assert(task.firstSubmissionAccepted && rowFor(tid).firstSubmissionAccepted);
 		assert(task.description.length == 0 && rowFor(tid).description.length == 0);
 
-		*gate = SetInfo!bool(false);
+		setTestGate(SetInfo!bool(false));
 		fixture.socket.sent = null;
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(fixture.app, tid, "text follow-up", "10000000-0000-4000-8000-00000000020d")));
 		drainNextTicks();
@@ -2513,7 +2519,7 @@ unittest
 		drainNextTicks();
 		assert(testOutboxReturns(fixture.socket.sent).length == 0);
 		assert(rowFor(tid).description == "text follow-up" && rowFor(tid).overrides == toJson(overrideRequest.overrides));
-		*gate = SetInfo!bool(true);
+		setTestGate(SetInfo!bool(true));
 	}
 
 	{
@@ -2637,14 +2643,14 @@ unittest
 			app.taskList.publisher.flush();
 		}
 
-		enum LaunchPath { draftSend, resume }
+		enum LaunchPath { draftSend, queuedSend, resume }
 		foreach (field, stored; [
 			"system_prompt_template": `{"system_prompt_template":"Saved Claude role"}`,
 			"isolate_environment": `{"isolate_environment":false}`,
 		])
-		foreach (launchPath; [LaunchPath.draftSend, LaunchPath.resume])
+		foreach (launchPath; [LaunchPath.draftSend, LaunchPath.queuedSend, LaunchPath.resume])
 		{
-			*gate = SetInfo!bool(true);
+			setTestGate(SetInfo!bool(true));
 			auto overrides = jsonParse!TaskOverrides(stored);
 			auto socket = new TestWebSocket;
 			scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
@@ -2665,7 +2671,9 @@ unittest
 				task.status = TaskStatus.completed;
 				app.persistence.setStatus(tid, cast(string) task.status);
 			}
-			*gate = SetInfo!bool(false);
+			if (launchPath != LaunchPath.queuedSend)
+				setTestGate(SetInfo!bool(false));
+			WsMessage seal;
 			if (launchPath == LaunchPath.resume)
 			{
 				resume = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "resume-preflight");
@@ -2674,7 +2682,14 @@ unittest
 			else
 			{
 				app.clientHub.subscribe(socket.client, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
-				app.handleWsMessage(socket.client, toJson(testSealDraft(app, tid, "first request", "10000000-0000-4000-8000-000000000210")));
+				task.draft = "first request";
+				seal = testSealDraft(app, tid, task.draft, "10000000-0000-4000-8000-000000000210");
+				app.handleWsMessage(socket.client, toJson(seal));
+				if (launchPath == LaunchPath.queuedSend)
+				{
+					assert(task.outbox.length == 1);
+					setTestGate(SetInfo!bool(false));
+				}
 			}
 
 			drainNextTicks();
@@ -2692,11 +2707,22 @@ unittest
 			}
 			else
 			{
-				assert(testOutboxReturns(socket.sent).length == 1);
-				assert(socket.sent[$ - 1].canFind(taskOverrideLabel(field)) && socket.sent[$ - 1].canFind(gateKey));
+				assert(task.draft == "first request" && task.outbox.length == 0);
+				if (launchPath == LaunchPath.queuedSend)
+				{
+					auto returns = testOutboxReturns(socket.sent);
+					assert(returns.length == 1 && returns[0].reason.canFind(taskOverrideLabel(field))
+						&& returns[0].reason.canFind(gateKey));
+				}
+				else
+				{
+					auto result = jsonParse!TaskWriteResultMessage(socket.sent[$ - 1]);
+					assert(result.error.canFind(taskOverrideLabel(field)) && result.error.canFind(gateKey));
+					assertTaskWriteResult(socket.sent[$ - 1], seal, result.error);
+				}
 			}
 		}
-		*gate = SetInfo!bool(true);
+		setTestGate(SetInfo!bool(true));
 	}
 
 	{
@@ -2753,8 +2779,13 @@ unittest
 		};
 		{
 			auto configured = app.runtimeState.testConfig.workspaces;
-			scope (exit) app.runtimeState.testConfig.workspaces = configured;
+			scope (exit)
+			{
+				app.runtimeState.testConfig.workspaces = configured;
+				app.taskList.publisher.taskChangedAll();
+			}
 			app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "create", root: home)];
+			app.taskList.publisher.taskChangedAll();
 			auto previousTid = latestTid();
 			auto reason = taskCreationRefusal(app.config, "create", projectPath);
 			assert(reason.length > 0);
@@ -3025,6 +3056,7 @@ unittest
 	const tid = fixture.tid;
 	// The App's allocator finds the root task through its archive manager.
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		tryGetTask: &app.tryGetArchiveTask,
 		snapshotTasks: &app.snapshotArchiveTasks,
 	), new TreeTurns);
 

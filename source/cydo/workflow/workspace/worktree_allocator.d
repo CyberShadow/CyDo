@@ -47,6 +47,7 @@ struct WorktreeAllocatorHost
 	string delegate(const TaskData* td) worktreePath;
 	bool delegate() shuttingDown;
 	void delegate(int tid, string message) preparationCleanupFailed;
+	void delegate(int tid) reservationChanged;
 }
 
 final class WorktreePreparationFailure : Exception
@@ -112,20 +113,26 @@ final class PreparationAttempt
 	private Nullable!PreparationCancellation delegate() stale_;
 	private bool delegate() shuttingDown_;
 	private bool settled_;
+	private void delegate(int) reservationChanged;
 
-	this(int tid, Nullable!PreparationCancellation delegate() stale, bool delegate() shuttingDown)
+	this(int tid, Nullable!PreparationCancellation delegate() stale, bool delegate() shuttingDown, void delegate(int) changed = null)
 	{
 		this.tid = tid;
 		stale_ = stale;
 		shuttingDown_ = shuttingDown;
+		reservationChanged = changed;
 	}
 
 	Nullable!PreparationCancellation check()
 	{
 		if (decided_.isNull)
+		{
 			decided_ = shuttingDown_()
 				? nullable(PreparationCancellation(PreparationCause.shutdown, "CyDo is shutting down"))
 				: stale_();
+			if (!decided_.isNull && reservationChanged)
+				reservationChanged(tid);
+		}
 		return decided_;
 	}
 }
@@ -217,8 +224,10 @@ class WorktreeAllocator
 		if (auto previous = tid in attempts_)
 			if ((*previous).check().isNull)
 				return null;
-		auto attempt = new PreparationAttempt(tid, stale, host_.shuttingDown);
+		auto attempt = new PreparationAttempt(tid, stale, host_.shuttingDown, host_.reservationChanged);
 		attempts_[tid] = attempt;
+		if (host_.reservationChanged)
+			host_.reservationChanged(tid);
 		return attempt;
 	}
 
@@ -237,7 +246,11 @@ class WorktreeAllocator
 			attempt.settled_ = true;
 			if (auto current = attempt.tid in attempts_)
 				if (*current is attempt)
+				{
 					attempts_.remove(attempt.tid);
+					if (host_.reservationChanged)
+						host_.reservationChanged(attempt.tid);
+				}
 			settle(outcome);
 		}
 

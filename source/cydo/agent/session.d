@@ -505,6 +505,11 @@ package(cydo) struct LiveSwitchStateObserver
 		input_.announce(state);
 	}
 
+	void republish()
+	{
+		input_.republish();
+	}
+
 	bool checked(bool live) const
 	{
 		assert(live == modelChangeReady_, "Driver failed to publish model-change eligibility");

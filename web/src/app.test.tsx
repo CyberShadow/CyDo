@@ -30,6 +30,7 @@ import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { actPoll, actStep, ownedRoots } from "./test-support/preactAct";
 import { waitFor } from "./test-support/waitFor";
 import type { ControlledImageStore } from "./controlledImageStore";
+import { applyTaskControl } from "./taskFrames";
 import { resetTaskForReload } from "./historyReplayReset";
 import { BROWSE_ONLY_REASON } from "./browseOnly";
 import type { ControlMessage } from "./protocol";
@@ -4649,11 +4650,28 @@ describe("completion-aware task loading", () => {
         root.querySelector(firstPane + ' .undo-progress-banner[role="status"]');
       expect(indicator()?.textContent).toBe("Undoing…");
 
-      const reloading = resetTaskForReload(first, undefined);
+      const refusing = {
+        ...first,
+        capabilities: { ...testTaskCapabilities, undo: false },
+      };
+      const reloading = resetTaskForReload(refusing, undefined);
       state.tasks = new Map(state.tasks).set(first.uuid, reloading);
       roots.render(h(App, {}), root);
       expect(root.querySelector(firstPane + " .undo-btn")).toBeNull();
       expect(indicator()?.textContent).toBe("Undoing…");
+
+      const completed = applyTaskControl(reloading, {
+        type: "undo_result",
+        tid: first.tid!,
+        correlation_id: "apply-request",
+        output: "Undo complete",
+      });
+      state.tasks = new Map(state.tasks).set(first.uuid, completed);
+      roots.render(h(App, {}), root);
+      expect(indicator()).toBeNull();
+      expect(
+        root.querySelector(firstPane + " .undo-result-banner")?.textContent,
+      ).toBe("Undo complete");
     });
 
     it("leaves paste on a focused Undo preview out of the active composer", async ({

@@ -1,6 +1,6 @@
 module cydo.workflow.tools.task_mutations_test;
 
-import cydo.domain.tasks.model : TurnLedger;
+import cydo.domain.tasks.model : OwnHistoryLease, TurnLedger;
 
 version (unittest) import cydo.agent.resolver : testTaskAgent;
 
@@ -251,7 +251,7 @@ unittest
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
 			prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) =>
 				HistoryForkDestination("backup", buildPath(root, "backup.jsonl")),
-			admitTaskAction: (int id, TaskAction action) =>
+			admitTaskAction: (int id, TaskAction action, OwnHistoryLease own) =>
 				TaskActionDecision(action, launchTid: id, sourceProfile: access.profile, fileRevert: true,
 					destination: HistoryOperationLaunchContext(typeof(HistoryOperationLaunchContext.history)(agent,
 						typeof(HistoryOperationLaunchContext.history.sandbox).init,

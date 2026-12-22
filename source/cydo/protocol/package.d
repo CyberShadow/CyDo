@@ -141,7 +141,7 @@ struct TaskWriteResultMessage
 	string type = "task_write_result";
 	int tid;
 	string correlation_id;
-	@WireSemantics("A failed correlated create reports tid -1 (no task created), error and optional error_field. Draft writes can fail with draft_conflict, validation, paused, archived or already_returned. already_sent is reserved for an item that has begun draining. A prompt answer can report Question is no longer active, Permission prompt is no longer active, Task does not exist, or the task's admission refusal.")
+	@WireSemantics("A failed correlated create reports tid -1 (no task created), error and optional error_field. Draft writes can fail with draft_conflict, validation or already_returned. A refused Seal carries the Send admission reason in error. already_sent is reserved for an item that has begun draining. A prompt answer can report Question is no longer active, Permission prompt is no longer active, Task does not exist, or the task's admission refusal.")
 	@JSONOptional string error;
 	@JSONOptional string error_field;
 	@JSONOptional string notice;
@@ -1855,8 +1855,9 @@ enum WsRequestType : string
 	@WireSemantics("For Codex, Compact leaves any task-mode reminder pending for steering into the next turn started by another submission.")
 	@WireSemantics("A Copilot owner cannot compact while a native subagent may be running.")
 	compact_task = "compact_task",
-	@WireSemantics("End cancels queued user wakes from Resume and returns queued outbox items. Plain End allows a claimed turn to reach its result before closing.")
+	@WireSemantics("An admitted End cancels queued user wakes from Resume and returns queued outbox items. Plain End allows a claimed turn to reach its result before closing.")
 	@WireSemantics("End on an idle Copilot subagent cancels that subagent permanently without closing the owner session.")
+	@WireSemantics("End requests graceful completion. Repeating End before closing starts escalates to End now. Once the session is ending, another request returns the published stop refusal without returning queued messages.")
 	close_stdin = "close_stdin",
 	@WireSemantics("Kill remains available on a task with its own pause flag set. It clears pause, then kills or settles the session when there is one. A failed thaw sends error and leaves the task paused.")
 	@WireSemantics("Task-scope Kill can cancel a pending user wake from the current subtree-Kill generation when there is no process to signal. Cancelling only a wake preserves the task status and prior session exit classification.")
@@ -1865,7 +1866,7 @@ enum WsRequestType : string
 	@WireSemantics("A Copilot owner cannot fork while a native subagent may be running.")
 	fork_task = "fork_task",
 	@WireSemantics(`Set dry_run to preview. A scope-checked confirmation must echo a nonempty preview scope as expected_scope.`)
-	@WireSemantics("An effectively paused task gets error with the undo correlation_id when supplied. The operation is undo_preview for a preview or undo for a correlated confirmation.")
+	@WireSemantics("Files-only Undo uses file revert admission. Undoing the conversation and files checks conversation admission first, then file revert admission. With correlation_id, a refusal echoes it and the operation is undo_preview or undo, respectively.")
 	@WireSemantics("Copilot conversation undo requires a bound preview and a matching expected_scope. A successful undo on a stopped Copilot task publishes the reload before waking the task. Kill of the private undo owner preserves a confirmed reload and suppresses the wake.")
 	@WireSemantics("A Copilot owner refuses Undo preview and confirmation while a native subagent may be running.")
 	@WireSemantics("A successful Copilot owner Undo invalidates the history of every Copilot subagent resource of that owner.")
@@ -1941,7 +1942,7 @@ enum KillScope : string
 	subtree = "subtree",
 }
 
-@WireSemantics("For an effectively paused task, interrupt, close_stdin, fork_task, edit_message, edit_raw_event, unsend_message, background_tool_call, approve_retry, set_archived, compact_task and check_condition_wait return error with message Task is paused. Seal, correlated Resume, Undo and override writes have their own refusal replies. Send now returns task_write_result with error Task is paused. Uncorrelated Resume returns error. End still settles a sleeping task or closes a session with an armed WaitUntil.")
+@WireSemantics("For actions gated by effective pause, import, unsupported and agent availability refusals take precedence. Commands gated by effective pause are refused with Task is paused, or The owning task is paused for a virtual task whose owner is paused. The pause and unpause commands are not gated by pause: pausing a paused task and unpausing an unpaused one succeed silently. A refused pause replies with its reason, for example Pause the owning task on a virtual task. MCP ask_target and command-specific configuration checks have their own refusals. Seal, correlated Resume, Send now, correlated settings writes and Undo use their command-specific reply shapes. End still settles a sleeping task or closes a session with an armed WaitUntil.")
 @WireSemantics("When parsing or decoding a request fails, including for an unknown type or an undecodable nested payload, the connection closes without a reply.")
 struct WsMessage
 {
@@ -2109,7 +2110,7 @@ unittest
 	@JSONOptional @TSType("DraftSaveTrigger") JSONFragment trigger;
 }
 
-@WireSemantics("Uses send admission without requiring a history subscription. Effectively paused tasks return paused and archived or archiving tasks return archived. On success, atomically queues the item, moves the listed images, replaces the composer and increments its revision. Empty text without images returns validation. Text is queued and delivered verbatim, including whitespace-only content.")
+@WireSemantics("Uses send admission without requiring a history subscription. An admission refusal returns a task_write_result with the Send admission reason in error. If pause, archive or archiving is the deciding reason, this is Task is paused (or The owning task is paused for inherited pause), Task is archived, or Task is being archived, respectively. On success, atomically queues the item, moves the listed images, replaces the composer and increments its revision. Empty text without images returns validation. Text is queued and delivered verbatim, including whitespace-only content.")
 @WireSemantics("On the first launch from a pool draft, the outbox binds a concrete member and broadcasts its agent_name in task_updated before launch preflight and before the first alive update. If binding fails, the sealed item returns to the composer with the error and the task retains the pool name.")
 @JSONPartial struct SealDraftRequest
 {

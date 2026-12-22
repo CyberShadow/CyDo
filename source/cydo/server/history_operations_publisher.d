@@ -8,12 +8,12 @@ import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.copilot : CopilotSession;
 import cydo.agent.drivers.pi.session : PiSession;
-import cydo.agent.session : AgentSession, NativeHistoryMutationSession;
+import cydo.agent.session : AgentSession;
 import cydo.domain.tasks.history_operations : NativeSessionState;
-import cydo.domain.tasks.model : TaskData, ownerTid;
-import cydo.protocol : CompactOperation, CompactionMechanism, HistoryOperations, TaskResourceKind, TaskStatus;
+import cydo.domain.tasks.model : TaskData;
+import cydo.protocol : CompactOperation, CompactionMechanism, HistoryOperations, TaskStatus;
 import cydo.web.client_hub : ClientHub;
-import cydo.workflow.history.operations : compactionAcceptsInstructions, compactionMechanism, selectHistoryOperations;
+import cydo.workflow.history.operations : compactionAcceptsInstructions, compactionMechanism, selectHistoryOperations, servedNativeHistoryMode;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
 import cydo.workflow.sessions.task_runner : LiveHistoryBinding, TaskAction, TaskSessionRunner;
 
@@ -42,34 +42,7 @@ final class HistoryOperationsPublisher
 
 	NativeSessionState nativeSessionState(int tid)
 	{
-		auto row = &task(tid);
-		if (row.resource.kind == TaskResourceKind.codex_thread)
-			return host.taskSessionRunner().taskAlive(ownerTid(*row, host.getTask))
-				&& !row.isRunning(false) && host.taskSessionRunner().resourceSessionForTask(*row) !is null
-				? NativeSessionState.liveReady : NativeSessionState.liveBusy;
-		auto runner = host.taskSessionRunner();
-		if (row.resource.isVirtual && !runner.taskAlive(ownerTid(*row, host.getTask)))
-			return NativeSessionState.dead;
-		auto session = row.resource.isVirtual ? runner.resourceSessionForTask(*row) : runner.writableSession(tid);
-		if (row.resource.isVirtual && session is null)
-			return NativeSessionState.liveBusy;
-		auto claude = cast(ClaudeCodeSession) session;
-		if (claude !is null)
-			return claude.canRewindConversation
-				? NativeSessionState.liveReady
-				: NativeSessionState.liveBusy;
-		if (task(tid).nativeUndoBlocksDelivery
-			|| host.taskSessionRunner().nativeHistorySourceOperationInProgress(tid))
-			return NativeSessionState.liveBusy;
-		if (auto native = cast(NativeHistoryMutationSession) session)
-		{
-			if (!native.nativeHistoryIdle)
-				return NativeSessionState.liveBusy;
-			return native.nativeHistoryTreeIdle
-				? NativeSessionState.liveReady
-				: NativeSessionState.liveSubtreeBusy;
-		}
-		return NativeSessionState.dead;
+		return host.taskSessionRunner().nativeHistoryState(task(tid));
 	}
 
 	private CompactOperation liveCompactOperation(int tid, AgentSession session, const(LiveHistoryBinding)* binding)
@@ -195,8 +168,7 @@ final class HistoryOperationsPublisher
 	/// it has served none.
 	ubyte servedHistoryMode(int tid)
 	{
-		auto history = &task(tid).history();
-		return history.isLoaded && history.isDriverServed ? history.historyMode : 0;
+		return servedNativeHistoryMode(task(tid));
 	}
 
 	private ref TaskData task(int tid)

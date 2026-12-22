@@ -501,7 +501,7 @@ unittest
 	assert(fixture.socket.sent.length == repliesBefore + 1);
 	auto reply = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(reply.type == "error" && reply.tid == tid
-		&& reply.message == "This task does not support edit_message");
+		&& reply.message == "This agent does not support editing messages");
 	assert(readText(path) == original);
 
 	enum replacement = `{"type":"user.message","id":"user-id","data":{"content":"replacement"}}`;
@@ -510,7 +510,7 @@ unittest
 	reply = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(fixture.socket.sent.length == repliesBefore + 2);
 	assert(reply.type == "error" && reply.tid == tid
-		&& reply.message == "This task does not support edit_raw_event");
+		&& reply.message == "This agent does not support editing raw events");
 	assert(readText(path) == original);
 	drainNextTicksAndDueTimers();
 }
@@ -567,7 +567,7 @@ unittest
 		file_revert: ActionState.available, background_tool_call: ActionState.available,
 	);
 
-	void assertRefused(string command, bool preview = false)
+	void assertRefused(string command, string reason, bool preview = false)
 	{
 		import std.algorithm : canFind;
 
@@ -585,12 +585,12 @@ unittest
 		if (correlatedWrite)
 		{
 			assertTaskWriteResult(socket.sent[$ - 1], message,
-				"This task does not support " ~ command);
+				reason);
 			return;
 		}
 		auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 		assert(error.type == "error" && error.tid == tid
-			&& error.message == "This task does not support " ~ command, command);
+			&& error.message == reason, command);
 		if (preview)
 			assert(error.operation == "undo_preview"
 				&& error.correlation_id == "capability-preview", command);
@@ -598,12 +598,12 @@ unittest
 			assert(error.operation == ErrorOperation.none && error.correlation_id.length == 0, command);
 	}
 
-	void assertDenied(string capability)(string[] commands)
+	void assertDenied(string capability)(string noun, string[] commands)
 	{
 		agent.caps = supported;
 		__traits(getMember, agent.caps, capability) = ActionState.unsupported;
 		foreach (command; commands)
-			assertRefused(command);
+			assertRefused(command, "This agent does not support " ~ noun);
 	}
 
 	agent.caps = supported;
@@ -614,26 +614,28 @@ unittest
 	auto send = testSealDraft(app, tid, "not admitted", nonce);
 	app.handleWsMessage(socket.client, toJson(send));
 	assert(socket.sent.length == 1);
-	assertTaskWriteResult(socket.sent[0], send, "This task does not support seal_draft");
-	assertDenied!"interrupt"(["interrupt"]);
-	assertDenied!"stop"(["close_stdin"]);
-	assertDenied!"resume"(["resume"]);
-	assertDenied!"fork"(["fork_task"]);
-	assertDenied!"undo"(["undo_task"]);
-	assertRefused("undo_task", true);
-	assertDenied!"edit_message"(["edit_message"]);
-	assertDenied!"edit_raw_event"(["edit_raw_event"]);
-	assertDenied!"unsend"(["unsend_message"]);
-	assertDenied!"send_now"(["send_now"]);
-	assertDenied!"draft"(["set_draft"]);
-	assertDenied!"configure"(["set_task_type", "set_entry_point", "set_agent_name",
+	assertTaskWriteResult(socket.sent[0], send, "This agent does not support sending messages");
+	assertDenied!"interrupt"("interrupting turns", ["interrupt"]);
+	assertDenied!"stop"("ending sessions", ["close_stdin"]);
+	assertDenied!"resume"("resuming sessions", ["resume"]);
+	assertDenied!"fork"("forking", ["fork_task"]);
+	assertDenied!"undo"("undo", ["undo_task"]);
+	assertRefused("undo_task", "This agent does not support undo", true);
+	assertDenied!"edit_message"("editing messages", ["edit_message"]);
+	assertDenied!"edit_raw_event"("editing raw events", ["edit_raw_event"]);
+	assertDenied!"unsend"("un-sending messages", ["unsend_message"]);
+	assertDenied!"send_now"("sending queued messages now", ["send_now"]);
+	assertDenied!"draft"("drafts", ["set_draft"]);
+	assertDenied!"configure"("task settings", ["set_task_type", "set_entry_point", "set_agent_name",
 		"set_task_overrides"]);
-	assertDenied!"respond"(["permission_prompt_response", "permission_prompt_cancel_timeout",
-		"ask_user_response", "approve_retry"]);
-	assertDenied!"manage"(["set_archived", "set_task_title", "dismiss_attention",
+	assertDenied!"respond"("answering prompts", ["permission_prompt_response", "permission_prompt_cancel_timeout",
+		"ask_user_response"]);
+	assertRefused("approve_retry", "This agent does not support approving denied tool calls");
+	assertDenied!"manage"("managing tasks", ["set_task_title", "dismiss_attention",
 		"delete_task"]);
-	assertDenied!"promote"(["promote_task"]);
-	assertDenied!"background_tool_call"(["background_tool_call"]);
+	assertRefused("set_archived", "This agent does not support archiving");
+	assertDenied!"promote"("importing sessions", ["promote_task"]);
+	assertDenied!"background_tool_call"("moving tool calls to the background", ["background_tool_call"]);
 
 	assert((tid in app.tasks) !is null);
 	assert(task.status == TaskStatus.active && task.needsAttention && !task.archived);
@@ -653,7 +655,7 @@ unittest
 	app.taskList.publisher.flush();
 	const snapshot = jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task;
 	assert(!snapshot.capabilities.stop && !snapshot.canKill);
-	assertRefused("kill");
+	assertRefused("kill", "This task does not support kill");
 	assert(fixture.session.stops == 0 && fixture.session.closes == 0);
 }
 
@@ -2065,4 +2067,216 @@ unittest
 	app.handleDeleteTaskMsg(WsMessage(type: WsRequestType.delete_task, tid: created.tid));
 	reconcile("deletion");
 	assert(created.tid !in model.rows);
+}
+
+@("An ancestor archive immediately sees a sleeping child")
+unittest
+{
+	auto scratch = TestDir("archive-running-observer");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	(cast(GatedSubmissionRunner) app.taskSessionRunner).binding.session = null;
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		tryGetTask: &app.tryGetArchiveTask,
+		runningWorkChanged: &app.taskList.catalogChanged,
+	), new TreeTurns);
+
+	auto child = app.persistence.createTask("local", scratch.path);
+	app.tasks[child] = TaskData(child, "local", scratch.path);
+	app.tasks[child].parentTid = tid;
+	app.tasks[child].status = TaskStatus.sleeping;
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
+		type: WsRequestType.set_archived, tid: tid, content: JSONFragment(`"true"`))));
+	auto reply = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
+	assert(reply.tid == tid && reply.message == format!"Cannot archive: task %d is still running"(child));
+	assert(!app.tasks[tid].archived && !app.tasks[tid].archiving);
+	drainNextTicks();
+}
+
+private TaskUpdatedMessage lastAdmissionUpdate(TestWebSocket socket, int tid, size_t since)
+{
+	foreach_reverse (frame; socket.sent[since .. $])
+	{
+		if (jsonParse!TestPublicationProbe(frame).type != "task_updated")
+			continue;
+		auto update = jsonParse!TaskUpdatedMessage(frame);
+		if (update.task.tid == tid)
+			return update;
+	}
+	assert(false, "Missing task update after admission state changed");
+}
+
+@("Native Undo preview publishes no Undo refusal while loading history")
+unittest
+{
+	import core.lifetime : move;
+	import cydo.agent.drivers.codex : makeUnattachedCodexSessionForTest, readyCodexSessionForTest;
+	import cydo.agent.drivers.codex.history : CodexHistoryMode;
+	import cydo.domain.tasks.model : OwnHistoryLease;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto scratch = TestDir("preview-history-lease");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto socket = fixture.socket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto task = &app.tasks[tid];
+	task.agentName = "test";
+	task.agentSessionId = "saved-session";
+	task.history.reset(Watermark.driverServed());
+	LoadedHistory history;
+	task.history.completeDriverLoad(task.history.beginDriverLoad(), move(history), CodexHistoryMode.paginated);
+	void delegate(int) confirmedExit;
+	auto session = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
+	readyCodexSessionForTest(session);
+	scope (exit)
+	{
+		confirmedExit(0);
+		drainNextTicksAndDueTimers();
+	}
+	auto runner = new GatedSubmissionRunner(app, session, false, TaskSessionRunnerHost(
+		catalogChanged: &app.taskList.catalogChanged,
+		permissionSettings: (const TaskData*) => PermissionSettings.init,
+	));
+	app.taskSessionRunner = runner;
+	runner.binding.agent = app.runtimeState.registeredAgent("test");
+	runner.binding.profile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
+	auto access = HistoryAccess.driverServed(cast(CodexAgent) runner.binding.agent, runner.binding.profile, task.agentSessionId);
+	void delegate() historyReady;
+	app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
+		getTask: &app.lookupTask,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { historyReady = ready; },
+		beginHistoryOperation: &runner.beginHistoryOperation,
+		admitTaskAction: (int id, TaskAction action, OwnHistoryLease own) =>
+			app.admitTaskAction(id, action, own),
+		reportTaskRefusal: (MutationReplySocket reply, int id, const ref TaskActionDecision decision) {
+			app.reportTaskRefusal(reply, id, decision, "undo_task");
+		},
+	));
+
+	app.taskList.publisher.detailsFor(tid);
+	auto before = socket.sent.length;
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.undo_task, tid: tid,
+		anchor: "missing", dry_run: true, revert_conversation: true, correlation_id: "native-preview")));
+	app.taskList.publisher.flush();
+	assert(historyReady !is null);
+	auto update = lastAdmissionUpdate(socket, tid, before);
+	assert(update.details.pause_unavailable.length != 0);
+	assert(update.task.capabilities.undo);
+
+	before = socket.sent.length;
+	historyReady();
+	ErrorMessage[] errors;
+	foreach (frame; socket.sent[before .. $])
+		if (jsonParse!TestPublicationProbe(frame).type == "error")
+			errors ~= jsonParse!ErrorMessage(frame);
+	assert(errors.length == 1);
+	auto error = errors[0];
+	assert(error.tid == tid && error.operation == "undo_preview"
+		&& error.correlation_id == "native-preview" && error.message == "UUID not found in task history");
+	assert(task.historyOperations == 0);
+}
+
+@("End now publishes and enforces the interrupt refusal for a live Claude session")
+unittest
+{
+	import cydo.domain.tasks.model : TurnPurpose;
+
+	auto scratch = TestDir("ending-interrupt");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto socket = fixture.socket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto task = &app.tasks[tid];
+	task.agentName = "claude";
+	auto runner = new GatedSubmissionRunner(app, fixture.session, false, TaskSessionRunnerHost(
+		catalogChanged: &app.taskList.catalogChanged,
+	));
+	app.taskSessionRunner = runner;
+	runner.binding.agent = app.runtimeState.registeredAgent("claude");
+	auto exited = new Promise!ProcessState;
+	task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
+		assert(state == ProcessState.Dead);
+		return exited;
+	}, ProcessState.Alive));
+	scope (exit)
+	{
+		exited.fulfill(ProcessState.Dead);
+		drainNextTicks();
+	}
+	auto claim = runner.claimTurn(tid, TurnPurpose.mainWork);
+	task.acceptTurn(claim);
+
+	auto interrupt = toJson(WsMessage(type: WsRequestType.interrupt, tid: tid));
+	app.handleWsMessage(socket.client, interrupt);
+	assert(fixture.session.interrupts == 1);
+
+	auto end = toJson(WsMessage(type: WsRequestType.close_stdin, tid: tid));
+	app.handleWsMessage(socket.client, end);
+	assert(task.turns.endRequested && !task.sessionEndPending);
+	auto before = socket.sent.length;
+	app.handleWsMessage(socket.client, end);
+	drainNextTicks();
+	assert(task.sessionEndPending && fixture.session.alive && !fixture.session.inputClosed);
+	app.taskList.publisher.flush();
+	bool refused;
+	foreach (frame; socket.sent[before .. $])
+	{
+		if (!jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
+			continue;
+		auto update = jsonParse!TestCatalogPublication(frame);
+		if (update.task.tid == tid)
+			refused = !update.task.capabilities.interrupt;
+	}
+	assert(refused);
+	enum refusal = "The session is not running";
+
+	before = socket.sent.length;
+	app.handleWsMessage(socket.client, interrupt);
+	assert(socket.sent.length == before + 1);
+	auto error = jsonParse!ErrorMessage(socket.sent[before]);
+	assert(error.type == "error" && error.tid == tid && error.message == refusal);
+	assert(fixture.session.interrupts == 1);
+}
+
+@("Sealing a draft refuses settings writes while the task is starting")
+unittest
+{
+	auto scratch = TestDir("starting-draft-admission");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	fixture.configureInitialSubmission(scratch.path);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto socket = fixture.socket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto task = &app.tasks[tid];
+	task.status = TaskStatus.pending;
+	task.agentName = "claude";
+	task.firstSubmissionAccepted = false;
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	runner.binding.session = null;
+
+	size_t before;
+	auto seal = testSealDraft(app, tid, "start this draft", "00000000-0000-4000-8000-000000000022");
+	app.handleWsMessage(socket.client, toJson(seal));
+	assert(!task.firstSubmissionAccepted && task.outbox.length == 1);
+	assert(!app.currentTaskCapabilities(*task).configure);
+	enum refusal = "The task is starting";
+	foreach (command; [WsRequestType.set_task_overrides, WsRequestType.set_agent_name])
+	{
+		auto request = WsMessage(type: command, tid: tid, agent_name: "test",
+			correlation_id: "starting-settings");
+		before = socket.sent.length;
+		app.handleWsMessage(socket.client, toJson(request));
+		assert(socket.sent.length == before + 1);
+		assertTaskWriteResult(socket.sent[before], request, refusal);
+	}
+	// A paused launch drain leaves the seal observable without launching a process.
+	task.paused = true;
+	drainNextTicks();
 }

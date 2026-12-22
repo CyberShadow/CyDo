@@ -1366,6 +1366,9 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		{
 			lastNativeIdle_ = idle;
 			lastNativeTreeIdle_ = treeIdle;
+			// A send barrier can read refusal reasons before the ordered
+			// history-operations notification reaches its sink.
+			state_.republish();
 			if (nativeIdleChanged_)
 				output_.afterHeld(nativeIdleChanged_);
 		}
@@ -1523,17 +1526,20 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		}
 		if (child)
 		{
+			auto route = child.route;
+			const wasExecuting = route && fold.inExecution;
+			auto rows = route ? fold.fold(raw) : null;
 			if (event.type == "session.execution.started")
-				runHost_.update(childId, NativeRunView(running: true));
+				runHost_.update(childId, NativeRunView(running: true), &notifyNativeIdle);
 			else if (executionTerminal(event.type))
 				runHost_.update(childId, NativeRunView(outcome: event.type == "session.execution.failed"
-					? NativeRunOutcome.failed : NativeRunOutcome.completed));
+					? NativeRunOutcome.failed : NativeRunOutcome.completed), &notifyNativeIdle);
+			else
+				notifyNativeIdle();
 			// Discovery can allocate a row without an attached route, such
 			// as during the owner's last execution. History owns those rows.
-			if (auto route = child.route)
+			if (route)
 			{
-				auto wasExecuting = fold.inExecution;
-				auto rows = fold.fold(raw);
 				auto recordId = rows.length ? childRecordId(event, child.compactionId) : null;
 				foreach (row; rows)
 					route.publish(row, recordId);
@@ -1559,6 +1565,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 			return;
 		}
 
+		notifyNativeIdle();
 		foreach (row; rows)
 			output_.publish(row);
 		if (executionTerminal(event.type))
@@ -5325,6 +5332,14 @@ unittest
 	auto sibling = attach("sibling");
 	bool[] rootIdle, siblingIdle;
 	session.onNativeHistoryIdleChanged = () { rootIdle ~= session.nativeHistoryTreeIdle; };
+	bool ownerPublishedTreeIdle;
+	bool[bool] publishedAtChildOutput;
+	session.onPublishedStateChanged = () { ownerPublishedTreeIdle = session.nativeHistoryTreeIdle; };
+	child.onOutput = (TranslatedEvent) {
+		assert(ownerPublishedTreeIdle == session.nativeHistoryTreeIdle,
+			"Owner readiness must be announced before native child output reaches the send barrier");
+		publishedAtChildOutput[ownerPublishedTreeIdle] = true;
+	};
 	sibling.onNativeHistoryIdleChanged = () { siblingIdle ~= sibling.nativeHistoryTreeIdle; };
 	session.notifyNativeIdle();
 	assert(rootIdle == [true] && siblingIdle == [true]);
@@ -5389,7 +5404,8 @@ unittest
 	session.output_.commit(hold);
 	socketManager.loop();
 	guard.assertNotFired();
-	assert(refused);
+	assert(refused && publishedAtChildOutput.get(false, false)
+		&& publishedAtChildOutput.get(true, false));
 }
 
 @("OpenCode model eligibility waits for execution and held output to settle")

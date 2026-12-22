@@ -53,7 +53,8 @@ async function expectUndoExecutionRejected(
   tid: number,
   anchor: string,
 ) {
-  await undoThroughBridge(page, tid, anchor, false, true);
+  // Codex cannot revert files. Exercise anchor validation with conversation Undo.
+  await undoThroughBridge(page, tid, anchor, false, false);
   const errorDialog = page.locator(".command-error-dialog");
   await expect(errorDialog).toContainText("UUID not found in task history");
   await errorDialog.getByRole("button", { name: "Dismiss" }).click();

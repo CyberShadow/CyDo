@@ -971,7 +971,7 @@ unittest
 			break;
 		case Blocker.undo:
 			task.beginNativeUndoBackup((int) {});
-			reason = "Native undo is in progress and this message was not sent";
+			reason = "Native undo is in progress";
 			break;
 		case Blocker.agent:
 			task.agentName = "unavailable";
@@ -992,6 +992,76 @@ unittest
 	}
 }
 
+
+@("Outbox archive transition precedes retryable launch preflight")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import ae.utils.promise : Promise;
+	import configy.attributes : SetInfo;
+	import std.algorithm : canFind;
+	import cydo.domain.tasks.model : ProcessState, TaskProcessQueue;
+	import cydo.foundation.json : toJson;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : TaskDiagnosticEvent, TaskOverrides, TaskStatus;
+
+	foreach (archiving; [true, false])
+	{
+		auto scratch = TestDir("outbox-revoked-override");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = tid in app.tasks;
+		task.agentName = "claude";
+		task.status = TaskStatus.pending;
+		task.firstSubmissionAccepted = false;
+		TaskOverrides overrides;
+		overrides.system_prompt_template = "Stored system prompt";
+		task.overrides = overrides;
+		auto gate = &app.runtimeState.testConfig.workspaces[0].sandbox.allow_privileged_task_overrides;
+		*gate = SetInfo!bool(true);
+		auto runner = outboxTestRunner(fixture, app.runtimeState.registeredAgent("claude"));
+		app.taskSessionRunner = runner;
+		task.installProcessQueue(new TaskProcessQueue(delegate Promise!ProcessState(ProcessState) {
+			assert(0, "A refused item must not launch the agent");
+		}, ProcessState.Dead));
+
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
+			type: WsRequestType.seal_draft, tid: tid, item_id: firstId, text: "sealed",
+			base_rev: nullable(task.draftRev))));
+		assert(task.outboxEntries() == [OutboxEntry(firstId, "sealed", [], OutboxItemState.queued)]);
+		*gate = SetInfo!bool(false);
+		task.archiving = archiving;
+		auto overrideRefusal = runner.retryableLaunchRefusal(*task);
+		assert(overrideRefusal.canFind("sandbox.allow_privileged_task_overrides"), overrideRefusal);
+
+		fixture.socket.sent = null;
+		drainNextTicks();
+		string[] returns, launchDiagnostics;
+		foreach (frame; fixture.socket.sent)
+		{
+			auto head = jsonParse!TestPublicationProbe(frame);
+			if (head.type == "draft_updated")
+			{
+				auto update = jsonParse!DraftUpdatedMessage(frame);
+				if (update.op.json == `"return"`)
+					returns ~= update.reason;
+			}
+			if (head.event.json.length && jsonParse!TestPublicationProbe(head.event.json).type == "cydo/task_diagnostic")
+			{
+				auto diagnostic = jsonParse!TaskDiagnosticEvent(head.event.json);
+				if (diagnostic.subject == "Failed to resume session")
+					launchDiagnostics ~= diagnostic.body;
+			}
+		}
+		assert(returns == [archiving ? "Task is being archived" : overrideRefusal]);
+		assert(launchDiagnostics.length == (archiving ? 0 : 1));
+		if (!archiving)
+			assert(launchDiagnostics[0].canFind(overrideRefusal));
+		assert(task.draft == "sealed" && task.outboxEntries().length == 0);
+	}
+}
 
 @("Recalling the last sealed item ends its never-accepted startup")
 unittest { checkOutboxStartup(false); }

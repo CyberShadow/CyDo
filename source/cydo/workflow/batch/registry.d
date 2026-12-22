@@ -32,8 +32,24 @@ private:
 	ulong[int] ownerByChild_;
 	void delegate(int) onChanged_;
 
+	void delegate(int) onOwnerChanged_;
+
+	void setOwner(int childTid, ulong batchId)
+	{
+		if (batchId)
+			ownerByChild_[childTid] = batchId;
+		else
+			ownerByChild_.remove(childTid);
+		if (onOwnerChanged_)
+			onOwnerChanged_(childTid);
+	}
+
 public:
-	this(void delegate(int) onChanged) { onChanged_ = onChanged; }
+	this(void delegate(int) onChanged, void delegate(int) onOwnerChanged = null)
+	{
+		onChanged_ = onChanged;
+		onOwnerChanged_ = onOwnerChanged;
+	}
 
 	bool create(int parentTid, int[] childTids, out BatchHandle handle,
 		out string error)
@@ -79,7 +95,7 @@ public:
 		batch.state = new SlotState[childTids.length];
 		batches_[batchId] = batch;
 		foreach (childTid; childTids)
-			ownerByChild_[childTid] = batchId;
+			setOwner(childTid, batchId);
 		onChanged_(parentTid);
 		return BatchHandle(parentTid, batchId);
 	}
@@ -193,10 +209,12 @@ public:
 		batch.childTids = batch.childTids[0 .. slot] ~ batch.childTids[slot + 1 .. $];
 		batch.results = batch.results[0 .. slot] ~ batch.results[slot + 1 .. $];
 		batch.state = batch.state[0 .. slot] ~ batch.state[slot + 1 .. $];
-		ownerByChild_.remove(childTid);
+		setOwner(childTid, 0);
 		onChanged_(handle.parentTid);
 		return batch.complete;
 	}
+
+	int[] pendingChildren() const { return ownerByChild_.keys; }
 
 	bool hasChild(int childTid) const
 	{
@@ -248,8 +266,8 @@ public:
 			assert(false, "Replaced batch child has no owner");
 		assert((newTid in ownerByChild_) is null);
 		batches_[handle.batchId].childTids[slot] = newTid;
-		ownerByChild_.remove(oldTid);
-		ownerByChild_[newTid] = handle.batchId;
+		setOwner(oldTid, 0);
+		setOwner(newTid, handle.batchId);
 		onChanged_(handle.parentTid);
 	}
 
@@ -260,7 +278,7 @@ public:
 			return;
 		assert(batch.parentTid == handle.parentTid);
 		foreach (childTid; batch.childTids)
-			ownerByChild_.remove(childTid);
+			setOwner(childTid, 0);
 		batches_.remove(handle.batchId);
 		onChanged_(handle.parentTid);
 	}
@@ -383,4 +401,39 @@ unittest
 	assert(!registry.hasCommittingBatch(99));
 	assert(registry.recordChildDone(handle, 1, 4, McpResult("fourth", false)));
 	assert(!registry.hasCommittingBatch(1));
+}
+
+@("Dropping a pending child notifies it after its batch owner is cleared")
+unittest
+{
+	BatchRegistry registry;
+	int[] notifiedChildren, notifiedOwners;
+	registry = BatchRegistry((int) {}, (int tid) {
+		notifiedChildren ~= tid;
+		notifiedOwners ~= registry.parentOfChild(tid);
+	});
+	auto handle = registry.rebuild(1, 2, [2, 3]);
+	notifiedChildren = notifiedOwners = null;
+
+	BatchHandle owner;
+	assert(!registry.dropPendingChild(2, owner) && owner == handle);
+	assert(notifiedChildren == [2] && notifiedOwners == [0]);
+}
+
+@("Replacing a child notifies both children of their updated batch owner")
+unittest
+{
+	BatchRegistry registry;
+	int[int] notifiedOwners;
+	int[] notifiedChildren;
+	registry = BatchRegistry((int) {}, (int tid) {
+		notifiedChildren ~= tid;
+		notifiedOwners[tid] = registry.parentOfChild(tid);
+	});
+	registry.rebuild(1, 2, [2, 3]);
+	notifiedChildren = null;
+	notifiedOwners = null;
+
+	registry.replaceChild(2, 4);
+	assert(notifiedChildren.length == 2 && notifiedOwners == [2: 0, 4: 1]);
 }

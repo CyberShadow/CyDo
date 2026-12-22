@@ -1456,7 +1456,7 @@ harnessTest(
         await waitForCompactReady(client, tid, false);
         const peerStart = peer.frames.length;
         const reason =
-          "Native undo is in progress and this message was not sent";
+          "Native undo is in progress";
 
         const error = client.expectServerError(tid, reason);
         client["send"]({

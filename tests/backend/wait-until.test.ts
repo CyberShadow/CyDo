@@ -413,19 +413,19 @@ harnessTest(
     );
     const undo = client.expectServerError(tid, [
       "Wake or end the wait before undoing",
-      "This task does not support undo_task",
+      "This agent does not support undo",
     ]);
     client.undoTask(tid, anchor, false, true, false);
     await undo;
     const edit = client.expectServerError(tid, [
       "Wake or end the wait before editing",
-      "This task does not support edit_message",
+      "This agent does not support editing messages",
     ]);
     client.editMessage(tid, anchor, "edited wait prompt");
     await edit;
     const editRaw = client.expectServerError(tid, [
       "Wake or end the wait before editing",
-      "This task does not support edit_raw_event",
+      "This agent does not support editing raw events",
     ]);
     client.send({ type: "edit_raw_event", tid, seq, content: "{}" });
     await editRaw;

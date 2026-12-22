@@ -87,7 +87,8 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
 import cydo.workflow.sessions.condition_waits : ConditionWaits, ConditionWaitsHost;
-import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, MemoryKillNotice, maxMemoryKillResumes, NativeHistorySourceOperation, TaskSessionLaunch, TaskSessionRunner,
+import cydo.workflow.sessions.task_runner : nativeUndoDeliveryBlock;
+import cydo.workflow.sessions.task_runner : TaskAction, TaskAdmission, UserGate, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, MemoryKillNotice, maxMemoryKillResumes, NativeHistorySourceOperation, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost;
 import cydo.server.sandbox_files : SandboxFiles;
 import cydo.web.transport : ContentRoutes, DraftImageUploadReady, GitRoutes,
@@ -133,7 +134,7 @@ import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange;
 import cydo.workflow.history.jsonl_store : HistoryForkDestination, findNextUserUuid;
 import cydo.workflow.workspace.worktree;
-class App
+class App : CatalogObserver
 {
 	package(cydo.server) string configDir;
 	package(cydo.server) LiveToolCalls liveToolCalls;
@@ -228,6 +229,7 @@ class App
 				if (tid in tasks)
 					historyPipeline.appendTaskDiagnostic(tid, "Failed to remove a prepared worktree", message, TaskDiagnosticSeverity.warning);
 			},
+			reservationChanged: tid => archiveManager.taskChanged(tid),
 			taskDirFor: (tid, workspace, project) => taskPathResolver.resolveTaskDirForTask(tid, workspace, project),
 			worktreePath: td => taskPathResolver.worktreePath(td),
 		), treeTurns);
@@ -268,6 +270,23 @@ class App
 			launchAvailability: &taskLaunchAvailability,
 			broadcast: &clientHub.broadcast,
 		));
+		archiveManager = new ArchiveManager(ArchiveManagerHost(
+			tryGetTask: &tryGetArchiveTask,
+			snapshotTasks: &snapshotArchiveTasks,
+			tryTaskDir: (tid, workspace, project) => taskPathResolver.tryResolveTaskDir(tid, workspace, project),
+			updateTaskState: &updateArchiveTaskState,
+			persistArchived: (int tid, bool archived) {
+				persistence.setArchived(tid, archived);
+			},
+			runningWorkChanged: &schedulePauseAvailability,
+			sendError: (Client ws, int tid, string message) {
+				clientHub.reply(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
+			},
+			sendAsyncError: &sendAsyncArchiveError,
+			markArchiveQueued: &markArchiveQueued,
+			pendingBatchParent: (int childTid) => workflowTools.pendingBatchParent(childTid),
+			pendingBatchChildren: () => workflowTools is null ? null : workflowTools.pendingBatchChildren(),
+		), treeTurns);
 		outbox = new Outbox(OutboxHost(&persistence, &clientHub.broadcast,
 			&reportOutboxDiagnostic, tid => tid in tasks, cb => onNextTick(socketManager, cb),
 			&outboxRefusal, () => taskSessionRunner, &bindTaskAgent, () => worktreeAllocator, tid => sessionSteering.onResumeGranted(tid),
@@ -442,13 +461,11 @@ class App
 			activateRunningTurn: (tid) { activateRunningTurn(tid, false); },
 			reportUnavailableAgent: (tid, subject, reason) => reportUnavailableTaskAgent(tid, subject, reason, TaskDiagnosticSeverity.warning),
 			failFast: e => failFast(e),
-			isArchiveTransitioning: &isArchiveTransitioning,
 			reopensForUser: &reopensForUser,
 			transitionTaskFrom: &transitionTask,
 			pumpWorkflow: (tid) { workflowTools.pump(tid); },
-			taskCanStop: (ref TaskData task) => currentTaskCapabilities(task).stop,
+			taskCanStop: (ref TaskData task) => userAdmission(task).killDecision(),
 			finishTaskWrite: (ws, json, error, notice) => clientHub.finishTaskWrite(ws, json, error, notice: notice, asynchronous: true),
-			taskLaunchRefusal: &taskLaunchRefusal,
 		));
 		taskResources = new TaskResources(TaskResourcesHost(
 			taskList: taskList,
@@ -521,6 +538,7 @@ class App
 		runtimeState.poolAllocator.commit(pools);
 		runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
 		sharedTmpBase = taskTemporaryParent();
+		archiveManager.setSharedTmpBase(sharedTmpBase);
 		runtimeState.configureHeicConverter();
 		version (linux) runtimeState.probeAgentScopes();
 		planUsageService.configChanged(config);
@@ -587,22 +605,6 @@ class App
 			GitRoutes(&sandboxFiles.lookupGitCommit, &sandboxFiles.lookupGitCommitFile, &sandboxFiles.lookupGitCommitSubjects),
 			&draftImages.load, &uploadDraftImage, &sandboxFiles.writeLiveFile,
 		);
-		archiveManager = new ArchiveManager(ArchiveManagerHost(
-			sharedTmpBase: sharedTmpBase,
-			tryGetTask: &tryGetArchiveTask,
-			snapshotTasks: &snapshotArchiveTasks,
-			tryTaskDir: &taskPathResolver.tryResolveTaskDir,
-			updateTaskState: &updateArchiveTaskState,
-			persistArchived: (int tid, bool archived) {
-				persistence.setArchived(tid, archived);
-			},
-			sendError: (Client ws, int tid, string message) {
-				clientHub.reply(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
-			},
-			sendAsyncError: &sendAsyncArchiveError,
-			markArchiveQueued: &markArchiveQueued,
-			pendingBatchParent: (int childTid) => workflowTools.pendingBatchParent(childTid),
-		), treeTurns);
 		discoveryService = new DiscoveryService(DiscoveryServiceHost(
 			admitProjects: &projectRepos.admit, runtimeBase: runtimeBase,
 			snapshotTasks: &snapshotDiscoveryTasks,
@@ -660,6 +662,7 @@ class App
 			));
 		auto clientPrompts = new ClientPrompts(clientHub);
 		workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+			pendingBatchOwnerChanged: &archiveManager.pendingBatchOwnerChanged,
 			admitProjects: &projectRepos.admit, projectRepo: path => projectRepos.lookup(path),
 			conditionWaits: () => conditionWaits,
 			taskSessionRunner: () => taskSessionRunner,
@@ -742,7 +745,7 @@ class App
 			resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) {
 				return resolveTaskAgentPolicy(config, type, workspace).typeAgent(agent, check);
 			},
-			canReceiveAsk: (int tid) => currentTaskCapabilities(tasks[tid]).ask_target,
+			canReceiveAsk: (int tid) => userAdmission(tasks[tid]).decide(TaskAction.ask_target).admitted,
 			taskSystemPromptForMessage: &taskPrompts.taskSystemPromptForMessage,
 			readPromptFile: &taskPrompts.readPromptFile,
 			buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar, sourceTid) =>
@@ -865,7 +868,7 @@ class App
 			lastHistoryDelivery: &clientHub.lastHistoryDelivery,
 			recordHistoryDelivery: &clientHub.recordHistoryDelivery,
 			historyOperations: (int tid, Agent) => historyOperationsPublisher.forTask(tid),
-			broadcastHistoryOperations: &historyOperationsPublisher.schedule,
+			broadcastHistoryOperations: (int tid) { historyOperationsPublisher.schedule(tid); schedulePauseAvailability(tid); },
 			noteLiveBoundaryCandidate: (int tid, size_t seq, string event, string raw, int sourceLine,
 				LocalUserProvenance localUserProvenance) {
 				// Boundaries of a driver-served history arrive with its events.
@@ -912,6 +915,7 @@ class App
 			pauseUnavailableReason: &runtimeState.pauseUnavailableReason,
 			persistTaskPaused: (int tid, bool paused) { persistence.setTaskPaused(tid, paused); },
 			permissionSettings: &permissionSettings,
+			taskTypeLoadRefusal: &taskTypeLoadRefusal,
 			taskCreationRefusal: (const TaskData* task) => taskLaunchRefusal(*task),
 			reportMcpToolDescriptionLimit: &notices.reportMcpToolDescriptionLimit,
 			resolveSharedTmpPath: tid => resolveSharedTmpPath(tid), inspectionSharedTmpPath: tid => resolveSharedTmpPath(tid, false),
@@ -937,8 +941,8 @@ class App
 			mcpStatusChanged: &sessionMcp.statusChanged,
 			appendTaskDiagnostic: &historyPipeline.appendTaskDiagnostic,
 			catalogChanged: (int tid) {
+				taskChanged(tid);
 				outbox.lifecycleChanged(tid);
-				taskList.catalogChanged(tid);
 			},
 			liveModelReady: &liveModelSync.reconcileReported,
 			taskLaunchFailed: &outbox.launchFailed,
@@ -994,7 +998,7 @@ class App
 			finalReconcileJsonlIfPresent: &jsonlTracker.finalReconcileJsonlIfPresent,
 			stopJsonlWatch: (int tid) => jsonlTracker.stopJsonlWatch(tid),
 			readPromptFile: &taskPrompts.readPromptFile,
-			broadcastHistoryOperations: (int tid) { outbox.schedule(tid); historyOperationsPublisher.schedule(tid); },
+			broadcastHistoryOperations: (int tid) { outbox.schedule(tid); historyOperationsPublisher.schedule(tid); schedulePauseAvailability(tid); },
 			publishUndoTurnChange: &historyOperationsPublisher.publishUndoTurnChange,
 			sendSystemRestartNudge: &workflowTools.sendSystemRestartNudge,
 			sendMemoryKillResume: &sendMemoryKillResume,
@@ -1009,7 +1013,8 @@ class App
 			taskTypeCatalog: taskTypeCatalog,
 		));
 		diskInspections = new DiskInspectionRequests(DiskInspectionRequestsHost(
-			&lookupTask, &recordUnavailableAgentRefusal, &failFast, taskSessionRunner, workflowTools, clientHub));
+			&lookupTask, (int tid) => admitTaskAction(tid, TaskAction.disk_cleanup),
+			&recordUnavailableAgentRefusal, &failFast, taskSessionRunner, workflowTools, clientHub));
 		installSubscriptionHooks();
 		taskMutationService = new TaskMutationService(TaskMutationServiceHost(
 			taskCreationRefusal: (const TaskData* task) => taskLaunchRefusal(*task),
@@ -1074,7 +1079,7 @@ class App
 				switch (decision.action)
 				{
 				case TaskAction.fork: command = "fork_task"; break;
-				case TaskAction.undo: command = "undo_task"; break;
+				case TaskAction.undo, TaskAction.file_revert: command = "undo_task"; break;
 				case TaskAction.edit_message: command = "edit_message"; break;
 				case TaskAction.edit_raw_event: command = "edit_raw_event"; break;
 				default: assert(0);
@@ -1361,13 +1366,13 @@ class App
 		}, (string) => ready(RawSourceLookupResult(RawSourceLookupStatus.historyLoadFailed, null)));
 	}
 
-	package(cydo.server) TaskActionDecision admitTaskAction(int tid, TaskAction action)
-		{ return taskSessionRunner.admitTask(tasks[tid]).decide(action); }
+	package(cydo.server) TaskActionDecision admitTaskAction(int tid, TaskAction action, OwnHistoryLease own = OwnHistoryLease.none)
+		{ return userAdmission(tasks[tid], own).decide(action); }
 
 	package(cydo.server) void reportTaskRefusal(MutationReplySocket reply, int tid,
 		const ref TaskActionDecision decision, string command)
 	{
-		reply.sendError(tid, taskRefusalReason(decision, command));
+		reply.sendError(tid, refusalText(decision.refusal.get, decision.action, tasks[tid].resource.isVirtual));
 		recordUnavailableAgentRefusal(tid, decision, command);
 	}
 
@@ -1424,49 +1429,45 @@ class App
 		}
 		version (unittest) Nullable!TaskActionDecision gateDecision;
 		auto task = json.tid in tasks;
-		if (task !is null && (json.type == WsRequestType.close_stdin
-			|| (json.type == WsRequestType.kill && !json.scope_.isNull && json.scope_.get == KillScope.task)))
-			outbox.stopRequested(json.tid);
-		const paused = task !is null && effectivelyPaused(*task);
-		if (paused && json.type != WsRequestType.seal_draft && json.type != WsRequestType.locate_question_event
-			&& !(json.type == WsRequestType.close_stdin && (task.hasPendingWait || task.status == TaskStatus.sleeping))
-			&& rejectPausedTaskRequest(ws, json, commandAction(json.type),
-				(socket, request, reason) => clientHub.finishTaskWrite(socket, request, reason),
-				&clientHub.reply))
-			return;
 		if (task !is null && json.type == WsRequestType.kill)
 		{
+			// Kill cancels a queued seal even before there is a process to kill.
+			if (json.scope_.get == KillScope.task) outbox.stopRequested(json.tid);
 			string killScope;
 			if (!json.scope_.isNull && json.scope_.get == KillScope.task
-				&& !taskSessionRunner.taskCanKill(json.tid, killScope, currentTaskCapabilities(*task).stop))
+				&& !taskSessionRunner.taskCanKill(json.tid, killScope, userAdmission(*task).killDecision()))
 			{
-				auto decision = TaskActionDecision(TaskAction.stop, Nullable!TaskRefusal(
-					task.status == TaskStatus.importable
-						? TaskRefusal(TaskRefusal.Kind.importable, "Import this session before using task commands")
-						: TaskRefusal(TaskRefusal.Kind.unsupported)));
-				return reportTaskRefusal(MutationReplySocket((Data data) => clientHub.reply(ws, data)),
-					json.tid, decision, json.type);
+				auto reason = task.status == TaskStatus.importable
+					? "Import this session before using task commands" : "This task does not support kill";
+				return clientHub.reply(ws, Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
 			}
 		}
 		else if (task !is null && json.type != WsRequestType.request_history && json.type != WsRequestType.locate_question_event
-			&& json.type != WsRequestType.recall_outbox_item && json.type != WsRequestType.unsubscribe_history && !DiskInspectionRequests.handles(json.type))
+			&& json.type != WsRequestType.recall_outbox_item && json.type != WsRequestType.unsubscribe_history && json.type != WsRequestType.request_disk_usage)
 		{
-			auto action = commandAction(json.type);
+			auto action = commandAction(json.type, json.revert_conversation, json.revert_files);
 			if (!action.isNull)
 			{
-				auto decision = admitTaskAction(json.tid, action.get);
+				auto admission = userAdmission(*task);
+				auto decision = admission.decide(action.get);
+				if (action.get == TaskAction.undo && decision.admitted && json.revert_files && !decision.fileRevert)
+					decision = admission.decide(TaskAction.file_revert);
 				version (unittest) gateDecision = decision;
-				if (json.type == WsRequestType.seal_draft)
+				if (!decision.admitted)
 				{
-					if (auto reason = sealRefusal(*task, paused, decision))
-						return clientHub.finishTaskWrite(ws, json, reason);
-				}
-				else if (!decision.admitted)
-				{
+					const refusal = decision.refusal.get;
+					auto reason = refusalText(refusal, decision.action, task.resource.isVirtual);
+					if (json.type == WsRequestType.resume && refusal.kind == TaskRefusal.Kind.retryableLaunch)
+						historyPipeline.appendTaskDiagnostic(json.tid, "Failed to resume session", reason);
 					if (json.type == WsRequestType.unsend_message)
-						return clientHub.reply(ws, SessionSteering.unsendError(json.tid, json.correlation_id, taskRefusalReason(decision, json.type)));
-					if (json.correlation_id.length && (correlatedWrite || hasOptionalWriteResult(json.type)))
-						return finishCorrelatedTaskRefusal(ws, json, decision, (socket, request, reason) => clientHub.finishTaskWrite(socket, request, reason), &recordUnavailableAgentRefusal);
+						return clientHub.reply(ws, SessionSteering.unsendError(json.tid, json.correlation_id, reason));
+					if (json.type == WsRequestType.seal_draft
+						|| (json.correlation_id.length && (correlatedWrite || hasOptionalWriteResult(json.type))))
+					{
+						clientHub.finishTaskWrite(ws, json, reason);
+						recordUnavailableAgentRefusal(json.tid, decision, json.type);
+						return;
+					}
 					auto reply = json.type == WsRequestType.undo_task
 						? MutationReplySocket.forUndo((Data data) => clientHub.reply(ws, data), json)
 						: MutationReplySocket((Data data) => clientHub.reply(ws, data));
@@ -1483,7 +1484,8 @@ class App
 			if (interceptTaskCommand !is null
 				&& interceptTaskCommand(json.type, gateDecision))
 				return;
-
+		if (task !is null && json.type == WsRequestType.close_stdin)
+			outbox.stopRequested(json.tid);
 		final switch (json.type)
 		{
 			case WsRequestType.request_disk_usage, WsRequestType.request_disk_cleanup: return diskInspections.handle(ws, json);
@@ -1496,7 +1498,8 @@ class App
 					clientHub.reply(ws, Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
 				break;
 			case WsRequestType.check_condition_wait:
-				auto refusal = task is null ? "Task does not exist"
+				auto refusal = task is null ? "Task does not exist" : effectivelyPaused(*task)
+					? refusalText(TaskRefusal(TaskRefusal.Kind.paused, ownPause: task.paused), TaskAction.resume, task.resource.isVirtual)
 					: conditionWaits.checkNow(json.tid);
 				if (refusal !is null)
 					clientHub.reply(ws, Data(toJson(ErrorMessage("error", refusal, json.tid)).representation));
@@ -1510,7 +1513,12 @@ class App
 			case WsRequestType.unsend_message:    sessionSteering.unsendMessage(ws, json); break;
 			case WsRequestType.send_now:          sessionSteering.sendQueuedNow(ws, json); break;
 			case WsRequestType.background_tool_call: handleBackgroundToolCallMsg(ws, json); break;
-			case WsRequestType.compact_task:      sessionSteering.compactTask(ws, json); break;
+			case WsRequestType.compact_task:
+				if (task !is null && effectivelyPaused(*task))
+					clientHub.reply(ws, Data(toJson(ErrorMessage("error", "Task is paused", json.tid)).representation));
+				else
+					sessionSteering.compactTask(ws, json);
+				break;
 			case WsRequestType.close_stdin:       sessionSteering.closeStdin(json, ws); break;
 			case WsRequestType.kill:              sessionSteering.killTask(ws, json); break;
 			case WsRequestType.dismiss_attention: handleDismissAttention(json); break;
@@ -1635,7 +1643,7 @@ class App
 		return null;
 	}
 
-	private string taskTypeLoadRefusal(string projectPath)
+	package(cydo.server) string taskTypeLoadRefusal(string projectPath)
 	{
 		if (!taskTypeCatalog.hasTaskTypes(projectPath))
 			return "Task types for this project failed to load: " ~ taskTypeCatalog.loadError(projectPath);
@@ -1885,24 +1893,10 @@ class App
 		return plan;
 	}
 
-	/// Refusal text for a task whose native undo forbids delivery, or
-	/// null when delivery is allowed. Callers report it in their own idiom:
-	/// the entry guard sends it to task subscribers, while the delivery funnel
-	/// rejects the submission promise.
 	private string nativeUndoDeliveryRefusal(TaskData* td)
 	{
-		if (!td.nativeUndoBlocksDelivery)
-			return null;
-		final switch (td.nativeUndoState)
-		{
-			case NativeUndoState.idle:
-				assert(false, "idle native undo state cannot block delivery");
-			case NativeUndoState.backingUp:
-			case NativeUndoState.inFlight:
-				return "Native undo is in progress and this message was not sent";
-			case NativeUndoState.unverified:
-				return "The agent may already have changed or lost history; sends are blocked only in this running CyDo process and this message was not sent";
-		}
+		auto refusal = nativeUndoDeliveryBlock(td.nativeUndoState);
+		return refusal.isNull ? null : refusalText(refusal.get, TaskAction.send, td.resource.isVirtual);
 	}
 
 	private void removeUnobservedNativeSubmissionReservation(TaskData* td,
@@ -1922,18 +1916,13 @@ class App
 	private OutboxRefusal outboxRefusal(int tid)
 	{
 		auto task = &tasks[tid];
-		if (task.archived)
-			return OutboxRefusal("Task is archived");
-		if (effectivelyPaused(*task))
-			return OutboxRefusal("Task is paused");
-		if (taskSessionRunner.nativeHistorySourceOperationInProgress(tid))
-			return OutboxRefusal("Wait for the history operation before sending a message");
-		if (auto refusal = nativeUndoDeliveryRefusal(task))
-			return OutboxRefusal(refusal);
-		auto send = taskSessionRunner.admitTask(*task).decide(TaskAction.send);
+		auto refusal = sendGate(*task).outboxRefusal();
+		if (!refusal.isNull)
+			return OutboxRefusal(refusalText(refusal.get, TaskAction.send, task.resource.isVirtual), refusal.get);
+		auto send = taskSessionRunner.admitOutboxSend(*task);
 		if (!send.admitted)
-			return OutboxRefusal(taskRefusalReason(send, "message"), send.refusal.get);
-		return OutboxRefusal(task.resource.isVirtual ? null : taskTypeLoadRefusal(task.projectPath));
+			return OutboxRefusal(refusalText(send.refusal.get, TaskAction.send, task.resource.isVirtual), send.refusal.get);
+		return OutboxRefusal.init;
 	}
 
 	private bool reopensForUser(const TaskData* td)
@@ -1955,9 +1944,7 @@ class App
 		}
 
 		if (runStateFromOwnerHost(task.resource.kind))
-		{
 			taskSessionRunner.interruptResource(tid).then(() {}, &reportError).ignoreResult();
-		}
 		else if (task.resource.isVirtual)
 		{
 			assert(task.resource.kind == TaskResourceKind.claude_subagent);
@@ -1967,7 +1954,11 @@ class App
 			claude.stopSubagent(task.resource.id).then(() {}, &reportError).ignoreResult();
 		}
 		else
-			taskSessionRunner.interruptTask(tid);
+		{
+			auto session = taskSessionRunner.writableSession(tid);
+			assert(session !is null);
+			session.interrupt();
+		}
 	}
 
 	private void handleBackgroundToolCallMsg(Client ws, WsMessage json)
@@ -2034,7 +2025,7 @@ class App
 	package(cydo.server) void initializeDraftImageService()
 	{
 		draftImages = new DraftImageService(&persistence, (int tid) => tid in tasks,
-			(ref TaskData task) => currentTaskCapabilities(task).draft, &clientHub.broadcast);
+			(ref TaskData task) => userAdmission(task).decide(TaskAction.draft).admitted, &clientHub.broadcast);
 	}
 
 	private long draftImageSequence()
@@ -2093,11 +2084,11 @@ class App
 			clientHub.forgetTask(tid);
 			jsonlTracker.forgetClaudePromptVerdict(tid);
 			historyLineage.cancel(tid);
+			workflowTools.removeDeletedBatchChild(tid);
 			tasks.remove(tid);
 			if (sessionId.length > 0)
 				publishImportOwnershipChange(sessionId);
 		}
-		workflowTools.removeDeletedBatchChild(tid);
 	}
 
 	package(cydo.server) void publishTaskDeletion(int tid)
@@ -3151,11 +3142,9 @@ class App
 		auto rejectPromotion = (string message) {
 			clientHub.reply(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
 		};
-		if (tid < 0 || tid !in tasks)
-			return;
-		auto td = &tasks[tid];
-		if (td.status != "importable")
-			return;
+		auto td = tid in tasks;
+		if (tid < 0 || td is null) return;
+		assert(td.status == TaskStatus.importable);
 		ImportPreparation prepared;
 		if (auto refusal = importWorkspaceRefusal(*td, json.workspace, importOfferOwner(*td), prepared))
 		{
@@ -3296,27 +3285,29 @@ class App
 		return taskSessionRunner.sessionForTask(tid);
 	}
 
-	package(cydo.server) TaskCapabilities currentTaskCapabilities(ref TaskData task, Agent* resolved = null, Agent* runtime = null)
+	package(cydo.server) TaskCapabilities currentTaskCapabilities(ref TaskData task, Agent* resolved = null, Agent* runtime = null, bool* killAllowed = null)
 	{
-		auto admission = taskSessionRunner.admitTask(task);
-		if (resolved !is null)
-			*resolved = admission.displayAgent;
-		if (runtime !is null)
-			*runtime = admission.runtimeAgent;
+		auto admission = userAdmission(task);
+		if (resolved !is null) *resolved = admission.displayAgent;
+		if (runtime !is null) *runtime = admission.runtimeAgent;
+		if (killAllowed !is null) *killAllowed = admission.killDecision();
 		auto capabilities = admission.capabilities;
-		auto send = admission.decide(TaskAction.send);
-		const paused = effectivelyPaused(task);
-		capabilities.send = !sealRefusal(task, paused, send).length;
-		if (paused)
-		{
-			capabilities.actions_paused = true;
-			capabilities.file_revert = false;
-			import std.conv : to;
-			static foreach (action; PausedActions)
-				static if (action != TaskAction.send)
-					__traits(getMember, capabilities, action.to!string) = false;
-		}
+		capabilities.actions_paused = effectivelyPaused(task);
 		return capabilities;
+	}
+
+	private UserGate sendGate(ref TaskData task)
+	{
+		return UserGate(paused: effectivelyPaused(task), ownPause: task.paused,
+			archived: task.archived, archiving: task.archiving, nativeUndoState: task.nativeUndoState,
+			historySourceBusy: taskSessionRunner.nativeHistorySourceOperationInProgress(task.tid));
+	}
+
+	package(cydo.server) TaskAdmission userAdmission(ref TaskData task, OwnHistoryLease own = OwnHistoryLease.none)
+	{
+		auto gate = sendGate(task);
+		gate.archiveRunningRefusal = archiveManager.archiveRefusal(task.tid, task.archived);
+		return taskSessionRunner.admitTaskForUser(task, gate, own);
 	}
 
 	package(cydo.server) bool taskAlive(int tid)
@@ -3370,10 +3361,18 @@ class App
 				taskList.catalogChanged(tid);
 	}
 
+	override void taskChanged(int tid)
+	{
+		archiveManager.taskChanged(tid);
+		taskList.catalogChanged(tid);
+	}
+
 	package(cydo.server) void seedCatalog()
 	{
+		foreach (tid; tasks.keys)
+			archiveManager.taskChanged(tid);
 		taskList.seed(clientHub);
-		tasks.bindObserver(taskList.publisher);
+		tasks.bindObserver(this);
 	}
 
 	package(cydo.server) void schedulePauseAvailability(int tid)

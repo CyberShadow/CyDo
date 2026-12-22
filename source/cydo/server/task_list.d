@@ -86,7 +86,7 @@ struct TaskListHost
 	int[] delegate(int tid) dependents;
 	void delegate(int tid) prepareTask;
 	string delegate(const TaskData* td) tryEffectiveCwd;
-	TaskCapabilities delegate(ref TaskData td, Agent* resolved, Agent* runtime) capabilities;
+	TaskCapabilities delegate(ref TaskData td, Agent* resolved, Agent* runtime, bool* killAllowed) capabilities;
 	string delegate(int tid) usageAgent;
 	string delegate(int tid) usageModel;
 	long delegate() draftImageSequence;
@@ -330,7 +330,7 @@ final class TaskList
 
 	string encodeTaskCreated(TaskCreatedMessage message)
 	{
-		message.capabilities = host.capabilities(*host.getTask(message.tid), null, null);
+		message.capabilities = host.capabilities(*host.getTask(message.tid), null, null, null);
 		return toJson(message);
 	}
 
@@ -345,8 +345,9 @@ final class TaskList
 		auto session = host.sessionForTask(td.tid, &liveModel);
 		string killScope;
 		Agent agent;
-		auto caps = host.capabilities(td, &agent, null);
-		auto canKill = host.taskCanKill(td.tid, killScope, caps.stop);
+		bool killAllowed = true;
+		auto caps = host.capabilities(td, &agent, null, &killAllowed);
+		auto canKill = host.taskCanKill(td.tid, killScope, killAllowed);
 		const alive = session !is null && session.alive;
 		return buildCatalogRow(td, 0, alive, host.tryEffectiveCwd(&td),
 			availability.browseOnly, caps, canKill, host.usageAgent(td.tid), host.usageModel(td.tid),
@@ -357,9 +358,10 @@ final class TaskList
 	private TaskDetails currentTaskDetails(ref TaskData td, TaskLaunchAvailability availability)
 	{
 		Agent runtimeAgent;
-		auto caps = host.capabilities(td, null, &runtimeAgent);
+		bool killAllowed = true;
+		host.capabilities(td, null, &runtimeAgent, &killAllowed);
 		string killScope;
-		host.taskCanKill(td.tid, killScope, caps.stop);
+		host.taskCanKill(td.tid, killScope, killAllowed);
 		auto session = host.sessionForTask(td.tid, null);
 		return buildTaskDetails(td,
 			availability.importDestinations, availability.importUnavailableReason,
@@ -432,7 +434,7 @@ version (unittest) private final class TaskListFixture
 			pauseUnavailable: (const TaskData*) => cast(string) null,
 			imageInputUnavailable: (ref TaskData task, AgentSession) => imageRefusals.get(task.tid, null),
 			tryEffectiveCwd: (const TaskData* task) => task.projectPath,
-			capabilities: (ref TaskData task, Agent*, Agent*) =>
+			capabilities: (ref TaskData task, Agent*, Agent*, bool*) =>
 				capabilities.get(task.tid, TaskCapabilities.init),
 			usageAgent: (int) => cast(string) null,
 			usageModel: (int) => cast(string) null,

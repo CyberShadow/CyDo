@@ -2359,6 +2359,9 @@ TaskArchiveState taskArchiveState(bool archived, bool virtualResource, bool ance
 	return TaskArchiveState(ancestorArchived || archived,
 		ancestorArchived || (archived && !virtualResource));
 }
+enum HistoryLeaseKind { mutation, preview }
+enum OwnHistoryLease { none, mutation, preview }
+
 enum NativeUndoState { idle, backingUp, inFlight, unverified }
 
 struct ConditionWaitSpec
@@ -3445,24 +3448,24 @@ struct TaskData
 	private bool paused_;
 	@property bool paused() const pure { return paused_; }
 	@property void paused(bool value) { paused_ = value; catalogChanged(); }
-	// Driver-served fork/undo requests admitted and not yet answered; Pause is refused while non-zero.
-	private uint historyOperations_;
-	@property uint historyOperations() const { return historyOperations_; }
+	private uint[HistoryLeaseKind.max + 1] historyLeases_;
+	@property uint historyMutations() const { return historyLeases_[HistoryLeaseKind.mutation]; }
+	@property uint historyOperations() const { return historyMutations + historyLeases_[HistoryLeaseKind.preview]; }
 
-	void acquireHistoryOperation(void delegate(int) changed)
+	void acquireHistoryOperation(HistoryLeaseKind kind, void delegate(int) changed)
 	{
 		assert(!paused);
-		if (++historyOperations_ == 1)
+		if (++historyLeases_[kind] == 1)
 		{
 			catalogChanged();
 			changed(tid);
 		}
 	}
 
-	void releaseHistoryOperation(void delegate(int) changed)
+	void releaseHistoryOperation(HistoryLeaseKind kind, void delegate(int) changed)
 	{
-		assert(historyOperations_ > 0);
-		if (--historyOperations_ == 0)
+		assert(historyLeases_[kind] > 0);
+		if (--historyLeases_[kind] == 0)
 		{
 			catalogChanged();
 			changed(tid);

@@ -18,8 +18,8 @@ version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, rep
 import core.lifetime : move;
 import core.time : MonoTime, seconds;
 import std.conv : to;
-import std.algorithm : any, sort, uniq;
-import std.array : appender, join;
+import std.algorithm : filter, any, sort, uniq;
+import std.array : appender, array, join;
 import std.exception : collectException, enforce;
 import std.file : FileException, exists, isFile, thisExePath;
 import std.format : format;
@@ -33,7 +33,7 @@ import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
 import ae.sys.timing : setInterval, TimerTask;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, OwnedJSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve, reject;
 import std.typecons : Nullable;
 import ae.utils.promise.concurrency : threadAsync;
@@ -97,6 +97,7 @@ version (unittest) import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
+import cydo.server.session_steering : commandAction, refusalText;
 import cydo.agent.contract : ActionState, ActionSupport, HistoryTarget, Agent, ResourceLiveState;
 import cydo.protocol : CydoMeta, KillScope;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, DraftUpdatedMessage, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, WsMessage, WsRequestType;
@@ -114,7 +115,7 @@ import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalize
 import cydo.agent.drivers.codex : CodexAgent, CodexSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, agentLimitsConfigured;
 import cydo.runtime.config.paths : configPath;
-import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, draftHash, logDraftWrite, openDatabase;
+import cydo.domain.storage.persistence : Durability, LoadedHistory, OutboxItem, Persistence, draftHash, logDraftWrite, openDatabase;
 import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
@@ -336,7 +337,8 @@ unittest
 						~ `"turn":{"id":"internal","status":"completed"}}}`);
 					assert(session.openNativeTurn(openTurn) && openTurn is null);
 					assert(preview().scope_ == running.scope_);
-					app.handleUndoTaskMsg(fixture.socket.client, completedUndo);
+					assert(!app.userAdmission(app.tasks[tid]).capabilities.undo);
+					app.handleWsMessage(fixture.socket.client, toJson(completedUndo));
 				});
 			});
 			drainNextTicksAndDueTimers();
@@ -1601,17 +1603,16 @@ unittest
 			task.beginConfirmedNativeUndo((int) {});
 		else
 			task.archiving = true;
-		auto message = testSealDraft(fixture.app, fixture.tid, "blocked message",
-			"00000000-0000-4000-8000-000000000056");
+		enum text = "blocked message";
+		task.draft = text;
+		auto image = fixture.uploadTestDraftPng(fixture.tid, "00000000-0000-4000-8000-000000000201");
+		auto message = testSealDraft(fixture.app, fixture.tid, text,
+			"00000000-0000-4000-8000-000000000056", [image.id]);
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(message));
 		drainNextTicks();
-		if (undo)
-		{
-			auto returns = testOutboxReturns(fixture.socket.sent);
-			assert(returns.length == 1 && returns[0].reason.canFind("in progress"));
-		}
-		else
-			assertTaskWriteResult(fixture.socket.sent[$ - 1], message, "archived");
+		assertTaskWriteResult(fixture.socket.sent[$ - 1], message,
+			undo ? "Native undo is in progress" : "Task is being archived");
+		assert(task.outbox.length == 0 && task.draft == text && task.draftImages == [image]);
 		assert(fixture.session.sendCalls == 0);
 	}
 }
@@ -2562,7 +2563,7 @@ unittest
 	fixture.app.handleWsMessage(fixture.socket.client, toJson(message));
 
 	assert(fixture.session.sendCalls == 0 && fixture.socket.sent.length == 1);
-	assertTaskWriteResult(fixture.socket.sent[0], message, "archived");
+	assertTaskWriteResult(fixture.socket.sent[0], message, "Task is being archived");
 	assert(bystander.sent.length == 0);
 }
 
@@ -2574,22 +2575,25 @@ unittest
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
-	app.tasks[tid].status = TaskStatus.active;
+	auto task = &app.tasks[tid];
+	task.status = TaskStatus.active;
+	task.agentName = "claude";
+	(cast(GatedSubmissionRunner) app.taskSessionRunner).binding.agent =
+		app.runtimeState.registeredAgent("claude");
 	fixture.session.frozenForTest = true;
-	app.tasks[tid].paused = true;
+	task.paused = true;
 	app.taskList.publisher.flush();
-	auto caps = app.currentTaskCapabilities(app.tasks[tid]);
-	assert(caps.actions_paused && !caps.send && !caps.stop && !caps.interrupt && !caps.resume
-		&& !caps.fork && !caps.undo && !caps.edit_message && !caps.edit_raw_event
-		&& !caps.unsend && !caps.send_now && !caps.background_tool_call && !caps.approve_retry);
-	enum reason = "Task is paused";
+	auto admission = app.userAdmission(*task);
 	enum nonce = "00000000-0000-4000-8000-000000000022";
 
 	foreach (type; ["seal_draft", "resume", "interrupt", "close_stdin", "unsend_message", "send_now",
-		"background_tool_call", "compact_task", "undo_task", "fork_task", "edit_message", "edit_raw_event",
+		"background_tool_call", "undo_task", "fork_task", "edit_message", "edit_raw_event",
 		"set_archived", "set_task_overrides", "approve_retry"])
 	{
-		auto request = WsMessage(type: to!WsRequestType(type), tid: tid, correlation_id: nonce, item_id: nonce);
+		auto action = commandAction(to!WsRequestType(type)).get;
+		auto reason = refusalText(admission.decide(action).refusal.get, action, false);
+		assert(reason == "Task is paused", type);
+		auto request = WsMessage(type: to!WsRequestType(type), tid: tid, correlation_id: nonce, item_id: nonce, content: type == "set_archived" ? JSONFragment(toJson("true")) : JSONFragment.init);
 		if (type == "seal_draft")
 			request = testSealDraft(app, tid, "paused prompt", nonce);
 		if (type == "set_archived")
@@ -2600,10 +2604,7 @@ unittest
 		auto reply = fixture.socket.sent[before];
 		switch (type)
 		{
-			case "seal_draft":
-				assertTaskWriteResult(reply, request, "paused");
-				break;
-			case "resume", "send_now", "set_task_overrides":
+			case "seal_draft", "resume", "send_now", "set_task_overrides":
 				assertTaskWriteResult(reply, request, reason);
 				break;
 			default:
@@ -2611,9 +2612,16 @@ unittest
 				assert(error.type == "error" && error.tid == tid && error.message == reason, reply);
 				if (type == "undo_task")
 					assert(error.operation == "undo" && error.correlation_id == nonce, reply);
+				else if (type == "unsend_message")
+					assert(error.operation == "unsend_message" && error.correlation_id == nonce, reply);
 				break;
 		}
 	}
+	auto before = fixture.socket.sent.length;
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.compact_task, tid: tid)));
+	assert(fixture.socket.sent.length == before + 1);
+	auto compact = jsonParse!ErrorMessage(fixture.socket.sent[before]);
+	assert(compact.type == "error" && compact.tid == tid && compact.message == "Task is paused");
 	assert(fixture.session.sendCalls == 0 && app.tasks[tid].sending.isNull);
 }
 
@@ -2655,7 +2663,8 @@ unittest
 	assert(fixture.socket.sent.length == beforeMissingRevision);
 	assert(!task.outbox.length && task.draftRev == request.base_rev.get);
 
-	foreach (state; ["paused", "archived", "archiving"])
+	foreach (state, expected; ["paused": "Task is paused", "archived": "Task is archived",
+		"archiving": "Task is being archived"])
 	{
 		fixture.session.frozenForTest = state == "paused";
 		task.paused = state == "paused";
@@ -2663,16 +2672,993 @@ unittest
 		task.archiving = state == "archiving";
 		auto capabilities = app.currentTaskCapabilities(*task);
 		assert(capabilities.draft && !capabilities.send, state);
+		auto send = app.userAdmission(*task).decide(TaskAction.send);
+		auto reason = refusalText(send.refusal.get, TaskAction.send, false);
+		assert(reason == expected, state);
 		app.taskList.publisher.flush();
 		auto before = fixture.socket.sent.length;
 		app.handleWsMessage(fixture.socket.client, toJson(request));
 		assert(fixture.socket.sent.length == before + 1, state);
-		assertTaskWriteResult(fixture.socket.sent[before], request, task.paused ? "paused" : "archived");
+		assertTaskWriteResult(fixture.socket.sent[before], request, reason);
 		assert(!task.outbox.length && task.draftRev == request.base_rev.get, state);
 	}
 }
 
-@("Virtual tasks refuse Pause and inherit the owner's request guard")
+@("Every browser task command matches its published refusal in every gate state")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.conv : text;
+	import cydo.workflow.sessions.disk_usage : DiskEvaluation;
+	import std.file : readText, write;
+	import std.traits : EnumMembers;
+	import cydo.domain.tasks.model : ArchiveState, HistoryLeaseKind, OwnHistoryLease, PendingPermission, TurnPurpose;
+	import cydo.agent.drivers.codex.history : CodexHistoryMode;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.protocol : AgentDialogMessage, AgentDialogResponseRequest, AgentDialogResult, TaskMcpStatusMessage,
+		UndoPreviewMessage, UndoResultMessage;
+	import cydo.agent.drivers.pi.session : FakePi;
+	import cydo.server.session_steering : refusalText;
+	import cydo.server.session_mcp : SessionMcp, SessionMcpHost;
+	import cydo.workflow.workspace.archive_manager : ArchiveExecutionPlan;
+	import cydo.workflow.history.jsonl_store : HistoryForkDestination, HistorySnapshot, HistorySnapshotBoundary;
+	import cydo.workflow.sessions.task_runner : CodexForkSourceOperation, Gate, GitMetadataSource;
+
+	enum Extra { baseline, preview, inputClosed, inputClosedLaunchRefusal, stopped }
+
+	alias A = TaskAction;
+	enum launchRefusal = "Resume launch workspace is unavailable";
+	enum writableActions = [A.interrupt, A.unsend, A.send_now, A.background_tool_call,
+		A.mcp_status, A.mcp_reconnect, A.mcp_toggle, A.approve_retry];
+	enum edits = [A.edit_message, A.edit_raw_event];
+	enum launchActions = [A.send, A.resume, A.disk_cleanup];
+
+	bool expectsRefusal(TaskAction action, Nullable!Gate gate, Extra extra)
+	{
+		if (action == A.promote)
+			return true; // Claude does not support importing sessions.
+		if (extra == Extra.inputClosedLaunchRefusal)
+			return launchActions.canFind(action);
+		// A preview holds an archive resource. Closed input still has a mapped owner.
+		if (extra == Extra.preview)
+			return action == A.archive;
+		if (extra == Extra.inputClosed || extra == Extra.stopped)
+			return writableActions.canFind(action)
+				|| extra == Extra.inputClosed && (action == A.archive || edits.canFind(action));
+		if (gate.isNull)
+			return false;
+		final switch (gate.get)
+		{
+		case Gate.paused:
+			return (writableActions ~ edits ~ launchActions ~
+				[A.stop, A.fork, A.undo, A.file_revert, A.archive, A.overrides]).canFind(action);
+		case Gate.sleeping:
+			return (writableActions ~ edits ~ [A.resume, A.undo, A.file_revert, A.disk_cleanup, A.archive]).canFind(action);
+		case Gate.archived:
+			return (writableActions ~ launchActions).canFind(action);
+		case Gate.archiving:
+			return (writableActions ~ launchActions ~ [A.archive]).canFind(action);
+		case Gate.archiveRunningWork:
+			return action == A.archive;
+		case Gate.historySourceBusy:
+			return launchActions.canFind(action);
+		case Gate.firstSubmission:
+			return (writableActions ~ [A.resume, A.disk_cleanup]).canFind(action);
+		case Gate.launchPrerequisites:
+			// This fixture also makes the history child destination unavailable.
+			return (writableActions ~ launchActions ~ [A.fork, A.undo, A.file_revert]).canFind(action);
+		case Gate.resumeSessionId:
+			return (writableActions ~ edits ~ [A.resume, A.fork, A.undo, A.file_revert]).canFind(action);
+		case Gate.agentSessionId:
+			return (edits ~ [A.fork, A.undo, A.file_revert]).canFind(action);
+		case Gate.nativeUndoBusy:
+			// A backup is also a native history delivery barrier.
+			return [A.undo, A.file_revert, A.send, A.approve_retry, A.disk_cleanup].canFind(action);
+		case Gate.nativeUndoPending:
+			return (edits ~ [A.fork, A.undo, A.file_revert, A.send, A.approve_retry, A.disk_cleanup,
+				A.unsend, A.send_now, A.mcp_reconnect, A.mcp_toggle, A.archive]).canFind(action);
+		case Gate.nativeUndoDelivery:
+			return [A.send, A.approve_retry, A.disk_cleanup].canFind(action);
+		case Gate.historyLease:
+			return (edits ~ [A.undo, A.file_revert, A.archive]).canFind(action);
+		case Gate.liveHistoryOwner:
+			return edits.canFind(action) || action == A.archive;
+		case Gate.startingDraft:
+			// The draft has no saved history and its first submission owns the process.
+			return (edits ~ [A.resume, A.disk_cleanup, A.configure, A.overrides,
+				A.fork, A.undo, A.file_revert, A.archive]).canFind(action);
+		case Gate.writableSession:
+		case Gate.stopEnding:
+			// The held End also owns the process queue and blocks disk cleanup.
+			return (writableActions ~ edits ~ [A.stop, A.disk_cleanup]).canFind(action);
+		case Gate.diskCleanupBusy:
+		case Gate.cleanupTreeKilled:
+			return action == A.disk_cleanup;
+		}
+	}
+	struct Outcome
+	{
+		bool refused;
+		string[] replies;
+		string[] effects;
+	}
+
+	Outcome run(WsRequestType command, TaskAction action, Nullable!Gate gate, Extra extra, bool applyHistory = false)
+	{
+		auto context = text(gate.isNull ? extra.to!string : gate.get.to!string, " / ", action == A.file_revert ? "files-only " : "", command);
+		auto scratch = TestDir("admission");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		fixture.configureInitialSubmission(scratch.path);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		enum nonce = "00000000-0000-4000-8000-000000000022";
+		task.agentName = "claude";
+		task.agentSessionId = "matrix-history";
+		task.status = gate == Gate.paused ? TaskStatus.alive : TaskStatus.completed;
+		const closingInput = extra == Extra.inputClosed || extra == Extra.inputClosedLaunchRefusal;
+		const archiving = gate == Gate.archiving;
+		const startingDraft = gate == Gate.startingDraft;
+		auto session = new AdmissionRecordingClaudeSession;
+		session.acceptSubmission = action == TaskAction.disk_cleanup && !startingDraft;
+		auto definitions = buildPath(scratch.path, "task-types.yaml");
+		write(definitions, "task_types:\n  test: {read_only: true}\n");
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
+			definitions, (string name) => [name]);
+		app.taskTypeCatalog.reloadGlobal();
+		string launchFailure;
+		string[] effects;
+		FakePi dialog;
+		if (command == WsRequestType.agent_dialog_response ||
+			command == WsRequestType.permission_prompt_cancel_timeout)
+		{
+			app.workflowTools = makeAppDispatchTestBackend(app, WorkflowToolsHost(
+				getTask: &app.lookupTask,
+				sendAgentDialog: (AgentDialogMessage) {},
+				sendPermissionPrompt: (int, const PendingPermission) {},
+				clearPermissionPrompt: (int) {},
+				permissionSettings: (const TaskData*) => PermissionSettings("ask", false, 60.seconds),
+				persistNeedsAttention: &app.persistence.setNeedsAttention,
+				notifyPermissionPromptTimeoutCancelled: (int id, string toolUseId) {
+					assert(id == tid && toolUseId == "matrix-tool", context);
+					effects ~= "permission timeout cancelled";
+				},
+			));
+			if (command == WsRequestType.agent_dialog_response)
+			{
+				dialog = new FakePi;
+				dialog.finishStartup();
+				app.workflowTools.attachExtensionDialogs(tid, dialog.session);
+				dialog.event(`{"type":"extension_ui_request","method":"confirm","id":"matrix-dialog","title":"Confirm"}`);
+			}
+			else
+				app.workflowTools.decideToolPermission(tid,
+					PermissionPrompt("matrix-tool", "Bash", OwnedJSONFragment(`{"command":"true"}`)),
+					PermissionEscalation.policyAsk).ignoreResult();
+		}
+		scope (exit)
+			if (command == WsRequestType.permission_prompt_cancel_timeout)
+				app.workflowTools.failPendingPermissionPromptOnExit(tid);
+		if (command == WsRequestType.dismiss_attention)
+		{
+			task.needsAttention = true;
+			task.notificationBody = "Pending attention";
+		}
+		if (command == WsRequestType.remove_draft_images)
+			fixture.uploadTestDraftPng(tid, nonce);
+		auto runner = new GatedSubmissionRunner(app, session, false, TaskSessionRunnerHost(
+			taskCreationRefusal: (const TaskData*) => launchFailure,
+			transitionTaskFrom: &app.transitionTask,
+			recordChildTerminal: &app.workflowTools.recordChildTerminal,
+			appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
+			permissionSettings: (const TaskData*) => PermissionSettings.init,
+			catalogChanged: &app.taskChanged,
+			pauseAvailabilityChanged: &app.taskList.catalogChanged,
+			broadcastHistoryOperations: (int) {},
+			persistResultText: &app.persistence.setResultText,
+			persistTaskPaused: &app.persistence.setTaskPaused,
+			pauseUnavailableReason: () => cast(string) null,
+			taskDir: (const TaskData*) => scratch.path,
+			resolveSharedTmpPath: (int) => buildPath(scratch.path, "shared-tmp"),
+			openToolCalls: &app.openToolCalls,
+		));
+		app.taskSessionRunner = runner;
+		installDiskInspectionFixture(app);
+		app.diskInspections.setScanForTest((int id) {
+			assert(id == tid);
+			effects ~= "disk scan";
+			return resolve(DiskEvaluation.init);
+		});
+		__traits(getMember, app, "sessionMcp") = new SessionMcp(SessionMcpHost(
+			&app.lookupTask, &runner.writableSession, &runner.sessionForTask, &runner.sessionEnding,
+			(int id, Data frame) { app.clientHub.sendToSubscribed(id, frame); },
+			(ws, request, error) { app.clientHub.finishTaskWrite(ws, request, error, asynchronous: true); },
+		));
+		runner.binding.agent = app.runtimeState.registeredAgent("claude");
+		runner.binding.profile = NativeHistoryProfile(AgentDriver.claude, scratch.path, true);
+		app.runtimeState.testConfig.agents["claude"].sandbox.env[
+			runner.binding.agent.nativeHistoryRule.profileEnvName] = scratch.path;
+		void mapSession(AgentSession mapped)
+		{
+			runner.binding.session = mapped;
+			runner.mapTestSession(tid, mapped, runner.binding.agent, runner.binding.profile);
+		}
+		mapSession(session);
+		runner.onLaunch = (int) {
+			session.closed = false;
+			mapSession(session);
+			effects ~= "launch";
+		};
+
+		auto historyPath = buildPath(scratch.path, "history.jsonl");
+		enum first = "00000000-0000-4000-8000-000000000001";
+		enum second = "00000000-0000-4000-8000-000000000002";
+		enum firstRow = `{"type":"user","uuid":"` ~ first
+			~ `","parentUuid":null,"message":{"role":"user","content":"first prompt"}}` ~ "\n";
+		enum secondRow = `{"type":"user","uuid":"` ~ second
+			~ `","parentUuid":"` ~ first ~ `","message":{"role":"user","content":"second prompt"}}` ~ "\n";
+		enum transcript = firstRow ~ secondRow;
+		auto forkPath = buildPath(scratch.path, "fork.jsonl");
+		write(historyPath, applyHistory ? transcript : "");
+		auto access = HistoryAccess(runner.binding.agent, runner.binding.profile, task.agentSessionId, historyPath);
+		fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(access));
+		app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(
+			getTask: &app.lookupTask,
+			historySourceAgent: (const TaskData* source) => app.taskAgent(source, true),
+			putTask: (int id, TaskData child) { app.tasks[id] = move(child); },
+			persistence: () => &app.persistence,
+			makeProcessQueueSF: &runner.makeProcessQueueSF,
+			prepareHistoryForkDestination: (int, const ref HistoryAccess,
+				const ref HistoryOperationLaunchContext) => HistoryForkDestination("matrix-fork", forkPath),
+			broadcastTaskCreated: (TaskCreatedMessage created) { app.clientHub.broadcast(toJson(created)); },
+			broadcastFocusHint: (int, int) {},
+			beginHistoryOperation: &runner.beginHistoryOperation,
+			holdTaskDead: (int id, Promise!void delegate() granted, EndMode mode) =>
+				runner.requestDead(id, granted, mode),
+			invalidateJsonlLineage: (int) {},
+			emitTaskReload: (int, TaskReloadReason, string) {},
+			wakeSession: (id, wake) => runner.wakeSession(id, wake),
+			transitionTaskFrom: &app.taskLifecycle.transitionTask,
+			historyOwner: &runner.historyOwner,
+			ensureHistoryLoaded: (int id) {
+				auto history = &app.tasks[id].history();
+				history.reset(watermarkFromPath(access.path));
+				history.load((ulong) => LoadedHistory.init);
+			},
+			resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+			readHistorySnapshot: (int id, HistoryAccess source) => applyHistory
+				? app.historyPipeline.readHistorySnapshot(id, source) : HistorySnapshot.init,
+			whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { ready(); },
+			nativeSessionState: (int) => NativeSessionState.dead,
+			sessionForTask: &runner.sessionForTask,
+			writableSession: &runner.writableSession,
+			admitTaskAction: (int id, TaskAction requested, OwnHistoryLease own) =>
+				app.admitTaskAction(id, requested, own),
+			reportTaskRefusal: (MutationReplySocket reply, int id, const ref TaskActionDecision decision) {
+				app.reportTaskRefusal(reply, id, decision, command);
+			},
+			captureHistoryOperationLaunch: (int, const ref HistoryAccess,
+				ref HistoryOperationLaunchContext, bool, GitMetadataSource) {
+				effects ~= "history launch";
+				throw new Exception("Stop after history launch capture");
+			},
+		));
+
+		int childTid;
+		if (!gate.isNull && gate.get == Gate.archiveRunningWork)
+		{
+			childTid = app.persistence.createTask();
+			app.tasks[childTid] = TaskData(childTid, "local", task.projectPath);
+			app.tasks[childTid].parentTid = tid;
+			app.tasks[childTid].status = TaskStatus.completed;
+			task = &app.tasks[tid];
+		}
+		auto archiveCompletion = new Promise!ArchiveState;
+		bool unarchivePlanStarted;
+		app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+			sharedTmpBase: scratch.path,
+			tryGetTask: &app.tryGetArchiveTask,
+			snapshotTasks: &app.snapshotArchiveTasks,
+			runningWorkChanged: &app.taskList.catalogChanged,
+			tryTaskDir: (int id, string workspace, string projectPath) => cast(string) null,
+			updateTaskState: &app.updateArchiveTaskState,
+			persistArchived: &app.persistence.setArchived,
+			sendAsyncError: &app.sendAsyncArchiveError,
+			markArchiveQueued: &app.markArchiveQueued,
+			pendingBatchParent: (int) => 0,
+		), new TreeTurns, (ArchiveExecutionPlan plan) {
+			if (plan.goal == ArchiveState.Archived)
+				return resolve(plan.goal);
+			unarchivePlanStarted = true;
+			return archiveCompletion;
+		});
+		scope (exit)
+			if (unarchivePlanStarted)
+			{
+				archiveCompletion.fulfill(ArchiveState.Unarchived);
+				drainNextTicksAndDueTimers();
+			}
+		void delegate() release = () {};
+		scope (exit) release();
+		void unmapSession()
+		{
+			runner.binding.session = null;
+			runner.unmapTestSession(tid);
+		}
+		void stopMapping()
+		{
+			if (runner.binding.session !is null)
+				unmapSession();
+			task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead));
+		}
+		Promise!ProcessState heldExit;
+		void endWithTurnInFlight()
+		{
+			heldExit = new Promise!ProcessState;
+			auto transition = runner.makeProcessQueueSF(tid);
+			task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
+				return state == ProcessState.Dead ? heldExit : transition(state);
+			}, ProcessState.Alive));
+			task.acceptTurn(runner.claimTurn(tid, TurnPurpose.mainWork));
+			auto end = toJson(WsMessage(type: WsRequestType.close_stdin, tid: tid));
+			assert(app.admitTaskAction(tid, TaskAction.stop).admitted, context);
+			app.handleWsMessage(fixture.socket.client, end);
+			assert(task.turns.endRequested && !task.sessionEndPending, context);
+			assert(app.admitTaskAction(tid, TaskAction.stop).admitted, context);
+			app.handleWsMessage(fixture.socket.client, end);
+			assert(task.sessionEndPending && !session.inputClosed, context);
+			assert(!app.admitTaskAction(tid, TaskAction.stop).admitted, context);
+			assert(app.userAdmission(*task).killDecision(), context);
+		}
+
+		// An idle mapped process still owns its history and prevents archive.
+		// Exercise the admitted edit and archive handlers with an unmapped owner.
+		if (!closingInput
+			&& (action == TaskAction.archive || ((action == TaskAction.edit_message || action == TaskAction.edit_raw_event)
+				&& (gate.isNull || gate.get != Gate.liveHistoryOwner && gate.get != Gate.writableSession
+					&& gate.get != Gate.startingDraft && gate.get != Gate.stopEnding))))
+			stopMapping();
+
+		if (gate == Gate.liveHistoryOwner)
+		{
+			if (runner.binding.session !is null)
+				unmapSession();
+			task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
+			assert(runner.historyOwner(tid) == HistoryOwner.none, context);
+		}
+		if (command == WsRequestType.delete_task && gate.isNull && !closingInput)
+		{
+			stopMapping();
+			task.firstSubmissionAccepted = false;
+			task.agentSessionId = null;
+			task.status = TaskStatus.pending;
+		}
+		if (gate == Gate.archived || archiving || startingDraft || extra == Extra.stopped)
+			stopMapping();
+		if (startingDraft)
+		{
+			task.firstSubmissionAccepted = false;
+			task.agentSessionId = null;
+			task.status = TaskStatus.pending;
+		}
+		if (extra == Extra.inputClosed)
+			task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead));
+		if (extra == Extra.inputClosedLaunchRefusal)
+			launchFailure = launchRefusal;
+
+		string publishedReason(string[] frames)
+		{
+			auto decision = app.userAdmission(*task, OwnHistoryLease.none).decide(action);
+			foreach_reverse (frame; frames)
+			{
+				if (!jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
+					continue;
+				auto update = jsonParse!TestCatalogPublication(frame);
+				if (update.task.tid != tid)
+					continue;
+				static foreach (name; __traits(allMembers, TaskAction))
+					static if (__traits(hasMember, TaskCapabilities, name))
+						if (action == __traits(getMember, TaskAction, name))
+							assert(__traits(getMember, update.task.capabilities, name) == decision.admitted, context);
+				return decision.admitted ? null : refusalText(decision.refusal.get, action, false);
+			}
+			assert(0, context ~ " missing task snapshot");
+		}
+
+		// Commit the fixture baseline before driving subsequent gate transitions.
+		drainNextTicksAndDueTimers();
+		const beforeGate = fixture.socket.sent.length;
+		const needsFreshRefusal = gate == Gate.liveHistoryOwner && edits.canFind(action)
+			|| closingInput && (writableActions.canFind(action) || extra == Extra.inputClosedLaunchRefusal)
+			|| (gate == Gate.archived || archiving) && (launchActions.canFind(action) || archiving && action == A.archive)
+			|| startingDraft && [A.configure, A.overrides].canFind(action);
+		if (needsFreshRefusal)
+			assert(!publishedReason(fixture.socket.sent).length, context ~ " fixture starts refused");
+
+		if (!gate.isNull)
+		{
+			final switch (gate.get)
+			{
+			case Gate.paused:
+				app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.pause, tid: tid)));
+				assert(task.paused, context);
+				break;
+			case Gate.sleeping:
+				stopMapping();
+				auto wait = new PendingContinuation(PendingContinuation.Kind.waitUntil);
+				task.pendingContinuation = wait;
+				task.status = TaskStatus.sleeping;
+				break;
+			case Gate.archived:
+			case Gate.archiving:
+				app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.set_archived,
+					tid: tid, content: JSONFragment(`"true"`))));
+				drainNextTicksAndDueTimers();
+				assert(task.archived && !task.archiving && app.persistence.loadTasks()[0].archived, context);
+				if (archiving)
+				{
+					// The unfinished unarchive leaves the archive flag clear,
+					// so Send exercises the in-progress refusal on its own.
+					app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
+						type: WsRequestType.set_archived, tid: tid, content: JSONFragment(`"false"`))));
+					drainNextTicksAndDueTimers();
+					assert(unarchivePlanStarted && !task.archived && task.archiving, context);
+				}
+				break;
+			case Gate.archiveRunningWork:
+				app.tasks[childTid].status = TaskStatus.sleeping;
+				break;
+			case Gate.historySourceBusy:
+				auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
+				runner.registerForkSourceOperation(tid, operation);
+				release = () => operation.closeStdin();
+				break;
+			case Gate.firstSubmission:
+				stopMapping();
+				task.firstSubmissionAccepted = false;
+				task.status = TaskStatus.pending;
+				break;
+			case Gate.launchPrerequisites:
+				launchFailure = launchRefusal;
+				stopMapping();
+				break;
+			case Gate.resumeSessionId:
+				stopMapping();
+				goto case Gate.agentSessionId;
+			case Gate.agentSessionId:
+				task.agentSessionId = null;
+				break;
+			case Gate.nativeUndoBusy:
+				task.beginNativeUndoBackup((int) {});
+				break;
+			case Gate.nativeUndoPending:
+				// Every command sees the same mapped Codex owner and driver-served
+				// history. Keep the recording transport for admitted driver effects.
+				task.agentName = "test";
+				runner.binding.agent = app.runtimeState.registeredAgent("test");
+				runner.binding.profile = NativeHistoryProfile(AgentDriver.codex, scratch.path, true);
+				mapSession(session);
+				task.history.reset(Watermark.driverServed());
+				task.history.completeDriverLoad(task.history.beginDriverLoad(), LoadedHistory.init,
+					CodexHistoryMode.paginated);
+				task.beginConfirmedNativeUndo((int) {});
+				task.markNativeUndoUnverified((int) {});
+				break;
+			case Gate.nativeUndoDelivery:
+				task.beginConfirmedNativeUndo((int) {});
+				task.markNativeUndoUnverified((int) {});
+				break;
+			case Gate.historyLease:
+				release = runner.beginHistoryOperation(tid, HistoryLeaseKind.mutation);
+				break;
+			case Gate.liveHistoryOwner:
+				mapSession(session);
+				assert(runner.historyOwner(tid) != HistoryOwner.none, context);
+				break;
+			case Gate.startingDraft:
+				enum firstItem = "00000000-0000-4000-8000-000000000033";
+				app.handleWsMessage(fixture.socket.client,
+					toJson(testSealDraft(app, tid, "first submission", firstItem)));
+				drainNextTicksAndDueTimers();
+				assert(!task.firstSubmissionAccepted && !task.sending.isNull
+					&& task.sending.get.id == firstItem && app.persistence.hasOutboxItem(firstItem), context);
+				assert(effects == ["launch"] && session.calls == ["send"], context);
+				effects = null;
+				session.calls = null;
+				break;
+			case Gate.diskCleanupBusy:
+				task.acceptTurn(runner.claimTurn(tid, TurnPurpose.mainWork));
+				break;
+			case Gate.cleanupTreeKilled:
+				task.fenceTree();
+				break;
+			case Gate.stopEnding:
+			case Gate.writableSession:
+				if (runner.binding.session !is null)
+					endWithTurnInFlight();
+				break;
+			}
+		}
+		if (extra == Extra.preview)
+			release = runner.beginHistoryOperation(tid, HistoryLeaseKind.preview);
+		if (closingInput)
+		{
+			assert(runner.sessionForTask(tid) is session && !session.inputClosed
+				&& !task.processQueue.deadPending, context);
+			// The session double notifies the callback installed by mapSession.
+			session.closed = true;
+			assert(runner.sessionForTask(tid) is session && !task.processQueue.deadPending, context);
+		}
+
+		drainNextTicksAndDueTimers();
+		const reason = publishedReason(fixture.socket.sent);
+		assert((reason.length != 0) == expectsRefusal(action, gate, extra),
+			context ~ text(" expected ", expectsRefusal(action, gate, extra) ? "refusal" : "admission", ", published ", reason));
+		if (needsFreshRefusal)
+			assert(publishedReason(fixture.socket.sent[beforeGate .. $]).length, context ~ " transition published no refusal");
+
+		auto firstFrame = fixture.socket.sent.length;
+
+		// Paused End must leave already sealed work queued for unpause.
+		if (!gate.isNull && (gate.get == Gate.paused || gate.get == Gate.stopEnding) && command == WsRequestType.close_stdin)
+		{
+			auto sequence = app.persistence.insertOutboxItem(tid, nonce, "queued before pause");
+			task.mutateOutbox((ref queued, ref sending) {
+				queued ~= OutboxItem(nonce, "queued before pause", null, sequence);
+			});
+		}
+		auto request = WsMessage(type: command, tid: tid, correlation_id: nonce, item_id: nonce,
+			dry_run: true, anchor: "matrix", base_rev: Nullable!long(task.draftRev),
+			text: "matrix message", content: JSONFragment(toJson("matrix message")), seq: 0,
+			tool_use_id: "matrix-tool", mcp_server: "fixture", enabled: Nullable!bool(true),
+			title: "matrix title", task_type: task.taskType, agent_name: task.agentName);
+		if (action == A.file_revert)
+		{
+			request.revert_files = true;
+			request.dry_run = false;
+			request.expected_scope = "matrix scope";
+		}
+		switch (command)
+		{
+		case WsRequestType.set_archived:
+			request.content = JSONFragment(`"true"`);
+			break;
+		case WsRequestType.remove_draft_images:
+			request.ids = [nonce];
+			break;
+		case WsRequestType.set_ask_user_draft:
+			request.draft = JSONFragment(`{"answers":[],"comment":""}`);
+			break;
+		case WsRequestType.set_permission_draft:
+			request.draft = JSONFragment(`{"reasonOpen":false,"reason":""}`);
+			break;
+		case WsRequestType.permission_prompt_response:
+			request.content = JSONFragment(toJson(`{"behavior":"allow"}`));
+			break;
+		case WsRequestType.approve_retry:
+			request.content = JSONFragment(`{"tool_name":"Bash","input":{"command":"true"}}`);
+			break;
+		default:
+			break;
+		}
+		if (command == WsRequestType.unsend_message || command == WsRequestType.send_now)
+			task.reserveNativeSubmission("queued-message", true, task.history.generation, nonce);
+
+		// The stopped source allows the admitted history cases to exercise
+		// the Claude JSONL handlers through the same browser entry point.
+		if (applyHistory)
+		{
+			assert(!reason.length, context ~ " published " ~ reason);
+			request.anchor = command == WsRequestType.fork_task ? first : second;
+			if (command == WsRequestType.undo_task)
+			{
+				request.revert_conversation = true;
+				app.handleWsMessage(fixture.socket.client, toJson(request));
+				drainNextTicksAndDueTimers();
+				auto preview = jsonParse!UndoPreviewMessage(fixture.socket.sent[$ - 1]);
+				assert(preview.type == "undo_preview" && preview.tid == tid
+					&& preview.correlation_id == nonce && preview.messages_removed == 1
+					&& preview.scope_.length, context);
+				assert(readText(historyPath) == transcript, context);
+				request.expected_scope = preview.scope_;
+				request.dry_run = false;
+				firstFrame = fixture.socket.sent.length;
+			}
+		}
+
+		const beforeDialogWrites = dialog is null ? 0 : dialog.writes.length;
+		const beforeImages = task.draftImages.length;
+		const beforeAttention = task.needsAttention;
+		const beforeEnd = task.sessionEndPending;
+		const beforeArchived = task.archived;
+		const beforeTurnEnd = task.turns.endRequested;
+		const beforeWait = task.hasPendingWait;
+		const beforeStatus = task.status;
+		const beforeUserWake = task.currentUserWakePending;
+		const beforeOutbox = task.outbox.length;
+		const beforeStopEpoch = task.outboxLifecycle.stopEpoch;
+		auto payload = dialog is null ? toJson(request) : toJson(AgentDialogResponseRequest(
+			tid: tid, dialog_id: "matrix-dialog", outcome: AgentDialogResult.confirmed));
+		if (action == A.file_revert)
+			app.interceptTaskCommand = (string type, Nullable!TaskActionDecision decision) {
+				assert(type == WsRequestType.undo_task && !decision.isNull
+					&& decision.get.action == A.file_revert, context ~ " dispatched under a different action");
+				return false;
+			};
+		app.handleWsMessage(fixture.socket.client, payload);
+		app.interceptTaskCommand = null;
+		drainNextTicksAndDueTimers();
+
+		TaskCreatedMessage[] forks;
+		UndoResultMessage[] undos;
+		Outcome result;
+		result.effects = effects ~ session.calls;
+		if (dialog !is null && dialog.writes.length != beforeDialogWrites)
+		{
+			assert(dialog.writes[beforeDialogWrites .. $] ==
+				[`{"type":"extension_ui_response","id":"matrix-dialog","confirmed":true}`], context);
+			assert(app.workflowTools.pendingClientPrompts(tid).agentDialog.isNull, context);
+			result.effects ~= "dialog answered";
+		}
+		foreach (frame; fixture.socket.sent[firstFrame .. $])
+		{
+			switch (jsonParse!TestPublicationProbe(frame).type)
+			{
+			case "error":
+				auto error = jsonParse!ErrorMessage(frame);
+				assert(error.tid == tid, context);
+				result.replies ~= error.message;
+				break;
+			case "task_write_result":
+				auto reply = jsonParse!TaskWriteResultMessage(frame);
+				assert(reply.tid == tid && reply.correlation_id == nonce, context);
+				result.replies ~= reply.error;
+				break;
+			case "task_mcp_status":
+				auto reply = jsonParse!TaskMcpStatusMessage(frame);
+				assert(reply.tid == tid && reply.snapshot.live && !reply.snapshot.error.length
+					&& reply.snapshot.servers.length == 0 && reply.snapshot.source.json == "{}", context);
+				result.effects ~= "MCP snapshot";
+				break;
+			case "undo_preview":
+				auto preview = jsonParse!UndoPreviewMessage(frame);
+				assert(preview.tid == tid && preview.correlation_id == nonce, context);
+				result.replies ~= "undo plan";
+				break;
+			case "task_created":
+				if (applyHistory && command == WsRequestType.fork_task)
+					forks ~= jsonParse!TaskCreatedMessage(frame);
+				break;
+			case "undo_result":
+				if (applyHistory && command == WsRequestType.undo_task)
+					undos ~= jsonParse!UndoResultMessage(frame);
+				break;
+			default:
+				break;
+			}
+		}
+
+		if (auto current = tid in app.tasks)
+		{
+			if (current.draftRev != request.base_rev.get)
+			{
+				assert(current.draftRev == request.base_rev.get + 1
+					&& current.draft == (command == WsRequestType.seal_draft ? "" : request.text), context);
+				result.effects ~= "composer changed";
+			}
+			if (current.draftImages.length != beforeImages)
+			{
+				assert(beforeImages == 1 && current.draftImages.length == 0, context);
+				result.effects ~= "draft image removed";
+			}
+			if (beforeAttention && !current.needsAttention)
+			{
+				assert(!current.notificationBody.length, context);
+				result.effects ~= "attention dismissed";
+			}
+			if (current.title == request.title)
+				result.effects ~= "title changed";
+			if (!beforeEnd && current.sessionEndPending)
+				result.effects ~= "ending";
+			if (beforeWait && !current.hasPendingWait)
+				result.effects ~= "wait ended";
+			if (command == WsRequestType.resume)
+			{
+				if (current.status != beforeStatus)
+					result.effects ~= "resumed";
+				if (!beforeUserWake && current.currentUserWakePending)
+					result.effects ~= "resume queued";
+			}
+			if (current.outbox.length != beforeOutbox)
+				result.effects ~= "outbox changed";
+			if (current.outboxLifecycle.stopEpoch != beforeStopEpoch && command == WsRequestType.close_stdin)
+			{
+				assert(current.outboxLifecycle.stopEpoch == beforeStopEpoch + 1, context);
+				result.effects ~= "stop requested";
+			}
+			if (!beforeTurnEnd && current.turns.endRequested && command == WsRequestType.close_stdin)
+				result.effects ~= "turn end requested";
+			if (reason.length)
+				assert(current.outboxLifecycle.stopEpoch == beforeStopEpoch, context ~ " changed the stop epoch");
+			if (!beforeArchived && current.archived)
+				result.effects ~= "archived";
+		}
+		else
+			result.effects ~= "deleted";
+		void assertGateReason(TaskAction witness, string expected)
+		{
+			if (action == witness)
+				assert(reason == expected, context ~ text(" expected ", expected, " published ", reason));
+		}
+		if (extra == Extra.inputClosedLaunchRefusal)
+			assert(reason == launchRefusal, context ~ " published " ~ reason);
+		if (extra == Extra.inputClosed)
+			assertGateReason(TaskAction.interrupt, "The session is not running");
+		if (!gate.isNull)
+		{
+			final switch (gate.get)
+			{
+			case Gate.paused:
+				assertGateReason(TaskAction.interrupt, "Task is paused");
+				assertGateReason(TaskAction.stop, "Task is paused");
+				if (command == WsRequestType.close_stdin)
+					assert(app.persistence.hasOutboxItem(nonce), context ~ " removed the persisted queue item");
+				break;
+			case Gate.sleeping:
+				assertGateReason(A.resume, "Use Wake to end the wait");
+				assertGateReason(A.undo, "Wake or end the wait before undoing");
+				assertGateReason(A.file_revert, "Wake or end the wait before undoing");
+				assertGateReason(A.edit_message, "Wake or end the wait before editing");
+				assertGateReason(A.edit_raw_event, "Wake or end the wait before editing");
+				assertGateReason(A.disk_cleanup, "Wake or end the wait before requesting disk cleanup");
+				break;
+			case Gate.archived: assertGateReason(TaskAction.send, "Task is archived"); break;
+			case Gate.archiving:
+				assertGateReason(TaskAction.archive, "Archive or unarchive is in progress");
+				assertGateReason(TaskAction.send, "Task is being archived");
+				break;
+			case Gate.archiveRunningWork:
+				assertGateReason(TaskAction.archive, format!"Cannot archive: task %d is still running"(childTid));
+				break;
+			case Gate.historySourceBusy:
+				assertGateReason(TaskAction.send, "Wait for the history operation before sending a message");
+				break;
+			case Gate.firstSubmission: assertGateReason(TaskAction.resume, "Send a message to start this task"); break;
+			case Gate.launchPrerequisites: assertGateReason(TaskAction.resume, launchFailure); break;
+			case Gate.resumeSessionId: assertGateReason(TaskAction.resume, "This task has no saved session to resume"); break;
+			case Gate.agentSessionId: assertGateReason(TaskAction.fork, "Task has no agent session ID"); break;
+			case Gate.nativeUndoBusy: assertGateReason(TaskAction.undo, "Native undo is already in progress"); break;
+			case Gate.nativeUndoPending:
+				assertGateReason(A.fork, "An undo is already in progress");
+				assertGateReason(A.undo, "An undo is already in progress");
+				goto case Gate.nativeUndoDelivery;
+			case Gate.historyLease: assertGateReason(TaskAction.undo, "Fork or undo is in progress"); break;
+			case Gate.liveHistoryOwner:
+				assertGateReason(TaskAction.edit_message, "Stop the session before editing messages");
+				break;
+			case Gate.startingDraft: assertGateReason(TaskAction.configure, "The task is starting"); break;
+			case Gate.writableSession: assertGateReason(TaskAction.interrupt, "The session is not running"); break;
+			case Gate.cleanupTreeKilled:
+				assertGateReason(TaskAction.disk_cleanup, "Task was killed");
+				break;
+			case Gate.stopEnding:
+				assertGateReason(TaskAction.stop, "The session is already ending");
+				if (command == WsRequestType.close_stdin)
+					assert(app.persistence.hasOutboxItem(nonce), context ~ " removed the persisted queue item");
+				break;
+			case Gate.diskCleanupBusy:
+				assertGateReason(TaskAction.disk_cleanup, "Task is busy");
+				break;
+			case Gate.nativeUndoDelivery:
+				enum deliveryReason = "The agent may already have changed or lost history; sends are blocked only in this running CyDo process";
+				assertGateReason(A.send, deliveryReason);
+				assertGateReason(A.approve_retry, deliveryReason);
+				assertGateReason(A.disk_cleanup, deliveryReason);
+				break;
+			}
+		}
+
+		if (reason.length)
+		{
+			assert(result.replies == [reason], context ~ text(result.replies, " expected ", reason));
+			assert(result.effects.length == 0, context ~ text(result.effects));
+		}
+		else
+		{
+			foreach (kind; [TaskRefusal.Kind.paused, TaskRefusal.Kind.archived, TaskRefusal.Kind.archiving])
+				assert(!result.replies.canFind(refusalText(TaskRefusal(kind), action, false)), context);
+			foreach (sessionRefusal; EnumMembers!(TaskRefusal.Session))
+			{
+				auto forbidden = refusalText(TaskRefusal(TaskRefusal.Kind.session, session: sessionRefusal),
+					action, false);
+				if (forbidden.length)
+					assert(!result.replies.canFind(forbidden), context ~ " returned an unpublished refusal");
+			}
+		}
+		if (applyHistory)
+		{
+			assert(result.replies.length == 0, context ~ text(result.replies));
+			if (command == WsRequestType.fork_task)
+			{
+				assert(forks.length == 1, context);
+				auto fork = forks[0];
+				assert(fork.parent_tid == tid && fork.relation_type == "fork", context);
+				assert((fork.tid in app.tasks) !is null, context);
+				assert(readText(forkPath) == firstRow, context);
+				assert(readText(historyPath) == transcript, context);
+			}
+			else
+			{
+				assert(undos.length == 1 && undos[0].tid == tid
+					&& undos[0].correlation_id == nonce, context);
+				auto cut = app.historyPipeline.readHistorySnapshot(tid, access);
+				HistorySnapshotBoundary boundary;
+				assert(cut.find(first, boundary) && !cut.find(second, boundary), context);
+			}
+		}
+		result.refused = reason.length != 0;
+		if (heldExit !is null && command == WsRequestType.resume && !result.refused)
+		{
+			assert(result.replies.length == 0 && result.effects == ["resume queued"], context);
+			auto beforeExit = fixture.socket.sent.length;
+			unmapSession();
+			heldExit.fulfill(ProcessState.Dead);
+			drainNextTicksAndDueTimers();
+			assert(effects == ["launch"] && task.status == TaskStatus.alive
+				&& !task.currentUserWakePending, context);
+			TaskWriteResultMessage[] acknowledgments;
+			foreach (frame; fixture.socket.sent[beforeExit .. $])
+				if (jsonParse!TestPublicationProbe(frame).type == "task_write_result")
+					acknowledgments ~= jsonParse!TaskWriteResultMessage(frame);
+			assert(acknowledgments.length == 1, context);
+			auto reply = acknowledgments[0];
+			assert(reply.tid == tid && reply.correlation_id == nonce && !reply.error.length, context);
+		}
+		return result;
+	}
+
+	Outcome expectedBaseline(WsRequestType command)
+	{
+		switch (command)
+		{
+		case WsRequestType.request_disk_cleanup: return Outcome(false, [null], ["disk scan", "send"]);
+		case WsRequestType.request_mcp_status: return Outcome(false, [null], ["MCP status", "MCP snapshot"]);
+		case WsRequestType.mcp_reconnect: return Outcome(false, [null], ["MCP reconnect fixture", "MCP status", "MCP snapshot"]);
+		case WsRequestType.mcp_toggle: return Outcome(false, [null], ["MCP toggle fixture", "MCP status", "MCP snapshot"]);
+		case WsRequestType.resume: return Outcome(false, [null]);
+		case WsRequestType.interrupt: return Outcome(false, null, ["interrupt"]);
+		case WsRequestType.unsend_message: return Outcome(false, ["The message was already delivered"], ["unsend queued-message"]);
+		case WsRequestType.send_now: return Outcome(false, [null], ["send now queued-message"]);
+		case WsRequestType.background_tool_call: return Outcome(false,
+			["The tool call is no longer running in the foreground"], ["background matrix-tool"]);
+		case WsRequestType.close_stdin: return Outcome(false, null, ["stop requested", "turn end requested"]);
+		case WsRequestType.dismiss_attention: return Outcome(false, null, ["attention dismissed"]);
+		case WsRequestType.fork_task: return Outcome(false, ["Fork failed: message UUID not found in task history"]);
+		case WsRequestType.undo_task: return Outcome(false, ["UUID not found in task history"]);
+		case WsRequestType.edit_message: return Outcome(false, ["Message UUID not found in history"]);
+		case WsRequestType.edit_raw_event: return Outcome(false, ["Seq out of range or no raw source"]);
+		case WsRequestType.set_archived: return Outcome(false, null, ["archived"]);
+		case WsRequestType.set_task_title: return Outcome(false, [null], ["title changed"]);
+		case WsRequestType.set_draft: return Outcome(false, [null], ["composer changed"]);
+		case WsRequestType.seal_draft: return Outcome(false, [null], ["send", "composer changed"]);
+		case WsRequestType.remove_draft_images: return Outcome(false, [null], ["draft image removed"]);
+		case WsRequestType.delete_task: return Outcome(false, null, ["deleted"]);
+		case WsRequestType.ask_user_response, WsRequestType.set_ask_user_draft:
+			return Outcome(false, ["Question is no longer active"]);
+		case WsRequestType.agent_dialog_response: return Outcome(false, null, ["dialog answered", "attention dismissed"]);
+		case WsRequestType.set_permission_draft, WsRequestType.permission_prompt_response:
+			return Outcome(false, ["Permission prompt is no longer active"]);
+		case WsRequestType.permission_prompt_cancel_timeout:
+			return Outcome(false, null, ["permission timeout cancelled"]);
+		case WsRequestType.approve_retry: return Outcome(false, null, ["send"]);
+		case WsRequestType.promote_task: return Outcome(true, ["This agent does not support importing sessions"]);
+		// These writes acknowledge an identical selection or unchanged overrides.
+		case WsRequestType.set_task_overrides, WsRequestType.set_task_type, WsRequestType.set_agent_name:
+			return Outcome(false, [null]);
+		case WsRequestType.set_entry_point: return Outcome(false, ["Unknown entry point: "]);
+		case WsRequestType.set_draft_selection: return Outcome(false, ["set_draft_selection requires an unstarted draft"]);
+		default: assert(0, text("Missing browser admission expectation for ", command));
+		}
+	}
+
+	void compare(WsRequestType command, string state, Outcome baseline, Outcome outcome)
+	{
+		if (outcome.refused)
+			return;
+		// Deletion only removes an unstarted draft. Re-archiving is idempotent.
+		if (command == WsRequestType.delete_task && !["preview", "stopped"].canFind(state))
+			baseline.effects = null;
+		if (command == WsRequestType.set_archived && state == "archived")
+			baseline.effects = null;
+		if (command == WsRequestType.close_stdin)
+		{
+			switch (state)
+			{
+			case "sleeping": baseline.effects = ["wait ended", "stop requested"]; break;
+			case "stopped", "archived", "archiving", "firstSubmission", "launchPrerequisites", "resumeSessionId", "inputClosed":
+				baseline.effects = ["stop requested"];
+				break;
+			default: break;
+			}
+		}
+		// Starting or reattaching a process uses the launch path, whereas Resume
+		// on the baseline only reopens the existing session.
+		if (command == WsRequestType.resume)
+		{
+			if (state == "stopped" || state == "inputClosed")
+				baseline.effects = ["launch", "resumed"];
+			if (state == "cleanupTreeKilled")
+				baseline.effects = ["resumed"];
+			// End now still owns the process queue. Resume queues a user wake
+			// and acknowledges it after a replacement session has started.
+			if (state == "writableSession" || state == "stopEnding")
+				baseline = Outcome(false, null, ["resume queued"]);
+		}
+
+		if (command == WsRequestType.request_disk_cleanup && ["stopped", "inputClosed", "resumeSessionId"].canFind(state))
+			baseline.effects = ["disk scan", "launch", "send"];
+
+		if (command == WsRequestType.seal_draft)
+		{
+			// A stopped or sleeping owner must launch before delivering the
+			// sealed item. A mapped owner whose input is unavailable holds it
+			// until the close settles and a new process can start.
+			if (["sleeping", "firstSubmission", "resumeSessionId", "stopped"].canFind(state))
+				baseline.effects = ["launch"] ~ baseline.effects;
+			if (["writableSession", "stopEnding", "startingDraft", "inputClosed"].canFind(state))
+				baseline.effects = ["composer changed", "outbox changed"];
+		}
+
+		assert(!baseline.refused && outcome == baseline,
+			text(state, " / ", command, " expected ", baseline, " got ", outcome));
+	}
+
+	string[] failures;
+	void check(WsRequestType command, void delegate() test)
+	{
+		try
+			test();
+		catch (AssertError error)
+			failures ~= text(command, " at ", error.file, ":", error.line, " ", error.msg);
+		catch (Exception error)
+			failures ~= text(command, " at ", error.file, ":", error.line, " ", error.msg);
+	}
+	void checkAction(WsRequestType command, TaskAction action)
+	{
+		if (action == A.fork || action == A.undo)
+			check(command, { run(command, action, Nullable!Gate.init, Extra.stopped, true); });
+		auto baseline = expectedBaseline(command);
+		check(command, {
+			auto outcome = run(command, action, Nullable!Gate.init, Extra.baseline);
+			assert(outcome == baseline, text("baseline / ", command, " expected ", baseline, " got ", outcome));
+		});
+		static foreach (gate; EnumMembers!Gate)
+		{{
+			check(command, {
+				auto outcome = run(command, action, Nullable!Gate(gate), Extra.baseline);
+				compare(command, gate.to!string, baseline, outcome);
+			});
+		}}
+		foreach (extra; [Extra.preview, Extra.inputClosed, Extra.stopped])
+			check(command, {
+				auto outcome = run(command, action, Nullable!Gate.init, extra);
+				compare(command, extra.to!string, baseline, outcome);
+			});
+		if (launchActions.canFind(action))
+			check(command, { run(command, action, Nullable!Gate.init, Extra.inputClosedLaunchRefusal); });
+	}
+	foreach (command; EnumMembers!WsRequestType)
+	{
+		auto action = commandAction(command);
+		if (!action.isNull)
+			checkAction(command, action.get);
+	}
+	checkAction(WsRequestType.undo_task, A.file_revert);
+	assert(!failures.length, failures.join("\n"));
+}
+
+@("Virtual tasks refuse Pause and allow history reads while their owner is paused")
 unittest
 {
 	auto project = TestDir("paused-virtual-requests");
@@ -2693,11 +3679,6 @@ unittest
 
 	fixture.session.frozenForTest = true;
 	app.tasks[owner].paused = true;
-	app.taskList.catalogChanged(tid);
-	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.fork_task, tid: tid)));
-	error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
-	assert(error.tid == tid && error.message == "Task is paused" && !task.paused);
-
 	task.status = TaskStatus.completed;
 	task.resourceMissing = true;
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.missingResource());
@@ -2716,6 +3697,37 @@ private final class NoStopAgent : CodexAgent
 		caps.stop = ActionState.unsupported;
 		return caps;
 	}
+}
+
+@("An agent without End support reports the same refusal across pause transitions")
+unittest
+{
+	auto project = TestDir("no-stop-admission");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "test";
+	(cast(GatedSubmissionRunner) app.taskSessionRunner).binding.agent = new NoStopAgent;
+	assert(app.taskAlive(tid));
+
+	foreach (paused; [false, true, false])
+	{
+		fixture.session.frozenForTest = paused;
+		task.paused = paused;
+		app.taskList.publisher.flush();
+		auto stop = app.userAdmission(*task).decide(TaskAction.stop);
+		auto reason = refusalText(stop.refusal.get, TaskAction.stop, false);
+		assert(reason == "This agent does not support ending sessions");
+
+		auto before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.close_stdin, tid: tid)));
+		assert(fixture.socket.sent.length == before + 1);
+		auto error = jsonParse!ErrorMessage(fixture.socket.sent[before]);
+		assert(error.type == "error" && error.tid == tid && error.message == reason);
+	}
+	assert(fixture.session.closes == 0 && app.taskAlive(tid));
 }
 
 @("WebSocket Kill admission matches the published capability")
@@ -2763,7 +3775,7 @@ unittest
 		app.taskList.publisher.flush();
 		auto snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
 		assert(snapshot.tid == tid && snapshot.status == row.status && snapshot.alive == row.mapped);
-		assert(snapshot.capabilities.stop == row.stopSupported);
+		assert(app.userAdmission(*task).decide(TaskAction.stop).refusal.isNull == (row.stopSupported && !row.ending));
 		assert(snapshot.canKill == (row.mapped && row.stopSupported));
 
 		auto before = fixture.socket.sent.length;
@@ -3136,7 +4148,7 @@ unittest
 		app.taskSessionRunner = runner;
 		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 		runner.onLaunch = (int id) { assert(false, "A killed task must never launch"); };
-		assert(!app.admitTaskAction(tid, TaskAction.stop).admitted);
+		assert(!app.admitTaskAction(tid, TaskAction.stop, OwnHistoryLease.none).admitted);
 
 		app.taskList.publisher.flush();
 		auto snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
@@ -4210,4 +5222,77 @@ unittest
 	assert(runner.taskCanKill(1) && observer.marks == [1]);
 	assert(task.dropPendingWait() == "cancelled");
 	assert(!runner.taskCanKill(1) && observer.marks == [1, 1]);
+}
+
+@("Browser edit refuses an unbound history owner and leaves the transcript intact")
+unittest
+{
+	import std.file : readText, write;
+
+	auto project = TestDir("unbound-owner-edit");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "claude";
+	task.agentSessionId = "existing-session";
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	runner.binding.agent = app.runtimeState.registeredAgent("claude");
+	assert(runner.historyOwner(tid) == HistoryOwner.unbound);
+
+	auto path = buildPath(project.path, "history.jsonl");
+	enum original = `{"type":"user","uuid":"user-id","message":{"content":"original"}}` ~ "\n";
+	write(path, original);
+	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
+		HistoryAccess(runner.binding.agent, runner.binding.profile, task.agentSessionId, path)));
+
+	foreach (sleeping; [false, true])
+	{
+		task.status = sleeping ? TaskStatus.sleeping : TaskStatus.active;
+		auto reason = sleeping ? "Wake or end the wait before editing" : "Stop the session before editing messages";
+		foreach (command, action; ["edit_message": TaskAction.edit_message, "edit_raw_event": TaskAction.edit_raw_event])
+		{
+			auto edit = app.userAdmission(*task).decide(action);
+			assert(refusalText(edit.refusal.get, action, false) == reason);
+			auto before = fixture.socket.sent.length;
+			app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: to!WsRequestType(command), tid: tid,
+				anchor: "user-id", content: JSONFragment(toJson("replacement")))));
+			auto replies = fixture.socket.sent[before .. $].filter!(frame =>
+				!jsonParse!TestPublicationProbe(frame).isCatalogUpdate).array;
+			assert(replies.length == 1);
+			assert(jsonParse!ErrorMessage(replies[0]).message == reason);
+			assert(readText(path) == original);
+		}
+	}
+}
+
+@("Browser gate refuses Unsend and Approve retry without a writable session")
+unittest
+{
+	auto project = TestDir("no-writable-session");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "claude";
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: id => id in app.tasks, taskAgent: &app.taskAgent,
+		taskTypeCatalog: app.taskTypeCatalog));
+	app.taskSessionRunner = runner;
+	enum nonce = "00000000-0000-4000-8000-000000000022";
+	foreach (command; ["unsend_message", "approve_retry"])
+	{
+		auto before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: to!WsRequestType(command), tid: tid, correlation_id: nonce)));
+		auto replies = fixture.socket.sent[before .. $].filter!(frame =>
+			!jsonParse!TestPublicationProbe(frame).isCatalogUpdate).array;
+		assert(replies.length == 1, command);
+		auto reply = jsonParse!ErrorMessage(replies[0]);
+		assert(reply.message == "The session is not running", command);
+		if (command == "unsend_message")
+			assert(reply.operation == "unsend_message" && reply.correlation_id == nonce);
+		assert(task.turns.quiescent);
+	}
 }

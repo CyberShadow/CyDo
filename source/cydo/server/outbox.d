@@ -17,8 +17,9 @@ import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
 import cydo.protocol : CydoMeta, ContentBlock, DraftImageList, DraftOperation, DraftUpdatedMessage, TaskStatus,
 	TranslatedEvent, UserMessageConsumedEvent, WsMessage;
 import cydo.server.draft_images : draftImageSubmissionBlock, validDraftId;
+import cydo.server.session_steering : refusalText;
 import cydo.server.task_prompts : TaskPrompts;
-import cydo.workflow.sessions.task_runner : TaskRefusal, TaskSessionRunner;
+import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskSessionRunner;
 import cydo.workflow.workspace.worktree_allocator : PreparationCancellation, PreparationCause,
 	PreparationOutcome, PreparationRequest, WorktreeAllocator, WorktreePreparationFailure;
 
@@ -287,7 +288,8 @@ final class Outbox
 
 	private static string archiveTransitionRefusal(const TaskData* task)
 	{
-		return task.archiving ? "Task is being archived" : null;
+		return task.archiving
+			? refusalText(TaskRefusal(TaskRefusal.Kind.archiving), TaskAction.send, task.resource.isVirtual) : null;
 	}
 
 	private string drainRefusal(int tid)

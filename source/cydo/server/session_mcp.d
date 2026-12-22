@@ -51,8 +51,9 @@ final class SessionMcp
 			host.finishTaskWrite(ws, WsMessage(tid: tid, correlation_id: correlationId), error);
 		}
 		auto session = cast(McpStatusSession) host.writableSession(tid);
-		if (session is null || !session.alive)
-			return respond("Task has no writable MCP session");
+		if (host.getTask(tid) is null)
+			return respond("Task does not exist");
+		assert(session !is null && session.alive);
 		if (request.type == WsRequestType.request_mcp_status)
 		{
 			query(tid, flightFor(tid, session), &respond);

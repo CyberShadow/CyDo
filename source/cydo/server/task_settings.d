@@ -104,12 +104,6 @@ final class TaskSettings
 
 	private ref const(CydoConfig) config() => host.runtimeState.config;
 
-	private bool startingDraft(const TaskData* task)
-	{
-		return !task.firstSubmissionAccepted
-			&& (task.outbox.length || host.sessionForTask(task.tid) !is null);
-	}
-
 	void validateSettingsWorkspace(string workspace)
 	{
 		import std.algorithm : canFind;
@@ -262,8 +256,6 @@ final class TaskSettings
 		auto td = host.getTask(tid);
 		if (td is null)
 			return host.finishTaskWrite(ws, json, "Task does not exist", null, null);
-		if (startingDraft(td))
-			return host.finishTaskWrite(ws, json, "The task is starting", null, null);
 
 		auto changed = changedTaskOverrides(td.overrides, json.overrides);
 		if (changed.length == 0)
@@ -442,8 +434,6 @@ final class TaskSettings
 		auto td = host.getTask(tid);
 		if (tid < 0 || td is null)
 			return host.finishTaskWrite(ws, json, "Task does not exist", null, null);
-		if (startingDraft(td))
-			return host.finishTaskWrite(ws, json, "The task is starting", null, null);
 		if (!host.isUnstartedDraft(td))
 		{
 			if (json.entry_point.length == 0)
@@ -466,8 +456,6 @@ final class TaskSettings
 		auto td = host.getTask(tid);
 		if (tid < 0 || td is null)
 			return host.finishTaskWrite(ws, json, "Task does not exist", null, null);
-		if (startingDraft(td))
-			return host.finishTaskWrite(ws, json, "The task is starting", null, null);
 		if (json.agent_name.length == 0)
 			return host.finishTaskWrite(ws, json, "Unknown agent: ", null, null);
 		if (td.agentName != json.agent_name && host.taskRunning(*td))
@@ -510,8 +498,6 @@ final class TaskSettings
 			return host.finishTaskWrite(ws, json, "set_draft_selection requires a selection change", null, null);
 		auto entry = json.entry_point is null ? Nullable!string.init : Nullable!string(json.entry_point);
 		auto task = host.getTask(json.tid);
-		if (task !is null && startingDraft(task))
-			return host.finishTaskWrite(ws, json, "The task is starting", null, null);
 		auto result = applyDraftSelection(task, entry, json.agent_name, json.selection_overrides);
 		host.finishTaskWrite(ws, json, result.error, result.errorField, result.notice);
 	}
@@ -1278,7 +1264,7 @@ unittest // Draft model overrides persist in order without a live session.
 		pauseUnavailable: (const TaskData*) => string.init,
 		imageInputUnavailable: (ref TaskData, AgentSession) => string.init,
 		tryEffectiveCwd: (const TaskData* td) => td.projectPath,
-		capabilities: (ref TaskData, Agent*, Agent*) => TaskCapabilities.init,
+		capabilities: (ref TaskData, Agent*, Agent*, bool*) => TaskCapabilities.init,
 		usageAgent: (int) => string.init,
 		usageModel: (int) => string.init,
 		draftImageSequence: () => 0L,
@@ -1330,7 +1316,7 @@ unittest // Draft model overrides persist in order without a live session.
 
 	settings.setTaskOverrides(socket, request);
 	assert(calls == ["finish"] && task.overrides == request.overrides);
-	assert(taskLookups == 1 && sessionLookups == 1);
+	assert(taskLookups == 1 && sessionLookups == 0);
 	assert(validationCalls == 0);
 
 	calls = null;

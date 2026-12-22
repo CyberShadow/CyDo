@@ -575,7 +575,7 @@ version (unittest) private void testBrowserProjectAdmission(bool failAdmission)
 		taskList: new TaskList(TaskListHost(
 			configuredWorkspaces: () => state.config.workspaces,
 			getTask: tid => tid in tasks,
-			capabilities: (ref TaskData, Agent*, Agent*) => TaskCapabilities.init,
+			capabilities: (ref TaskData, Agent*, Agent*, bool*) => TaskCapabilities.init,
 		)),
 		taskSettings: new TaskSettings(TaskSettingsHost(runtimeState: state)),
 		persistence: () => &persistence,

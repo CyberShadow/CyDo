@@ -262,7 +262,7 @@ unittest
 	assert(injectAgentNameIntoSessionInit(translated, "other-agent") is translated);
 }
 
-@("Native undo returns sealed sends and refuses internal delivery")
+@("Native undo refuses seals and internal delivery")
 unittest
 {
 	import std.algorithm : canFind;
@@ -276,19 +276,17 @@ unittest
 	auto target = fixture.session;
 	app.tasks[tid].beginConfirmedNativeUndo((int) {});
 
-	// The outbox returns seals refused by native undo, whether idle or during a turn.
 	import cydo.foundation.testing : drainNextTicks;
-	auto first = testSealDraft(app, tid, "idle send", "00000000-0000-4000-8000-000000000020");
-	app.handleWsMessage(ws.client, toJson(first));
-	drainNextTicks();
-	app.tasks[tid].observeTurn();
-	auto second = testSealDraft(app, tid, "active send", "00000000-0000-4000-8000-000000000021");
-	app.handleWsMessage(ws.client, toJson(second));
-	drainNextTicks();
-	auto returns = testOutboxReturns(ws.sent);
-	assert(returns.length == 2);
-	foreach (update; returns)
-		assert(update.reason.canFind("in progress"));
+	auto task = app.lookupTask(tid);
+	foreach (text; ["idle send", "active send"])
+	{
+		task.draft = text;
+		auto seal = testSealDraft(app, tid, text, "00000000-0000-4000-8000-000000000020");
+		app.handleWsMessage(ws.client, toJson(seal));
+		assertTaskWriteResult(ws.sent[$ - 1], seal, "Native undo is in progress");
+		assert(task.draft == text && task.outbox.length == 0);
+		task.observeTurn();
+	}
 
 	// The delivery funnel also reports undo refusal to internal callers.
 	const beforeFunnel = ws.sent.length;
@@ -301,8 +299,7 @@ unittest
 				funnelRefusals ~= outcome.rejection.msg;
 			}).ignoreResult();
 	drainNextTicks();
-	assert(funnelRefusals.length == 2 && funnelRefusals[0].canFind("not sent")
-		&& funnelRefusals[1].canFind("not sent"),
+	assert(funnelRefusals == ["Native undo is in progress", "Native undo is in progress"],
 		"Refused funnel delivery must report native rejection");
 	assert(ws.sent.length == beforeFunnel, "Funnel refusal must not emit a socket error");
 
@@ -310,9 +307,10 @@ unittest
 	auto third = testSealDraft(app, tid, "unverified send", "00000000-0000-4000-8000-000000000001");
 	app.handleWsMessage(ws.client, toJson(third));
 	drainNextTicks();
-	returns = testOutboxReturns(ws.sent[beforeFunnel .. $]);
-	assert(returns.length == 1 && returns[0].reason.canFind("may already have changed or lost history")
-		&& returns[0].reason.canFind("blocked only in this running CyDo process"));
+	auto error = jsonParse!TaskWriteResultMessage(ws.sent[$ - 1]).error;
+	assert(error.canFind("may already have changed or lost history")
+		&& error.canFind("blocked only in this running CyDo process"));
+	assertTaskWriteResult(ws.sent[$ - 1], third, error);
 }
 
 @("Shutdown keeps MCP and tool calls open until a runner session exits")

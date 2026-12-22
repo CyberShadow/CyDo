@@ -3,13 +3,11 @@ module cydo.server.session_steering;
 import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
 
 import cydo.domain.tasks.model : TaskTable;
-import std.meta : AliasSeq;
-import std.typecons : Nullable;
-import cydo.workflow.tasks.mutations : TaskMutationService;
 import std.array : join;
 import std.exception : enforce;
 import std.logger : errorf;
 import std.string : representation;
+import std.typecons : Nullable;
 
 import ae.net.asockets : onNextTick, socketManager;
 import cydo.foundation.client : Client;
@@ -37,17 +35,12 @@ import cydo.server.runtime_state : RuntimeState;
 import cydo.server.task_list : TaskList;
 import cydo.server.task_prompts : TaskPrompts, preparePrompt;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
-import cydo.workflow.sessions.task_runner : TaskAction, TaskActionDecision, TaskRefusal, TaskSessionRunner;
+import cydo.workflow.sessions.task_runner : TaskAction, TaskSessionRunner, undoAction;
+public import cydo.workflow.sessions.task_runner : refusalText;
 
 package(cydo):
 
-alias PausedActions = AliasSeq!(TaskAction.send, TaskAction.interrupt,
-	TaskAction.stop, TaskAction.resume, TaskAction.fork, TaskAction.undo,
-	TaskAction.edit_message, TaskAction.edit_raw_event, TaskAction.unsend, TaskAction.send_now,
-	TaskAction.background_tool_call, TaskAction.approve_retry,
-	TaskAction.mcp_status, TaskAction.mcp_reconnect, TaskAction.mcp_toggle, TaskAction.disk_cleanup);
-
-Nullable!TaskAction commandAction(string command)
+Nullable!TaskAction commandAction(string command, bool revertConversation = true, bool revertFiles = false)
 {
 	switch (command)
 	{
@@ -57,12 +50,12 @@ Nullable!TaskAction commandAction(string command)
 		return Nullable!TaskAction(TaskAction.interrupt);
 	case WsRequestType.close_stdin:
 		return Nullable!TaskAction(TaskAction.stop);
-	case WsRequestType.resume, WsRequestType.check_condition_wait:
+	case WsRequestType.resume:
 		return Nullable!TaskAction(TaskAction.resume);
 	case WsRequestType.fork_task:
 		return Nullable!TaskAction(TaskAction.fork);
 	case WsRequestType.undo_task:
-		return Nullable!TaskAction(TaskAction.undo);
+		return Nullable!TaskAction(undoAction(revertConversation, revertFiles));
 	case WsRequestType.edit_message:
 		return Nullable!TaskAction(TaskAction.edit_message);
 	case WsRequestType.edit_raw_event:
@@ -73,14 +66,18 @@ Nullable!TaskAction commandAction(string command)
 		return Nullable!TaskAction(TaskAction.send_now);
 	case WsRequestType.set_draft, WsRequestType.remove_draft_images:
 		return Nullable!TaskAction(TaskAction.draft);
-	case WsRequestType.set_task_type, WsRequestType.set_entry_point, WsRequestType.set_agent_name, WsRequestType.set_task_overrides, WsRequestType.set_draft_selection:
+	case WsRequestType.set_task_type, WsRequestType.set_entry_point, WsRequestType.set_agent_name, WsRequestType.set_draft_selection:
 		return Nullable!TaskAction(TaskAction.configure);
 	case WsRequestType.permission_prompt_response, WsRequestType.permission_prompt_cancel_timeout,
 		WsRequestType.ask_user_response, WsRequestType.agent_dialog_response, WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft:
 		return Nullable!TaskAction(TaskAction.respond);
 	case WsRequestType.approve_retry:
 		return Nullable!TaskAction(TaskAction.approve_retry);
-	case WsRequestType.set_archived, WsRequestType.set_task_title, WsRequestType.dismiss_attention,
+	case WsRequestType.set_archived:
+		return Nullable!TaskAction(TaskAction.archive);
+	case WsRequestType.set_task_overrides:
+		return Nullable!TaskAction(TaskAction.overrides);
+	case WsRequestType.set_task_title, WsRequestType.dismiss_attention,
 		WsRequestType.delete_task:
 		return Nullable!TaskAction(TaskAction.manage);
 	case WsRequestType.promote_task:
@@ -124,7 +121,7 @@ string taskRefusalSubject(string command)
 	{
 	case WsRequestType.permission_prompt_response, WsRequestType.permission_prompt_cancel_timeout:
 		return "Permission denied";
-	case WsRequestType.resume, WsRequestType.check_condition_wait:
+	case WsRequestType.resume:
 		return "Failed to resume session";
 	case WsRequestType.fork_task:
 		return "Fork failed";
@@ -132,70 +129,6 @@ string taskRefusalSubject(string command)
 		return "Undo failed";
 	default:
 		return null;
-	}
-}
-
-string taskRefusalReason(const ref TaskActionDecision decision, string command)
-{
-	auto refusal = decision.refusal.get;
-	return refusal.kind == TaskRefusal.Kind.unsupported
-		? "This task does not support " ~ command : refusal.reason;
-}
-
-void finishCorrelatedTaskRefusal(Client ws, WsMessage json, const ref TaskActionDecision decision,
-	void delegate(Client, WsMessage, string) finishTaskWrite,
-	void delegate(int, const ref TaskActionDecision, string) recordUnavailableAgentRefusal)
-{
-	finishTaskWrite(ws, json, taskRefusalReason(decision, json.type));
-	recordUnavailableAgentRefusal(json.tid, decision, json.type);
-}
-
-string sealRefusal(const ref TaskData task, bool paused,
-	const ref TaskActionDecision decision)
-{
-	if (paused)
-		return "paused";
-	if (task.archived || task.archiving)
-		return "archived";
-	return decision.admitted ? null : taskRefusalReason(decision, WsRequestType.seal_draft);
-}
-
-private bool rejectsPausedCommand(string command, Nullable!TaskAction action)
-{
-	import std.algorithm : canFind;
-	if (command == WsRequestType.set_archived || command == WsRequestType.set_task_overrides || command == WsRequestType.compact_task)
-		return true;
-	return !action.isNull && [PausedActions].canFind(action.get);
-}
-
-bool rejectPausedTaskRequest(Client ws, WsMessage json, Nullable!TaskAction action,
-	void delegate(Client, WsMessage, string) finishTaskWrite, void delegate(Client, Data) reply)
-{
-	if (!rejectsPausedCommand(json.type, action))
-		return false;
-	enum reason = "Task is paused";
-	switch (json.type)
-	{
-		case WsRequestType.unsend_message:
-			reply(ws, SessionSteering.unsendError(json.tid, json.correlation_id, reason));
-			return true;
-		case WsRequestType.undo_task:
-			TaskMutationService.rejectUndoTask((Data data) => reply(ws, data), json, reason);
-			return true;
-		case WsRequestType.resume, WsRequestType.request_mcp_status, WsRequestType.mcp_reconnect, WsRequestType.mcp_toggle:
-			if (!json.correlation_id.length)
-				goto default;
-			goto case;
-		case WsRequestType.send_now, WsRequestType.set_task_overrides:
-			finishTaskWrite(ws, json, reason);
-			return true;
-		case WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft:
-			if (json.correlation_id.length)
-				goto case WsRequestType.set_task_overrides;
-			goto default;
-		default:
-			reply(ws, Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
-			return true;
 	}
 }
 
@@ -240,13 +173,11 @@ struct SessionSteeringHost
 	void delegate(int tid) activateRunningTurn;
 	void delegate(int tid, string subject, string reason) reportUnavailableAgent;
 	void delegate(Exception e) failFast;
-	bool delegate(int tid) isArchiveTransitioning;
 	bool delegate(const TaskData* td) reopensForUser;
 	void delegate(int tid, TaskStatus[] expectedFrom, TaskStatus to, TaskNotificationChange) transitionTaskFrom;
 	void delegate(int tid) pumpWorkflow;
 	bool delegate(ref TaskData task) taskCanStop;
 	void delegate(Client ws, WsMessage json, string error, string notice) finishTaskWrite;
-	string delegate(ref const TaskData td) taskLaunchRefusal;
 }
 
 final class SessionSteering
@@ -302,8 +233,8 @@ final class SessionSteering
 				host.sendTo(ws, Data(toJson(ErrorMessage("error", reason, tid)).representation));
 		}
 
-		resumeBrowserTask(tid, tid >= 0 ? host.getTask(tid) : null, host.isArchiveTransitioning(tid),
-			host.taskLaunchRefusal, host.taskSessionRunner(), host.historyPipeline(), &reply, () => onResumeGranted(tid));
+		resumeBrowserTask(tid, tid >= 0 ? host.getTask(tid) : null,
+			host.taskSessionRunner(), &reply, () => onResumeGranted(tid));
 	}
 
 	void onResumeGranted(int tid)
@@ -378,8 +309,7 @@ final class SessionSteering
 			host.sendTo(ws, unsendError(tid, nonce, message));
 		}
 		auto claude = cast(ClaudeCodeSession) host.taskSessionRunner().writableSession(tid);
-		if (claude is null)
-			return host.reply(ws, unsendError(tid, nonce, "Only messages queued in a running Claude session can be un-sent"));
+		assert(claude !is null);
 		auto uuid = td.unconsumedBrowserNativeSubmission(nonce);
 		if (uuid.length == 0)
 			return host.reply(ws, unsendError(tid, nonce, "The message was already delivered"));
@@ -413,8 +343,7 @@ final class SessionSteering
 		enforce(json.item_id.length, "send_now requires item_id");
 
 		auto claude = cast(ClaudeCodeSession) host.taskSessionRunner().writableSession(json.tid);
-		if (claude is null)
-			return host.finishTaskWrite(ws, json, "Only messages queued in a running Claude session can be sent now", null);
+		assert(claude !is null);
 
 		enum deliveredNotice = "The message is already being delivered.";
 		auto uuid = host.getTask(json.tid).unconsumedBrowserNativeSubmission(json.item_id);
@@ -452,8 +381,7 @@ final class SessionSteering
 		]);
 		// The person's decision, worded by CyDo.
 		auto target = host.taskSessionRunner().writableSession(tid);
-		if (target is null)
-			return;
+		assert(target !is null);
 		auto claim = host.taskSessionRunner().claimTurn(tid, TurnPurpose.mainWork);
 		host.sendKnownSystemMessage(tid, target, claim, KnownSystemMessageKind.approveRetry, text,
 			MessageSource.user).then((SubmissionOutcome outcome) {
@@ -744,91 +672,22 @@ version (unittest)
 	import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, TaskSessionRunnerHost;
 }
 
-@("un-send ignores unknown tasks and refuses tasks without a writable Claude session")
+@("Un-send and approve retry ignore unknown tasks")
 unittest
 {
-	TaskTable tasks;
-	tasks[1] = TaskData(1, "main", "/workspace/project");
-	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: tid => tid in tasks));
-	bool taskFound;
 	auto steering = new SessionSteering(SessionSteeringHost(
-		reply: (ws, payload) => (cast(TestClient) ws).sendForTest(payload),
-		getTask: (tid) {
-			auto task = tid in tasks;
-			taskFound = task !is null;
-			return task;
-		},
-		taskSessionRunner: () {
-			assert(taskFound, "Un-send inspected the session for a missing task");
-			return runner;
+		getTask: (int tid) {
+			assert(tid == 2);
+			return null;
 		},
 	));
 	auto socket = new TestClient;
 	scope (exit) socket.disconnect();
-
 	steering.unsendMessage(socket, WsMessage(type: WsRequestType.unsend_message, tid: 2));
-	assert(socket.sent.length == 0);
-
-	steering.unsendMessage(socket, WsMessage(type: WsRequestType.unsend_message, tid: 1, correlation_id: "queued"));
-	assert(socket.sent.length == 1);
-	auto error = jsonParse!ErrorMessage(socket.sent[0]);
-	assert(error.type == "error" && error.tid == 1);
-	assert(error.message == "Only messages queued in a running Claude session can be un-sent");
-	assert(error.operation == ErrorOperation.unsend_message && error.correlation_id == "queued");
-}
-
-@("approve-retry ignores unavailable tasks and leaves a task without a writable session idle")
-unittest
-{
-	import std.file : write;
-	import std.path : buildPath;
-
-	import cydo.foundation.testing : TestDir;
-	import cydo.server.task_prompts : TaskPromptsHost;
-
-	auto scratch = TestDir("cydo-steering-approve-retry");
-	write(buildPath(scratch.sub("prompts"), "approve_and_retry.md"), "Retry {{noun}} {{quoted}}.");
-	auto root = scratch.path;
-	TaskTable tasks;
-	tasks[1] = TaskData(1, "main", root);
-	size_t promptLookups;
-	auto prompts = new TaskPrompts(TaskPromptsHost(projectRepo: path => ProjectRepoResolution(path, false), promptSearchPath: (string projectPath) {
-		assert(projectPath == root);
-		++promptLookups;
-		return [root];
-	}));
-	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
-		getTask: tid => tid in tasks,
-		catalogChanged: (int) { assert(false, "Approve-retry claimed a turn"); },
-	));
-	auto steering = new SessionSteering(SessionSteeringHost(
-		reply: (ws, payload) => (cast(TestClient) ws).sendForTest(payload),
-		getTask: (tid) {
-			assert(tid >= 0, "Approve-retry looked up a negative task id");
-			return tid in tasks;
-		},
-		taskPrompts: prompts,
-		taskSessionRunner: () => runner,
-		sendKnownSystemMessage: delegate Promise!SubmissionOutcome(int, AgentSession,
-			TurnClaim, KnownSystemMessageKind, string, MessageSource) {
-			assert(false, "Approve-retry sent to a task without a writable session");
-		},
-	));
-	auto socket = new TestClient;
-	scope (exit) socket.disconnect();
-
 	foreach (tid; [-1, 2])
-	{
 		steering.approveRetry(socket, WsMessage(type: WsRequestType.approve_retry, tid: tid,
 			content: JSONFragment("not JSON")));
-		assert(promptLookups == 0 && socket.sent.length == 0);
-	}
-
-	assert(tasks[1].turns.quiescent);
-	steering.approveRetry(socket, WsMessage(type: WsRequestType.approve_retry, tid: 1,
-		content: JSONFragment(`{"tool_name":"Bash","input":{"command":"pwd"}}`)));
-	assert(promptLookups == 1);
-	assert(tasks[1].turns.quiescent && socket.sent.length == 0);
+	assert(socket.sent.length == 0);
 }
 
 @("compaction reminders leave unknown and in-flight tasks alone")

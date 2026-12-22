@@ -1150,8 +1150,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private void delegate() onHeldReaped_;
 	private void delegate() onPublishedStateChanged_;
 	private void delegate() nativeIdleChanged_, nativeScopeChanged_;
-	private bool lastNativeIdle_, lastNativeTreeIdle_;
-	private bool lastNativeScopeBound_ = true;
+	private bool publishedNativeIdle_, publishedNativeTreeIdle_;
+	private bool publishedNativeScopeBound_ = true;
 	private bool scopeContentChanged_;
 	private void delegate() onToolCallsAbandoned_;
 	private void delegate() onToolCallsClosed_;
@@ -1171,10 +1171,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		cuts_ = new AgyCutTracker(systemKeyword);
 		translator_ = new AgyUpdateTranslator(false, config.model, config.effort, cuts_);
 		output_ = new SessionOutput;
-		output_.onHoldChanged = () {
-			if (!output_.hasHeldOutput)
-				notifyNativeHistoryState();
-		};
+		output_.onQueueSettled = &notifyInputState;
 		// agy 1.5.31 native replay emits a single failed tool_call with full output, so no cancel-pair tracking is needed.
 		replayTranslator_ = new AgyUpdateTranslator(replayMode: true, cuts: cuts_);
 		onNextTick(socketManager, { async({ startSession(spawnWorker); }).ignoreResult(); });
@@ -1517,6 +1514,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			else
 			{
 				lifecycle_.opened();
+				notifyPublishedStateChanged(); // Pause is no longer refused as starting.
 				finishSessionStart(toJson(openingSource_));
 				openingSource_ = null;
 				if (resumeSessionId_.length)
@@ -2182,51 +2180,46 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		inputStateObserver_.bind(inputState, modelChangeAdmissible(), callback);
 	}
 
-	void notifyInputState()
-	{
-		const closed = inputClosed;
-		if (closed != publishedInputClosed_)
-		{
-			publishedInputClosed_ = closed;
-			inputStateObserver_.announce(inputState, modelChangeAdmissible());
-		}
-		else
-			inputStateObserver_.update(inputState, modelChangeAdmissible());
-		notifyNativeHistoryState();
-	}
-
-	@property bool nativeHistoryIdle()
-	{
-		return lifecycle_.phase == AgyPhase.ready && !inputClosed && lifecycle_.outstanding.isNull
-			&& !pendingPrompts_.length && !output_.hasHeldOutput;
-	}
-
-	@property bool nativeHistoryTreeIdle()
-	{
-		return nativeHistoryIdle && (subagentRuns_ is null || !subagentRuns_.anyRunning);
-	}
-
+	// Readers see the last announced sample, never a live value nobody published.
+	@property bool nativeHistoryIdle() { return publishedNativeIdle_; }
+	@property bool nativeHistoryTreeIdle() { return publishedNativeTreeIdle_; }
 	@property bool preservesPreUndoHistory() { return true; }
 	@property void onNativeHistoryIdleChanged(void delegate() callback) { nativeIdleChanged_ = callback; }
 	@property void onNativeUndoScopeChanged(void delegate() callback) { nativeScopeChanged_ = callback; }
 
-	package(cydo) bool nativeUndoScopeBound() const
+	package(cydo) bool nativeUndoScopeBound() const { return publishedNativeScopeBound_; }
+
+	private struct NativeHistoryState
 	{
-		return steer_ is null && !output_.hasHeldOutput;
+		bool idle, treeIdle, scopeBound;
 	}
 
-	private void notifyNativeHistoryState()
+	private NativeHistoryState sampleNativeHistory()
 	{
-		const idle = nativeHistoryIdle;
-		const treeIdle = nativeHistoryTreeIdle;
-		const bound = nativeUndoScopeBound;
-		const notifyIdle = idle != lastNativeIdle_ || treeIdle != lastNativeTreeIdle_;
-		const notifyScope = bound != lastNativeScopeBound_ || (bound && scopeContentChanged_);
-		lastNativeIdle_ = idle;
-		lastNativeTreeIdle_ = treeIdle;
-		lastNativeScopeBound_ = bound;
-		if (bound)
+		const idle = persistedSessionId_.length != 0 && lifecycle_.phase == AgyPhase.ready
+			&& !inputClosed && lifecycle_.outstanding.isNull
+			&& !pendingPrompts_.length && !output_.hasHeldOutput;
+		return NativeHistoryState(idle, idle && (subagentRuns_ is null || !subagentRuns_.anyRunning),
+			steer_ is null && !output_.hasHeldOutput);
+	}
+
+	void notifyInputState()
+	{
+		const closed = inputClosed;
+		const live = sampleNativeHistory();
+		const notifyIdle = live.idle != publishedNativeIdle_ || live.treeIdle != publishedNativeTreeIdle_;
+		const notifyScope = live.scopeBound != publishedNativeScopeBound_ || (live.scopeBound && scopeContentChanged_);
+		const announce = closed != publishedInputClosed_ || notifyIdle;
+		publishedInputClosed_ = closed;
+		publishedNativeIdle_ = live.idle;
+		publishedNativeTreeIdle_ = live.treeIdle;
+		publishedNativeScopeBound_ = live.scopeBound;
+		if (live.scopeBound)
 			scopeContentChanged_ = false;
+		if (announce)
+			inputStateObserver_.announce(inputState, modelChangeAdmissible());
+		else
+			inputStateObserver_.update(inputState, modelChangeAdmissible());
 		if (notifyIdle && nativeIdleChanged_)
 			output_.afterHeld(nativeIdleChanged_);
 		if (notifyScope && nativeScopeChanged_)
@@ -4479,6 +4472,18 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 		return result;
 	}
 
+	/// Every native readiness change must be sampled by the time work drains.
+	void assertNativeHistorySampled()
+	{
+		auto owner = cast(AgySession) session;
+		if (owner is null)
+			return;
+		const published = AgySession.NativeHistoryState(owner.nativeHistoryIdle,
+			owner.nativeHistoryTreeIdle, owner.nativeUndoScopeBound);
+		assert(published == owner.sampleNativeHistory(),
+			format("Unsampled native history: published %s, live %s", published, owner.sampleNativeHistory()));
+	}
+
 	void reply(string result = "{}", FakeAcpConnection peer = null, bool error = false)
 	{
 		import ae.utils.jsonrpc : JsonRpcRequest;
@@ -4495,6 +4500,7 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 				peer.feed(format(`{"jsonrpc":"2.0","id":%s,"%s":%s}`,
 					toJson(request.id), error ? "error" : "result", result));
 				socketManager.loop();
+				assertNativeHistorySampled();
 				return;
 			}
 		}
@@ -4506,6 +4512,7 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 		auto raw = format(`{"jsonrpc":"2.0","id":%s,"%s":%s}`, id, error ? "error" : "result", body);
 		conn.feed(raw);
 		socketManager.loop();
+		assertNativeHistorySampled();
 		return raw;
 	}
 
@@ -4550,6 +4557,7 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 			id, payload);
 		conn.feed(raw);
 		socketManager.loop();
+		assertNativeHistorySampled();
 		return raw;
 	}
 
@@ -4779,7 +4787,7 @@ unittest
 	f.reply(`{"sessionId":"X"}`);
 	assert(f.session.pauseUnavailable == "Agent scope unavailable");
 	// Opening the session changes both input readiness and pause availability.
-	assert(availability == ["Agent scope unavailable", "Agent scope unavailable"]);
+	assert(availability == ["Agent scope unavailable", "Agent scope unavailable", "Agent scope unavailable"]);
 
 	f.session.end(EndMode.terminate);
 	f.finish();
@@ -8298,6 +8306,7 @@ version (unittest)
 		f.conn.feed(format(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}`,
 			id, update));
 		socketManager.loop();
+		f.assertNativeHistorySampled();
 	}
 
 	private void completeAgySpawn(AgyLifecycleFixture f, string parent, string call, string kind)
@@ -8342,6 +8351,7 @@ version (unittest)
 				f.conn.feed(format(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"%s"}}`,
 					toJson(request.id), stopReason));
 				socketManager.loop();
+				f.assertNativeHistorySampled();
 				return;
 			}
 		}

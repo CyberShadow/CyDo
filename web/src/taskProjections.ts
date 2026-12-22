@@ -453,8 +453,7 @@ export function sessionChrome(task: TaskState) {
     contextUsage: task.contextUsage,
     trackedFiles: task.trackedFiles,
     undoResult: task.undoResult,
-    undoApplying:
-      !!task.capabilities?.undo && task.undoPending?.kind === "applying",
+    undoApplying: task.undoPending?.kind === "applying",
     workspace: task.workspace,
     hasMessages: task.messages.length > 0,
     hasRetainedMessages:

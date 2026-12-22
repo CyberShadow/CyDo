@@ -1511,8 +1511,14 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 
 	private bool nativeHistoryReady()
 	{
-		return sessionReady_ && !inputClosed && nativeUndoScopeBound && !busy;
+		return nativeHistoryBoundaryIdle && !manualCompactionInProgress;
 	}
+
+	@property bool nativeHistoryBoundaryIdle()
+	{
+		return sessionReady_ && !inputClosed && nativeUndoScopeBound && !core.runOpen;
+	}
+
 	@property void onNativeHistoryIdleChanged(void delegate() callback) { nativeIdleChanged = callback; }
 	@property void onNativeUndoScopeChanged(void delegate() callback) { nativeScopeChanged = callback; }
 
@@ -1554,8 +1560,28 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 		return ledger.hasDispatched;
 	}
 
+	private bool publishedHistoryBoundaryIdle;
+	package(cydo) void delegate() onHistoryAdmissionChanged;
+
+	private void publishHistoryBoundaryIdle()
+	{
+		const ready = nativeHistoryBoundaryIdle;
+		if (ready != publishedHistoryBoundaryIdle)
+		{
+			publishedHistoryBoundaryIdle = ready;
+			notifyHistoryAdmissionChanged();
+		}
+	}
+
+	private void notifyHistoryAdmissionChanged()
+	{
+		if (onHistoryAdmissionChanged)
+			onHistoryAdmissionChanged();
+	}
+
 	private void notifyNativeState(bool beforeBound, bool beforeIdle)
 	{
+		publishHistoryBoundaryIdle();
 		const contentPublished = scopeContentChanged && !output_.hasHeldOutput;
 		const notifyScope = contentPublished || beforeBound != nativeUndoScopeBound;
 		const notifyIdle = beforeIdle != nativeHistoryIdle;
@@ -1787,6 +1813,7 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 		scopes = new CopilotAgentScopes;
 		subagentRuns = new CopilotSubagentRuns(sessionId, (string method, string params) => server.sendRequest(method, params));
 		subagentRuns.onHistoryBusyChanged = () {
+			notifyHistoryAdmissionChanged();
 			if (nativeIdleChanged)
 				output_.afterHeld(nativeIdleChanged);
 		};
@@ -2098,8 +2125,9 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 				end_reason: interrupted ? TurnEndReason.interrupted : TurnEndReason.completed);
 			if (failure && !interrupted)
 				result = TurnResultEvent(subtype: "error", is_error: true, errors: [failure.msg]);
-			emitEvent(toJson(result));
 			manualCompaction = null;
+			notifyHistoryAdmissionChanged();
+			emitEvent(toJson(result));
 		});
 	}
 
@@ -2255,7 +2283,14 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 		return agent.length ? subagentRuns.promoteToBackground(agent) : null;
 	}
 
-	@property void onOutput(void delegate(TranslatedEvent) dg) { output_.sink = dg; }
+	@property void onOutput(void delegate(TranslatedEvent) dg)
+	{
+		output_.sink = dg is null ? null : (TranslatedEvent row) {
+			// A send barrier can read admission while held output is draining.
+			publishHistoryBoundaryIdle();
+			dg(row);
+		};
+	}
 	@property string startupFailure() { return startupFailure_; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	@property Nullable!ExecFailure execFailure() { return execFailure_; }
@@ -5410,11 +5445,16 @@ unittest
 		TurnEndReason[] reasons;
 		string[] cleanup;
 		size_t abandonments;
+		bool publishedIdle = session.nativeHistoryBoundaryIdle;
+		session.onHistoryAdmissionChanged = { publishedIdle = session.nativeHistoryBoundaryIdle; };
 		session.onToolCallsAbandoned = () { ++abandonments; };
 		session.onOutput = (row) {
 			const head = translatedEventHead(row.translated);
 			if (head.type == "turn/result")
+			{
+				assert(publishedIdle && session.nativeHistoryBoundaryIdle);
 				reasons ~= jsonParse!TurnResultEvent(row.translated).end_reason;
+			}
 			if (head.type == "item/completed" || head.type == "item/result")
 			{
 				assert(reasons.length == 0, "Tool cleanup must precede the interrupted turn result");

@@ -15,7 +15,7 @@ import ae.utils.promise : Promise, resolve;
 import ae.utils.promise.concurrency : threadAsync;
 
 import cydo.runtime.launch.sandbox : sharedTmpBaseDir, sharedTmpBasePath;
-import cydo.domain.tasks.model : ArchiveState, TaskData, taskArchiveState;
+import cydo.domain.tasks.model : ArchiveState, CatalogObserver, HistoryLeaseKind, TaskData, taskArchiveState;
 import cydo.domain.tasks.model : worktreePathForTaskDir;
 import cydo.protocol : TaskStatus;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
@@ -53,10 +53,12 @@ struct ArchiveManagerHost
 	string delegate(int tid, string workspace, string projectPath) tryTaskDir;
 	bool delegate(int tid, bool archived, bool archiving) updateTaskState;
 	void delegate(int tid, bool archived) persistArchived;
+	void delegate(int tid) runningWorkChanged;
 	void delegate(Client ws, int tid, string message) sendError;
 	void delegate(Client ws, int tid, string message) sendAsyncError;
 	void delegate(int tid, bool archived) markArchiveQueued;
 	int delegate(int childTid) pendingBatchParent;
+	int[] delegate() pendingBatchChildren;
 }
 
 struct WorktreeOp
@@ -104,7 +106,7 @@ private struct ArchivePlanning
 	ArchiveTaskSnapshot[] pendingRows;
 }
 
-class ArchiveManager
+class ArchiveManager : CatalogObserver
 {
 	private struct ArchiveRequest
 	{
@@ -115,6 +117,8 @@ class ArchiveManager
 
 	private TreeTurns turns_;
 	private ArchiveManagerHost host_;
+	private int[][int] targetsByRunningTask_;
+	private bool[int][int] runningByTarget_;
 	private Promise!ArchiveState delegate(ArchiveExecutionPlan) runPlan_;
 
 	this(ArchiveManagerHost host, TreeTurns turns,
@@ -125,10 +129,126 @@ class ArchiveManager
 		runPlan_ = runPlan !is null ? runPlan : &executeTransitionPlan;
 	}
 
+	void setSharedTmpBase(string path) { host_.sharedTmpBase = path; }
+
 	bool isTransitioning(int tid)
 	{
 		ArchiveTaskSnapshot task;
 		return host_.tryGetTask(tid, task) && task.archiving;
+	}
+
+	override void taskChanged(int tid)
+	{
+		auto before = targetsByRunningTask_.get(tid, null);
+		ArchiveTaskSnapshot row;
+		const running = host_.tryGetTask(tid, row) && row.running;
+		if (!running && !before.length)
+			return;
+
+		int[] targets;
+		if (running)
+			for (auto target = tid; target > 0 && host_.tryGetTask(target, row); target = row.parentTid)
+				if (target == tid || !row.virtualResource)
+					targets ~= target;
+		if (before == targets)
+			return;
+
+		import std.algorithm : canFind;
+		foreach (target; before)
+			if (!targets.canFind(target))
+			{
+				runningByTarget_[target].remove(tid);
+				if (!runningByTarget_[target].length)
+					runningByTarget_.remove(target);
+			}
+		foreach (target; targets)
+			runningByTarget_[target][tid] = true;
+		if (running)
+			targetsByRunningTask_[tid] = targets;
+		else
+			targetsByRunningTask_.remove(tid);
+		foreach (target; before)
+			if (!targets.canFind(target))
+				publishRunningWorkChange(target);
+		foreach (target; targets)
+			if (!before.canFind(target))
+				publishRunningWorkChange(target);
+	}
+
+	private void publishRunningWorkChange(int tid)
+	{
+		if (host_.runningWorkChanged)
+			host_.runningWorkChanged(tid);
+	}
+
+	private static string runningRefusal(int tid, bool archiving)
+	{
+		return format!"Cannot %s: task %d is still running"(archiving ? "archive" : "unarchive", tid);
+	}
+
+	string runningWorkRefusal(int tid, bool archived)
+	{
+		if (archived)
+			return null;
+		int blocker;
+		if (auto members = tid in runningByTarget_)
+			foreach (childTid, _; *members)
+				if (!blocker || childTid < blocker)
+					blocker = childTid;
+		return blocker ? runningRefusal(blocker, true) : null;
+	}
+
+	string archiveRefusal(int tid, bool archived)
+	{
+		if (auto reason = runningWorkRefusal(tid, archived))
+			return reason;
+		return pendingResultRefusal(tid, archived);
+	}
+
+	void pendingBatchOwnerChanged(int tid)
+	{
+		ArchiveTaskSnapshot row;
+		for (auto target = tid; target > 0 && host_.tryGetTask(target, row); target = row.parentTid)
+			if (target == tid || !row.virtualResource)
+				publishRunningWorkChange(target);
+	}
+
+	string pendingResultRefusal(int tid, bool archived)
+	{
+		if (archived || !host_.pendingBatchChildren)
+			return null;
+		auto children = host_.pendingBatchChildren();
+		if (!children.length)
+			return null;
+		ArchiveTaskSnapshot target;
+		if (!host_.tryGetTask(tid, target))
+			return null;
+
+		int blocker;
+		foreach (child; children)
+			for (auto current = child; current > 0; )
+			{
+				ArchiveTaskSnapshot row;
+				assert(host_.tryGetTask(current, row));
+				if (current == tid)
+				{
+					if ((child == tid || !target.virtualResource) && (!blocker || child < blocker))
+						blocker = child;
+					break;
+				}
+				auto state = taskArchiveState(row.archived, row.virtualResource);
+				if (current == child ? state.effective : state.inheritedByChildren)
+					break;
+				current = row.parentTid;
+			}
+		return blocker ? pendingResultReason(blocker) : null;
+	}
+
+	private string pendingResultReason(int tid)
+	{
+		if (auto parentTid = host_.pendingBatchParent(tid))
+			return format!"Task %d cannot be archived yet: its parent task %d has not received its result."(tid, parentTid);
+		return null;
 	}
 
 	void handleSetArchived(Client ws, int tid, bool archived)
@@ -144,11 +264,7 @@ class ArchiveManager
 			task.archiving ? "true" : "false",
 			task.workspace,
 			task.projectPath);
-		if (task.archiving)
-		{
-			host_.sendError(ws, tid, "Archive operation already in progress");
-			return;
-		}
+		assert(!task.archiving);
 
 		if (task.archived == archived)
 			return;
@@ -203,20 +319,31 @@ class ArchiveManager
 			return refuse(format!"Archive operation failed: %s"(e.msg));
 		}
 
-		auto verb = archived ? "archive" : "unarchive";
 		if (archived)
+		{
+			int blocker;
 			foreach (candidate; planning.stateRows)
-				if (candidate.running)
-					return refuse(format!"Cannot %s: task %d is still running"(verb, candidate.tid));
+				if (candidate.running && (!blocker || candidate.tid < blocker))
+					blocker = candidate.tid;
+			if (blocker)
+				return refuse(runningRefusal(blocker, true));
+		}
+		if (archived)
+		{
+			if (host_.pendingBatchChildren)
+			{
+				if (auto reason = pendingResultRefusal(tid, false))
+					return refuse(reason);
+			}
+			else
+				foreach (candidate; planning.pendingRows)
+					if (auto reason = pendingResultReason(candidate.tid))
+						return refuse(reason);
+		}
 		foreach (resource; planning.plan.resources())
 			foreach (userTid; resourceUsers(tasks, resource))
 				if (tasks[userTid].running)
-					return refuse(format!"Cannot %s: task %d is still running"(verb, userTid));
-		if (archived)
-			foreach (candidate; planning.pendingRows)
-				if (auto parentTid = host_.pendingBatchParent(candidate.tid))
-					return refuse(format!"Task %d cannot be archived yet: its parent task %d has not received its result."
-						(candidate.tid, parentTid));
+					return refuse(runningRefusal(userTid, archived));
 
 		if (!host_.updateTaskState(tid, archived, true))
 			return resolve();
@@ -1124,13 +1251,13 @@ unittest // A queued archive under an archived root checks running descendants b
 	assert(fixture.writes == [tuple(root, true)]);
 }
 
-unittest // Either goal is rejected when a request for the task is already queued.
+unittest // A child is marked archiving while its request is queued behind the root.
 {
 	import std.typecons : tuple;
 
 	enum root = 1, child = 2;
 	auto gitEnv = testGitEnvironment();
-	auto scratch = TestDir("archive-queued-duplicate");
+	auto scratch = TestDir("archive-queued-child");
 	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
 	fixture.addTask(root);
 	fixture.addTask(child, root);
@@ -1138,15 +1265,11 @@ unittest // Either goal is rejected when a request for the task is already queue
 	fixture.hold(root, ArchiveState.Archived);
 	fixture.request(root, true);
 	fixture.request(child, true);
-	fixture.request(child, true);
-	fixture.request(child, false);
 	drainNextTicks();
-
-	auto duplicate = tuple(child, "Archive operation already in progress");
-	assert(fixture.errors == [duplicate, duplicate]);
+	assert(fixture.tasks[child].archiving);
 
 	fixture.release();
-	assert(fixture.errors == [duplicate, duplicate]);
+	assert(fixture.errors.length == 0);
 	assert(fixture.plans == [tuple(root, ArchiveState.Archived), tuple(child, ArchiveState.Archived)]);
 	assert(fixture.writes == [tuple(root, true), tuple(child, true)]);
 	assert(fixture.tasks[child].archived && !fixture.tasks[child].archiving);
@@ -1228,7 +1351,7 @@ unittest // An archive waits for a worktree creator holding the root's turn.
 	assert(!exists(checkout) && !fixture.registeredWorktree(root));
 }
 
-unittest // A second archive request in the same tick is rejected on an initially free root.
+unittest // An initially free root is marked archiving before the queued turn runs.
 {
 	import std.typecons : tuple;
 
@@ -1239,11 +1362,10 @@ unittest // A second archive request in the same tick is rejected on an initiall
 	fixture.addTask(root);
 
 	fixture.request(root, true);
-	fixture.request(root, true);
-	assert(fixture.errors == [tuple(root, "Archive operation already in progress")]);
+	assert(fixture.tasks[root].archiving);
 
 	socketManager.loop();
-	assert(fixture.errors.length == 1);
+	assert(fixture.errors.length == 0);
 	assert(fixture.plans == [tuple(root, ArchiveState.Archived)]);
 	assert(fixture.writes == [tuple(root, true)]);
 	assert(fixture.tasks[root].archived && !fixture.tasks[root].archiving);
@@ -1399,7 +1521,7 @@ unittest
 	task.worktreeTid = child;
 	void changed(int tid) { fixture.tasks[tid] = archiveTaskSnapshot(task, false); }
 
-	task.acquireHistoryOperation(&changed);
+	task.acquireHistoryOperation(HistoryLeaseKind.mutation, &changed);
 	fixture.request(child, true);
 	socketManager.loop();
 	fixture.request(root, true);
@@ -1411,7 +1533,7 @@ unittest
 	assert(fixture.writes.length == 0);
 	assert(fixture.registeredWorktree(root) && fixture.registeredWorktree(child));
 
-	task.releaseHistoryOperation(&changed);
+	task.releaseHistoryOperation(HistoryLeaseKind.mutation, &changed);
 	fixture.request(child, true);
 	socketManager.loop();
 	fixture.request(root, true);

@@ -1068,12 +1068,12 @@ unittest
 		correlation_id: "remove-image");
 	app.handleWsMessage(socket.client, toJson(remove));
 	assert(socket.sent.length == 1);
-	assertTaskWriteResult(socket.sent[0], remove, "This task does not support remove_draft_images");
+	assertTaskWriteResult(socket.sent[0], remove, "This kind of task does not support drafts");
 
 	foreach (command; ["set_ask_user_draft", "set_permission_draft"])
 	{
 		app.handleWsMessage(socket.client, toJson(WsMessage(type: to!WsRequestType(command), tid: tid)));
-		assert(jsonParse!ErrorMessage(socket.sent[$ - 1]).message == "This task does not support " ~ command);
+		assert(jsonParse!ErrorMessage(socket.sent[$ - 1]).message == "This kind of task does not support answering prompts");
 	}
 	assert(socket.sent.length == 3);
 
@@ -3466,8 +3466,8 @@ unittest
 		readHistorySnapshot: &app.historyPipeline.readHistorySnapshot,
 		historySourceAgent: (const TaskData* task) => app.taskAgent(task, true),
 
-		admitTaskAction: (int tid, TaskAction action) {
-			auto decision = app.admitTaskAction(tid, action);
+		admitTaskAction: (int tid, TaskAction action, OwnHistoryLease own) {
+			auto decision = app.admitTaskAction(tid, action, own);
 			assert(decision.admitted && decision.launchTid == owner.tid);
 			if (rejectDestination)
 				decision.refusal = TaskRefusal(TaskRefusal.Kind.destination, "Fork failed: Test destination rejection");

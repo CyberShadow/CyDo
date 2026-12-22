@@ -13,7 +13,7 @@ unittest
 	auto host = new OpencodeRunHost((string) => Promise!void.init);
 	NativeRunView[] seen;
 	auto watch = host.watch("child", (view) { seen ~= view; });
-	host.update("child", NativeRunView(running: true));
+	host.update("child", NativeRunView(running: true), () {});
 	host.hostGone();
 	assert(seen == [
 		NativeRunView.init,

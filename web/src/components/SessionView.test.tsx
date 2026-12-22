@@ -1034,6 +1034,31 @@ it("requires the approve_retry capability to retry a denied tool call", async ()
   });
 });
 
+it.each([
+  { name: "paused", paused: true, approve: false },
+  { name: "ending", alive: false, ending: true, approve: true },
+  { name: "native undo in flight", approve: false },
+])("hides Approve & retry when $name", ({ approve, ...task }) => {
+  const root = roots.create();
+  roots.render(
+    session(
+      {
+        ...deniedReadTask,
+        ...task,
+        capabilities: { ...testTaskCapabilities, approve_retry: approve },
+      },
+      false,
+      undefined,
+      undefined,
+      undefined,
+      { onApproveRetry: vi.fn() },
+    ),
+    root,
+  );
+  expect(root.querySelector(".tool-denial")).not.toBeNull();
+  expect(root.querySelector(".approve-retry-btn")).toBeNull();
+});
+
 it("disables approving a retry in a live browse-only task", () => {
   const root = roots.create();
   roots.render(

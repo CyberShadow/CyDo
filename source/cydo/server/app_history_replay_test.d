@@ -1540,7 +1540,7 @@ unittest
 	auto reply = jsonParse!TaskWriteResultMessage(payload);
 	assert(reply.type == "task_write_result" && reply.tid == tid
 		&& reply.correlation_id == "send-now-request", payload);
-	assert(reply.error == "This task does not support send_now" && !reply.notice.length, payload);
+	assert(reply.error == "This agent does not support sending queued messages now" && !reply.notice.length, payload);
 }
 
 @("The disk scan uses fork accounting for a root hosting its child's worktree")
