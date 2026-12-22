@@ -100,6 +100,7 @@ agents:
       const reloaded = await client.reloadHistory(tid);
       const diagnostics = returnedDiagnostic(reloaded);
       assert.equal(diagnostics.length, 1);
+      assert.equal(diagnostics[0]!.diagnostic?.severity, "warning");
       assert.deepEqual(diagnostics[0]!.content, [
         {
           type: "text",

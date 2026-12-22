@@ -1818,6 +1818,26 @@ unittest
 	assertUnavailableAgentReminder(fixture, removedTestAgentReason);
 }
 
+@("Title generation reports a removed agent as a warning")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto task = fixture.tid in app.tasks;
+	task.agentName = "removed";
+	app.initializeDerivedTextJobs();
+
+	app.derivedTextJobs.generateTitle(fixture.tid, "hello");
+
+	assert(task.history.length == 1);
+	auto diagnostic = jsonParse!TaskDiagnosticEvent(
+		parseRawTaskEnvelope(task.history.lastEventContents()).event);
+	assert(diagnostic.subject == "Title generation skipped" && diagnostic.body == removedTestAgentReason);
+	assert(diagnostic.severity == TaskDiagnosticSeverity.warning);
+}
+
 @("A live browser send rejects a name reconfigured as a pool before a native session ID arrives")
 unittest
 {

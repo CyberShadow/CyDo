@@ -1841,7 +1841,7 @@ unittest // A privileged refusal during restart settles the restored batch.
 				child.status = to;
 				app.persistence.setStatus(id, cast(string) to);
 			},
-			appendTaskDiagnostic: (int id, string subject, string body) {
+			appendTaskDiagnostic: (int id, string subject, string body, TaskDiagnosticSeverity severity) {
 				assert(id == f.deleted && subject == "Failed to resume session");
 
 				diagnostic = body;
@@ -3865,9 +3865,11 @@ unittest
 			assert(task.draft == "a\n\nb\n\ncomposer" && task.draftRev == 2);
 			assert(task.outbox.length == 0 && task.draftImages.length == 1);
 			assert(task.draftImages[0].id == "photo");
-			auto diagnostic = parseJSON(task.history.lastEventContents())["event"];
-			assert(diagnostic["subject"].str == "Message returned to the composer");
-			assert(diagnostic["body"].str == "The server restarted before the message was sent");
+			auto diagnostic = jsonParse!TaskDiagnosticEvent(
+				parseRawTaskEnvelope(task.history.lastEventContents()).event);
+			assert(diagnostic.subject == "Message returned to the composer");
+			assert(diagnostic.body == "The server restarted before the message was sent");
+			assert(diagnostic.severity == TaskDiagnosticSeverity.warning);
 		}
 	};
 

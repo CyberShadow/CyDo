@@ -30,7 +30,7 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind, systemMes
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher;
 import cydo.server.task_resume : resumeBrowserTask;
 import cydo.protocol : CydoMeta, CompactOperation, CompactionMechanism, ContentBlock, DeniedCall, ErrorMessage, ErrorOperation,
-	KillScope, RetryCommandInput, TaskResourceKind, TaskStatus, TranslatedEvent,
+	KillScope, RetryCommandInput, TaskDiagnosticSeverity, TaskResourceKind, TaskStatus, TranslatedEvent,
 	UserMessageConsumedEvent, WsMessage, WsRequestType;
 import cydo.runtime.config : CydoConfig;
 import cydo.server.runtime_state : RuntimeState;
@@ -630,7 +630,7 @@ final class SessionSteering
 			// Publish after the compaction event reaches history and clients.
 			onNextTick(socketManager, {
 				host.historyPipeline().appendTaskDiagnostic(tid,
-					"Failed to deliver post-compaction reminder", reason);
+					"Failed to deliver post-compaction reminder", reason, TaskDiagnosticSeverity.warning);
 				host.taskList.catalogChanged(tid);
 			});
 			return false;

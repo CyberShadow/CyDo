@@ -1863,35 +1863,38 @@ class HistoryEventPipeline
 		appendAndBroadcastTaskEvent(tid, ev);
 	}
 
-	void appendTaskDiagnostic(int tid, string subject, string body)
+	void appendTaskDiagnostic(int tid, string subject, string body,
+		TaskDiagnosticSeverity severity = TaskDiagnosticSeverity.error)
 	{
-		appendTaskDiagnosticWithSource(tid, subject, body, null);
+		appendTaskDiagnosticWithSource(tid, subject, body, null, severity);
 	}
 
-	void appendTaskDiagnosticWithSource(int tid, string subject, string body, string raw)
+	void appendTaskDiagnosticWithSource(int tid, string subject, string body, string raw,
+		TaskDiagnosticSeverity severity)
 	{
-		appendDiagnostic(tid, subject, body, true, raw: raw);
+		appendDiagnostic(tid, subject, body, severity, true, raw: raw);
 	}
 
-	void retainTaskDiagnostic(int tid, string subject, string body)
+	void retainTaskDiagnostic(int tid, string subject, string body, TaskDiagnosticSeverity severity)
 	{
-		appendDiagnostic(tid, subject, body, true, false);
+		appendDiagnostic(tid, subject, body, severity, true, false);
 	}
 
 	void appendLoadDiagnostic(int tid, string subject, string body)
 	{
-		appendDiagnostic(tid, subject, body, false);
+		appendDiagnostic(tid, subject, body, TaskDiagnosticSeverity.error, false);
 	}
 
-	private void appendDiagnostic(int tid, string subject, string body, bool retain, bool publish = true, string raw = null)
+	private void appendDiagnostic(int tid, string subject, string body, TaskDiagnosticSeverity severity,
+		bool retain, bool publish = true, string raw = null)
 	{
 		import std.datetime : Clock;
 
 		if (host_.getTask(tid) is null)
 			return;
 		auto event = TranslatedEvent(
-			toJson(TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.error,
-				subject: subject, body: body)), raw, AbsTime(Clock.currStdTime));
+			toJson(TaskDiagnosticEvent(severity: severity, subject: subject, body: body)),
+			raw, AbsTime(Clock.currStdTime));
 		event.retainAcrossReload = retain;
 		appendAndBroadcastTaskEvent(tid, event, publish: publish);
 	}

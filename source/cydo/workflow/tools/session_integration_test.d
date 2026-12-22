@@ -26,7 +26,7 @@ import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.session : AgentSubmissionReceipt, AgentSession, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.mcp.tool_descriptions : ToolDescriptionViolation;
-import cydo.protocol : CydoMeta, ContentBlock, TranslatedEvent, TaskStatus, WsMessage, WsRequestType;
+import cydo.protocol : CydoMeta, ContentBlock, TaskDiagnosticSeverity, TranslatedEvent, TaskStatus, WsMessage, WsRequestType;
 import cydo.runtime.config : AgentDriver, CydoConfig, UnsandboxedCommandExecution;
 import cydo.runtime.launch.sandbox_materialization : taskTmpHostPath;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, ProcessLaunch;
@@ -391,7 +391,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					if (json["type"].str == "turn/result")
 						turnReports ~= json["result"].str;
 				},
-				appendTaskDiagnostic: (int tid, string subject, string body) {
+				appendTaskDiagnostic: (int tid, string subject, string body, TaskDiagnosticSeverity severity) {
 					if (subject == "Conversation not saved")
 					{
 						assert(tasks[tid].firstSubmissionAccepted && !tasks[tid].agentSessionId.length);

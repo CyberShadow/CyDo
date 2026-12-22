@@ -629,7 +629,8 @@ struct TaskSessionRunnerHost
 	void delegate(int tid, TranslatedEvent event) appendResourceEvent;
 	void delegate(int owner) resourceOwnerBindingChanged;
 	void delegate(int tid) mcpStatusChanged;
-	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
+	void delegate(int tid, string subject, string body,
+		TaskDiagnosticSeverity severity = TaskDiagnosticSeverity.error) appendTaskDiagnostic;
 	void delegate(int tid) catalogChanged;
 	void delegate(int tid, bool classifyOnly) liveModelReady;
 	void delegate(int tid, string reason) taskLaunchFailed;
@@ -1327,12 +1328,14 @@ class TaskSessionRunner
 		void scanFailed(Exception error)
 		{
 			if (host_.getTask(tid) !is null && !host_.shuttingDown())
-				host_.appendTaskDiagnostic(tid, "Scheduled disk usage check failed", error.msg);
+				host_.appendTaskDiagnostic(tid, "Scheduled disk usage check failed", error.msg,
+					TaskDiagnosticSeverity.warning);
 		}
 		void sendFailed(Exception error)
 		{
 			if (host_.getTask(tid) !is null && !host_.shuttingDown())
-				host_.appendTaskDiagnostic(tid, "Failed to request scheduled disk cleanup", error.msg);
+				host_.appendTaskDiagnostic(tid, "Failed to request scheduled disk cleanup", error.msg,
+					TaskDiagnosticSeverity.warning);
 		}
 		Promise!DiskEvaluation scan;
 		try
@@ -5264,7 +5267,7 @@ public:
 			wakeInterruptedSession(tid, target => resolve()).then(() {
 				host_.appendTaskDiagnostic(tid, "Agent killed for memory",
 					notice.reason() ~ "; resumed automatically (" ~ notice.attempt.to!string
-					~ " of " ~ maxMemoryKillResumes.to!string ~ ")");
+					~ " of " ~ maxMemoryKillResumes.to!string ~ ")", TaskDiagnosticSeverity.warning);
 				host_.pump(tid);
 			}).ignoreResult();
 		}
@@ -7318,7 +7321,7 @@ unittest
 			auto session = cast(ClaudeCodeSession) runner.sessionForTask(1);
 			auto executable = task.launch.executablePath;
 			int diagnostics;
-			runner.host_.appendTaskDiagnostic = (int tid, string subject, string body) {
+			runner.host_.appendTaskDiagnostic = (int tid, string subject, string body, TaskDiagnosticSeverity severity) {
 				assert(tid == 1 && subject == "Agent startup failed" && body == markdownLiteral(session.startupFailure));
 				++diagnostics;
 			};
@@ -7692,7 +7695,7 @@ unittest
 			enum failure = "thread setup rejected";
 			int diagnostics;
 			Exception rejection;
-			runner.host_.appendTaskDiagnostic = (int tid, string subject, string body) {
+			runner.host_.appendTaskDiagnostic = (int tid, string subject, string body, TaskDiagnosticSeverity severity) {
 				assert(subject == "Agent startup failed" && body == failure);
 				++diagnostics;
 			};
@@ -9813,8 +9816,9 @@ unittest
 			++sends;
 			return send;
 		};
-		f.runner.host_.appendTaskDiagnostic = (int tid, string subject, string body) {
-			assert(tid == f.task.tid);
+		f.runner.host_.appendTaskDiagnostic = (int tid, string subject, string body,
+			TaskDiagnosticSeverity severity) {
+			assert(tid == f.task.tid && severity == TaskDiagnosticSeverity.warning);
 			subjects ~= subject;
 			bodies ~= body;
 		};
@@ -9872,7 +9876,7 @@ unittest
 			pump = (int tid) => false;
 			persistResultText = (int tid, string result) {};
 			persistYieldedOutcome = (int tid, string result) {};
-			appendTaskDiagnostic = (int tid, string subject, string body) {};
+			appendTaskDiagnostic = (int tid, string subject, string body, TaskDiagnosticSeverity severity) {};
 			onTaskTurnCompletedAlive = (int tid) {};
 			hasPendingChildQuestion = (int tid) => false;
 			sendPendingChildAnswerReminder = (int tid, AgentSession) => false;
@@ -9971,7 +9975,7 @@ unittest
 			pump = (int tid) => false;
 			persistResultText = (int tid, string result) {};
 			persistYieldedOutcome = (int tid, string result) {};
-			appendTaskDiagnostic = (int tid, string subject, string body) {};
+			appendTaskDiagnostic = (int tid, string subject, string body, TaskDiagnosticSeverity severity) {};
 			onTaskTurnCompletedAlive = (int tid) {};
 			hasPendingChildQuestion = (int tid) => false;
 			sendPendingChildAnswerReminder = (int tid, AgentSession) => false;
@@ -10072,7 +10076,7 @@ unittest
 			pump = (int tid) => false;
 			persistResultText = (int tid, string result) {};
 			persistYieldedOutcome = (int tid, string result) {};
-			appendTaskDiagnostic = (int tid, string subject, string body) {};
+			appendTaskDiagnostic = (int tid, string subject, string body, TaskDiagnosticSeverity severity) {};
 			onTaskTurnCompletedAlive = (int tid) {};
 			hasPendingChildQuestion = (int tid) => false;
 			sendPendingChildAnswerReminder = (int tid, AgentSession) => false;
@@ -10353,7 +10357,7 @@ version (unittest) void finishFollowUpSession(scope ref const(ScopedEnv) gitEnv,
 			host.currentConfig = () => config;
 			if (host.persistResultText is null)
 				host.persistResultText = (int tid, string resultText) {};
-			host.appendTaskDiagnostic = (int tid, string subject, string body) {};
+			host.appendTaskDiagnostic = (int tid, string subject, string body, TaskDiagnosticSeverity severity) {};
 			host.pump = (int tid) => false;
 
 			assert(child.status == TaskStatus.active);
@@ -11071,7 +11075,7 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 			};
 			transitionTaskFrom = &lifecycle.transitionTask;
 			recordChildTerminal = (int tid) { ++terminalCalls; return true; };
-			appendTaskDiagnostic = (int tid, string subject, string body) {
+			appendTaskDiagnostic = (int tid, string subject, string body, TaskDiagnosticSeverity severity) {
 				diagnosticSubjects ~= subject;
 				diagnosticBodies ~= body;
 			};
@@ -11328,7 +11332,7 @@ unittest
 						failedTransitions++;
 						throw failure;
 					};
-					appendTaskDiagnostic = (int tid, string subject, string body) {};
+					appendTaskDiagnostic = (int tid, string subject, string body, TaskDiagnosticSeverity severity) {};
 
 					recordChildTerminal = (int tid) {
 						terminalCalls++;
@@ -12224,6 +12228,7 @@ version (unittest) package(cydo) final class MemoryExitFixture
 	MemoryKillNotice[] nudges;
 	string[] terminalResults, terminalFailures;
 	string[] diagnostics;
+	TaskDiagnosticSeverity[] diagnosticSeverities;
 	string[] heldReapSubjects;
 	int[] exitCodes;
 
@@ -12299,8 +12304,9 @@ version (unittest) package(cydo) final class MemoryExitFixture
 				terminalFailures ~= tasks[tid].failureText;
 				return true;
 			};
-			appendTaskDiagnostic = (int tid, string subject, string body) {
+			appendTaskDiagnostic = (int tid, string subject, string body, TaskDiagnosticSeverity severity) {
 				diagnostics ~= subject ~ "\n" ~ body;
+				diagnosticSeverities ~= severity;
 			};
 			sendMemoryKillResume = (int tid, AgentSession target, TurnClaim claim, MemoryKillNotice notice) {
 				assert(target is runner.sessionForTask(tid));
@@ -12687,6 +12693,7 @@ unittest
 	assert(fixture.terminalResults == [""] && fixture.terminalFailures == [error]
 		&& fixture.task.resultText == "");
 	assert(fixture.diagnostics == ["Agent killed for memory\n" ~ error]);
+	assert(fixture.diagnosticSeverities == [TaskDiagnosticSeverity.error]);
 }
 
 @("A confirmed idle task can recover from startup errors caused by memory kills during resume")
@@ -12696,6 +12703,7 @@ unittest
 	auto scratch = TestDir("memory-exit");
 	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.alive);
 	fixture.exit();
+	assert(fixture.diagnosticSeverities == [TaskDiagnosticSeverity.warning]);
 	foreach (attempt; 2 .. 4)
 	{
 		auto session = fixture.agent.sessions[$ - 1];
@@ -12717,6 +12725,8 @@ unittest
 	assert(fixture.task.failureText.canFind("kernel OOM killer") && fixture.task.failureText.canFind("automatic resume limit of 3 reached"));
 	assert(fixture.terminalResults == [""] && fixture.terminalFailures == [fixture.task.failureText] && fixture.diagnostics.length == 4);
 	assert(fixture.diagnostics[$ - 1] == "Agent killed for memory\n" ~ fixture.task.failureText);
+	with (TaskDiagnosticSeverity)
+		assert(fixture.diagnosticSeverities == [warning, warning, warning, error]);
 }
 
 @("A failed wake after a memory kill does not report a successful relaunch")
@@ -12871,7 +12881,7 @@ unittest // Launch failures preserve the stored agent and existing native histor
 				assert(from.canFind(task.status));
 				task.status = to;
 			},
-			appendTaskDiagnostic: (int id, string title, string detail) {
+			appendTaskDiagnostic: (int id, string title, string detail, TaskDiagnosticSeverity severity) {
 				subject = title;
 				body = detail;
 			},
@@ -15008,7 +15018,7 @@ version (unittest) package(cydo) final class SleepingExitFixture
 					throw new Exception("undefined wake variable");
 				return vars["reason"] ~ " " ~ vars["description"] ~ " " ~ vars["output"];
 			},
-			appendTaskDiagnostic: runner.host_.appendTaskDiagnostic,
+			appendTaskDiagnostic: (id, subject, body) => runner.host_.appendTaskDiagnostic(id, subject, body),
 			queueWaitEndedNotice: (id, target, notice) {
 				notices ~= notice;
 				if (forwardNotice !is null)

@@ -31,7 +31,7 @@ import cydo.agent.process : ExecFailure;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.protocol : CydoMeta, TaskStateMessage;
 import cydo.protocol : TaskCapabilities, TaskReloadReason, TaskResourceKind, TaskStatus;
-import cydo.protocol : ContentBlock, ProcessExitEvent, TranslatedEvent, markdownLiteral, translatedEventAs;
+import cydo.protocol : ContentBlock, ProcessExitEvent, TaskDiagnosticSeverity, TranslatedEvent, markdownLiteral, translatedEventAs;
 import cydo.runtime.config : AgentDriver, CydoConfig;
 import cydo.agent.contract : TaskHistoryResolution;
 import cydo.domain.tasks.model : PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TaskData;
@@ -343,7 +343,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				return highDisk || deferScan || ending == RecordedYieldEnd.diskError
 					? scan : resolve(DiskEvaluation.init);
 			},
-			appendTaskDiagnostic: (int tid, string subject, string body) {},
+			appendTaskDiagnostic: (int tid, string subject, string body, TaskDiagnosticSeverity severity) {},
 
 			markYieldGateNagged: (int tid, YieldGate gate) {
 				assert(Persistence(dbPath, Durability.fast).loadTasks()[1].resultText == expectedAtRefusal);
@@ -1256,7 +1256,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.domain.tasks.model : Watermark, parseRawTaskEnvelope, watermarkFromPath;
 	import cydo.protocol : TaskHistoryEndMessage, TaskHistoryStartMessage;
-	import cydo.protocol : TaskDiagnosticSeverity, TaskReloadMessage, TaskReloadReason, TranslatedEventHead;
+	import cydo.protocol : TaskReloadMessage, TaskReloadReason, TranslatedEventHead;
 	import cydo.agent.contract : HistoryAccess, TaskHistoryResolutionKind;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline, HistoryEventPipelineHost;

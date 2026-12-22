@@ -3000,3 +3000,70 @@ unittest
 	closing.fulfill(ProcessState.Dead);
 	drainNextTicks();
 }
+
+@("A failed removal of a prepared worktree is reported as a warning")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import ae.net.asockets : onNextTick;
+	import ae.sys.timing : setInterval;
+	import core.time : msecs;
+	import cydo.foundation.testing : HangGuard;
+	import std.typecons : nullable;
+	import cydo.workflow.workspace.worktree_allocator : PreparationCancellation, PreparationCause,
+		PreparationOutcome, PreparationRequest;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("a");
+	auto project = buildPath(scratch.path, "project");
+	mkdirRecurse(project);
+	initTestRepo(gitEnv, project);
+	checkedTestGit(["-C", project, "commit", "--allow-empty", "-qm", "initial"]);
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+	// The App's allocator finds the root task through its archive manager.
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		snapshotTasks: &app.snapshotArchiveTasks,
+	), new TreeTurns);
+
+	size_t checks;
+	auto attempt = app.worktreeAllocator.reserve(tid, {
+		if (++checks == 1)
+			return Nullable!PreparationCancellation.init;
+		// A second checkout of the branch makes the rollback's branch deletion fail.
+		checkedTestGit(["-C", project, "worktree", "add", "-q", "--force",
+			buildPath(scratch.path, "holder"), format!"cydo/%d"(tid)]);
+		return nullable(PreparationCancellation(PreparationCause.stop, "test stop"));
+	});
+	bool finished;
+	app.worktreeAllocator.prepareAttempt(attempt,
+		PreparationRequest(tid, 0, "local", project, WorktreeMode.fork), (PreparationOutcome outcome) {
+			assert(outcome.kind == PreparationOutcome.Kind.cancelled);
+		}).then(() { finished = true; }).ignoreResult();
+
+	static final class RollbackFinished : Exception
+	{
+		this() { super("Worktree rollback finished"); }
+	}
+	auto guard = HangGuard("worktree rollback failure", {
+		assert(false, "Worktree rollback did not finish");
+	});
+	scope (exit) guard.cancel();
+	auto poll = setInterval({
+		if (finished)
+			onNextTick(socketManager, { throw new RollbackFinished; });
+	}, 1.msecs);
+	scope (exit) poll.cancel();
+	try
+		socketManager.loop();
+	catch (RollbackFinished) {}
+
+	auto task = tid in app.tasks;
+	assert(checks == 2 && task.history.length == 1);
+	auto diagnostic = jsonParse!TaskDiagnosticEvent(
+		parseRawTaskEnvelope(task.history.lastEventContents()).event);
+	assert(diagnostic.subject == "Failed to remove a prepared worktree", diagnostic.subject);
+	assert(diagnostic.severity == TaskDiagnosticSeverity.warning);
+}

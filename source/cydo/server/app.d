@@ -103,7 +103,7 @@ import cydo.protocol : CatalogBase, CydoMeta, KillScope, McpStatusSnapshot, Proj
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
 	HistoryBoundary, SessionRateLimitEvent, TaskCapabilities, TaskResourceKind,
-	TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
+	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure;
@@ -226,7 +226,7 @@ class App
 			persistWorktreeTid: &persistence.setWorktreeTid, shuttingDown: () => shuttingDown,
 			preparationCleanupFailed: (int tid, string message) {
 				if (tid in tasks)
-					historyPipeline.appendTaskDiagnostic(tid, "Failed to remove a prepared worktree", message);
+					historyPipeline.appendTaskDiagnostic(tid, "Failed to remove a prepared worktree", message, TaskDiagnosticSeverity.warning);
 			},
 			taskDirFor: (tid, workspace, project) => taskPathResolver.resolveTaskDirForTask(tid, workspace, project),
 			worktreePath: td => taskPathResolver.worktreePath(td),
@@ -441,7 +441,7 @@ class App
 			resolveTaskHistory: &resolveTaskHistory,
 			historyOperations: historyOperationsPublisher,
 			activateRunningTurn: (tid) { activateRunningTurn(tid, false); },
-			reportUnavailableAgent: &reportUnavailableTaskAgent,
+			reportUnavailableAgent: (tid, subject, reason) => reportUnavailableTaskAgent(tid, subject, reason, TaskDiagnosticSeverity.warning),
 			failFast: e => failFast(e),
 			isArchiveTransitioning: &isArchiveTransitioning,
 			reopensForUser: &reopensForUser,
@@ -936,9 +936,7 @@ class App
 			appendResourceEvent: &historyPipeline.appendLive,
 			resourceOwnerBindingChanged: &taskResources.refreshOwnerHistory,
 			mcpStatusChanged: &sessionMcp.statusChanged,
-			appendTaskDiagnostic: (int tid, string subject, string body) {
-				historyPipeline.appendTaskDiagnostic(tid, subject, body);
-			},
+			appendTaskDiagnostic: &historyPipeline.appendTaskDiagnostic,
 			catalogChanged: (int tid) {
 				outbox.lifecycleChanged(tid);
 				taskList.catalogChanged(tid);
@@ -1335,7 +1333,7 @@ class App
 	package(cydo.server) SandboxFiles makeSandboxFiles()
 	{
 		return new SandboxFiles((tid, command, input) => taskSessionRunner.runInTaskSandbox(tid, command, input),
-			&unavailableShownTaskReason, &reportUnavailableTaskAgent, tid => (tid in tasks) !is null);
+			&unavailableShownTaskReason, (tid, subject, reason) => reportUnavailableTaskAgent(tid, subject, reason), tid => (tid in tasks) !is null);
 	}
 
 	package(cydo.server) void lookupRawSource(int tid, size_t seq, RawSourceReady ready)
@@ -1564,10 +1562,10 @@ class App
 		}
 	}
 
-	private void reportUnavailableTaskAgent(int tid, string subject, string reason)
+	private void reportUnavailableTaskAgent(int tid, string subject, string reason, TaskDiagnosticSeverity severity = TaskDiagnosticSeverity.error)
 	{
 		warningf("Task %d: %s: %s", tid, subject, reason);
-		historyPipeline.appendTaskDiagnostic(tid, subject, reason);
+		historyPipeline.appendTaskDiagnostic(tid, subject, reason, severity);
 	}
 
 	private void failFast(Exception e)
@@ -1917,9 +1915,9 @@ class App
 	private void reportOutboxDiagnostic(int tid, string subject, string body, bool publish, string raw)
 	{
 		if (publish)
-			historyPipeline.appendTaskDiagnosticWithSource(tid, subject, body, raw);
+			historyPipeline.appendTaskDiagnosticWithSource(tid, subject, body, raw, TaskDiagnosticSeverity.warning);
 		else
-			historyPipeline.retainTaskDiagnostic(tid, subject, body);
+			historyPipeline.retainTaskDiagnostic(tid, subject, body, TaskDiagnosticSeverity.warning);
 	}
 
 	private OutboxRefusal outboxRefusal(int tid)
@@ -2029,7 +2027,7 @@ class App
 			},
 			persistTitle: (int tid, string title) => persistence.setTitle(tid, title),
 			broadcastTitleUpdate: &clientHub.broadcastTitleUpdate,
-			reportUnavailableAgent: &reportUnavailableTaskAgent,
+			reportUnavailableAgent: (tid, subject, reason) => reportUnavailableTaskAgent(tid, subject, reason, TaskDiagnosticSeverity.warning),
 			emitTitleGenerationFailure: &historyPipeline.emitTitleGenerationFailure,
 		));
 	}

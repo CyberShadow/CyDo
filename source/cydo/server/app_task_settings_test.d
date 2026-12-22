@@ -874,7 +874,7 @@ unittest
 			transitionTaskFrom: &app.transitionTask,
 			resetHistoryWatermarkOnly: (int) {},
 
-			appendTaskDiagnostic: (int id, string subject, string body) {},
+			appendTaskDiagnostic: (int id, string subject, string body, TaskDiagnosticSeverity severity) {},
 			setAgentSessionId: (int id, string nativeId) {
 				assert(id == tid);
 				persistedIds ~= nativeId;

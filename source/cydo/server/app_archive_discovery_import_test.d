@@ -774,7 +774,7 @@ unittest
 		host.hasPendingChildQuestion = (int) => false;
 		host.transitionTaskFrom = &app.transitionTask;
 		host.recordChildTerminal = (int) => false;
-		host.appendTaskDiagnostic = (int tid, string subject, string body) {};
+		host.appendTaskDiagnostic = (int tid, string subject, string body, TaskDiagnosticSeverity severity) {};
 		auto runner = makeTestTaskSessionRunner(host);
 		app.taskSessionRunner = runner;
 		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid), ProcessState.Alive));

@@ -655,7 +655,10 @@ unittest
 					assert(replies.length == 1 && replies[0].canFind(error.msg));
 					break;
 				case Sender.compaction:
-					assert(td.history.lastEventContents().canFind(compactionDiagnostic));
+					auto diagnostic = jsonParse!TaskDiagnosticEvent(
+						parseRawTaskEnvelope(td.history.lastEventContents()).event);
+					assert(diagnostic.subject == compactionDiagnostic && diagnostic.body == error.msg);
+					assert(diagnostic.severity == TaskDiagnosticSeverity.warning);
 					break;
 				case Sender.background:
 					assert(fixture.socket.sent.all!(frame => jsonParse!TestPublicationProbe(frame).isCatalogUpdate) && td.history.length == 0);
@@ -975,8 +978,10 @@ unittest
 		assert(usedUnexpectedFallback == unexpected, reason);
 		assert(launches == 0 && fixture.session.sendCalls == 0);
 		auto task = &app.tasks[tid];
-		auto diagnostic = task.history.lastEventContents();
-		assert(diagnostic.canFind(subject) && diagnostic.canFind(reason), diagnostic);
+		auto diagnostic = jsonParse!TaskDiagnosticEvent(
+			parseRawTaskEnvelope(task.history.lastEventContents()).event);
+		assert(diagnostic.subject == subject && diagnostic.body.canFind(reason), diagnostic.body);
+		assert(diagnostic.severity == TaskDiagnosticSeverity.warning);
 		assert(!task.compactionReminder.owed);
 		auto row = app.persistence.loadTasks().find!(row => row.tid == tid)[0];
 		if (unexpected)

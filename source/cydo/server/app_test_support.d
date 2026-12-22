@@ -1545,7 +1545,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		finalReconcileJsonlIfPresent: (int tid, Nullable!TaskHistoryResolution resolution) {
 			assert(copilotAsk, "Driver-served exit must skip file reconciliation");
 		},
-		appendTaskDiagnostic: (int tid, string subject, string body) {
+		appendTaskDiagnostic: (int tid, string subject, string body, TaskDiagnosticSeverity severity) {
 			launchDiagnostics ~= subject;
 			launchDiagnosticBody = body;
 		},
@@ -5236,6 +5236,7 @@ version (unittest) package(cydo.server) void assertLateBrowserReceipt(bool exits
 	assert(task.history.length == 1 && task.nativeSubmissionCount == 0);
 	auto diagnostic = jsonParse!TaskDiagnosticEvent(parseRawTaskEnvelope(task.history.lastEventContents()).event);
 	assert(diagnostic.subject == "Message returned to the composer" && diagnostic.body == returns[0].reason);
+	assert(diagnostic.severity == TaskDiagnosticSeverity.warning);
 	assert(!task.turns.busy && task.lastActive == lastActive);
 }
 
@@ -5694,8 +5695,11 @@ version (unittest) package(cydo.server) void testRemovedAgentFirstMessage(bool b
 			drainNextTicks();
 			assert(cast(TaskAgentUnavailable) rejection && rejection.msg == removedTestAgentReason);
 			assert(task.status == TaskStatus.pending && task.failureText.canFind(removedTestAgentReason));
-			auto diagnostic = task.history.lastEventContents();
-			assert(diagnostic.canFind("Failed to resume session") && diagnostic.canFind(removedTestAgentReason));
+			auto diagnostic = jsonParse!TaskDiagnosticEvent(
+				parseRawTaskEnvelope(task.history.lastEventContents()).event);
+			assert(diagnostic.subject == "Failed to resume session"
+				&& diagnostic.body.canFind(removedTestAgentReason));
+			assert(diagnostic.severity == TaskDiagnosticSeverity.error);
 			assert(fixture.session.sendCalls == 0);
 		}
 	}
@@ -5712,8 +5716,11 @@ version (unittest) package(cydo.server) void assertUnavailableAgentReminder(Gate
 	drainNextTicks();
 	assert(task.status == TaskStatus.active && !task.compactionReminder.owed);
 	assert(fixture.session.sendCalls == 0);
-	auto diagnostic = task.history.lastEventContents();
-	assert(diagnostic.canFind("Failed to deliver post-compaction reminder") && diagnostic.canFind(reason));
+	auto diagnostic = jsonParse!TaskDiagnosticEvent(
+		parseRawTaskEnvelope(task.history.lastEventContents()).event);
+	assert(diagnostic.subject == "Failed to deliver post-compaction reminder"
+		&& diagnostic.body.canFind(reason));
+	assert(diagnostic.severity == TaskDiagnosticSeverity.warning);
 }
 
 version (unittest) package(cydo.server) void assertUnavailableLiveBrowserSend(GatedSubmissionFixture fixture, string reason)
@@ -5976,7 +5983,7 @@ version (unittest) private TaskSessionRunner reconfigureForResumeStart(GatedSubm
 		recordChildTerminal: (int) => false,
 		transitionTaskFrom: &app.transitionTask,
 		resetHistoryWatermarkOnly: (int) {},
-		appendTaskDiagnostic: (int tid, string subject, string body) {},
+		appendTaskDiagnostic: (int tid, string subject, string body, TaskDiagnosticSeverity severity) {},
 		persistFailureText: (int tid, string failureText) {},
 		persistResultText: (int, string) {},
 	);

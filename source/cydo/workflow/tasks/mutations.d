@@ -44,7 +44,8 @@ import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.domain.tasks.model : HistoryStore, NativeUndoState, TaskEnvelope, parseTaskEnvelope, ProcessState, TaskData, TaskProcessQueue, TaskWakeWrite, Watermark, ownerTid, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.protocol : TaskReloadReason, ErrorMessage, FileRevertPreview, FileRevertSkips, HistoryOperationMechanism, TaskCreatedMessage, TaskStatus, UndoPreviewMessage, UndoResultMessage, ErrorOperation, UndoCountUnit, WsMessage, WsRequestType;
-import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText, TranslatedEvent, translatedEventAs;
+import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText, TaskDiagnosticSeverity,
+	TranslatedEvent, translatedEventAs;
 import cydo.foundation.text.jsonl : jsonlRows, readCompleteJsonl;
 version (unittest) import cydo.workflow.history.pipeline : assertHistoryScanCandidatesMatchParse;
 import cydo.workflow.history.jsonl_edit : replaceClaudeQueueMessageContent, replaceUserMessageContent;
@@ -116,7 +117,8 @@ struct TaskMutationServiceHost
 	void delegate(int tid, TaskData td) putTask;
 
 	TaskAgent delegate(const TaskData*) historySourceAgent;
-	void delegate(int, string, string) appendTaskDiagnostic;
+	void delegate(int, string, string,
+		TaskDiagnosticSeverity severity = TaskDiagnosticSeverity.error) appendTaskDiagnostic;
 	AgentSession delegate(int tid) sessionForTask;
 	AgentSession delegate(int tid) writableSession;
 	HistoryOwner delegate(int tid) historyOwner;
@@ -2350,7 +2352,8 @@ private:
 				ws_.sendUndoResult(tid, "");
 				// The confirmed truncate still owns the reload and draft recovery.
 				if (closeFailure !is null)
-					host_.appendTaskDiagnostic(tid, "Copilot history owner failed to close", closeFailure.msg);
+					host_.appendTaskDiagnostic(tid, "Copilot history owner failed to close", closeFailure.msg,
+						TaskDiagnosticSeverity.warning);
 			}
 			else
 				ws_.sendError(tid, "Undo failed: " ~ failure.msg);
@@ -3769,7 +3772,7 @@ unittest
 	string expectedDiagnostic = "Undo failed";
 	host.historySourceAgent = (const TaskData* task) =>
 		testTaskAgent(task.agentName, sourceAvailable ? agent : null);
-	host.appendTaskDiagnostic = (int id, string subject, string message) {
+	host.appendTaskDiagnostic = (int id, string subject, string message, TaskDiagnosticSeverity severity) {
 		assert(id == tid && subject == expectedDiagnostic && !sourceAvailable);
 		assert(message == "Unknown configured agent: " ~ task.agentName);
 	};
@@ -4465,7 +4468,7 @@ unittest
 				effects ~= "exit";
 			}
 		},
-		appendTaskDiagnostic: (int tid, string subject, string body) {},
+		appendTaskDiagnostic: (int tid, string subject, string body, TaskDiagnosticSeverity severity) {},
 		openToolCalls: (int) {},
 		closeToolCalls: (int) {},
 		broadcastHistoryOperations: (int) {},
@@ -4582,7 +4585,7 @@ unittest
 		return TaskAgent(name, name.configured is null ? null : revertAgent);
 	};
 	string[] forkDiagnostics;
-	host.appendTaskDiagnostic = (int id, string subject, string body) {
+	host.appendTaskDiagnostic = (int id, string subject, string body, TaskDiagnosticSeverity severity) {
 		assert(id == tid && subject == "Fork failed");
 		forkDiagnostics ~= body;
 	};
@@ -5077,7 +5080,7 @@ unittest
 		sourceAvailable = true;
 		host.historySourceAgent = (const TaskData* source) =>
 			testTaskAgent(source.agentName, sourceAvailable ? revertAgent : null);
-		host.appendTaskDiagnostic = (int id, string subject, string message) {
+		host.appendTaskDiagnostic = (int id, string subject, string message, TaskDiagnosticSeverity severity) {
 			assert(id == tid && subject == "Undo failed: pre-undo backup" && message == unavailable);
 		};
 		auto cleanupCalls = 0;
@@ -6259,7 +6262,7 @@ unittest
 		sessionForTask: (int) => null,
 		writableSession: (int) => session,
 
-		appendTaskDiagnostic: (int, string subject, string body) {
+		appendTaskDiagnostic: (int, string subject, string body, TaskDiagnosticSeverity severity) {
 			diagnostics ~= subject ~ ": " ~ body;
 		},
 		prepareHistoryForkDestination: delegate HistoryForkDestination(int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) {
@@ -7329,7 +7332,7 @@ unittest
 			getTask: (int id) => id in tasks,
 			historySourceAgent: (const TaskData* task) =>
 				TaskAgent(resolveTaskAgentName(*config, task.tid, task.agentName, true), agent),
-			appendTaskDiagnostic: (int, string, string reason) { diagnostic = reason; },
+			appendTaskDiagnostic: (int, string, string reason, TaskDiagnosticSeverity severity) { diagnostic = reason; },
 			openCodexForkSourceOperation: &runner.openCodexForkSourceOperation,
 		));
 		void reopen()
@@ -7370,6 +7373,7 @@ unittest
 			task.history.reset(Watermark.driverServed());
 			auto generationBeforeUndo = task.history.generation;
 			string[] effects, replies, diagnostics;
+			TaskDiagnosticSeverity[] severities;
 			auto exited = new Promise!void;
 			TaskMutationServiceHost host;
 			host.getTask = (int) => &task;
@@ -7384,9 +7388,10 @@ unittest
 				effects ~= "resume";
 				return resolve();
 			};
-			host.appendTaskDiagnostic = (int tid, string subject, string body) {
+			host.appendTaskDiagnostic = (int tid, string subject, string body, TaskDiagnosticSeverity severity) {
 				assert(tid == 1 && replies.length == 1);
 				diagnostics ~= subject ~ ": " ~ body;
+				severities ~= severity;
 			};
 			auto service = new TaskMutationService(host);
 			auto reply = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
@@ -7419,7 +7424,10 @@ unittest
 			else
 				assert(jsonParse!ErrorMessage(replies[0]).message == "Undo failed: " ~ undoError.msg);
 			if (undoError is null && closeError !is null)
+			{
 				assert(diagnostics == ["Copilot history owner failed to close: " ~ closeError.msg]);
+				assert(severities == [TaskDiagnosticSeverity.warning]);
+			}
 			else
 				assert(diagnostics.length == 0);
 		}

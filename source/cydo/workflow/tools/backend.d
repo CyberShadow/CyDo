@@ -15879,7 +15879,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 	import ae.net.asockets : socketManager;
 	import cydo.agent.session : BackgroundWork;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
-	import cydo.protocol : TranslatedEvent;
+	import cydo.protocol : TaskDiagnosticSeverity, TranslatedEvent;
 	import cydo.runtime.config : CydoConfig;
 	import cydo.workflow.sessions.disk_usage : DiskEvaluation;
 	import cydo.workflow.sessions.task_runner : FollowUpExitRunner, GitMetadataLaunchFixture,
@@ -16015,7 +16015,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			},
 			markYieldGateNagged: (int tid, YieldGate gate) {},
 			requestYieldGateRetry: (int tid, YieldGateFinding finding) { gateRetries++; },
-			appendTaskDiagnostic: (int tid, string subject, string body) { diagnostics++; },
+			appendTaskDiagnostic: (int tid, string subject, string body, TaskDiagnosticSeverity severity) { diagnostics++; },
 			taskDir: (const TaskData*) => git.root,
 			resolveSharedTmpPath: (int tid) => git.root ~ "/shared-tmp",
 			finalizeCompletedSubTask: &b.finalizeCompletedSubTask,
