@@ -1933,7 +1933,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			});
 	}
 	void invalidatePendingSubmittedMessages() { assert(false, "Pi history changes are unsupported"); }
-	@property string imageInputRefusal() { return null; }
+	@property ImageInputCapability imageInputCapability() { return ImageInputCapability.accepts; }
 	bool kill()
 	{
 		closeDialogRelay();

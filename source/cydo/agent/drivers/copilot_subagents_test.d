@@ -203,7 +203,7 @@ unittest // A live sync child's prompt, turn and model change have no owner life
 		assert(!emitted.canFind("turn/working"), "Child event started an owner turn: " ~ event.type);
 		assert(historyIds.length == beforeHistory, "Child event recorded an owner history ID: " ~ event.type);
 		assert(states.length == beforeStates, "Child event changed owner input state: " ~ event.type);
-		assert(test.session.imageInputRefusal is null);
+		assert(test.session.imageInputCapability.reason is null);
 		if (sawChildPrompt && sawChildTurn && sawChildModel)
 			break;
 	}

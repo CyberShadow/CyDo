@@ -111,7 +111,7 @@ import cydo.protocol : BatchResultEnvelope,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure;
-import cydo.agent.session : unsupportedImageInput, InputState, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : ImageInputCapability, unsupportedImageInput, InputState, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, LiveSwitchStateObserver, ModelChange, SessionStartSuperseded, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
@@ -364,7 +364,7 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 	}
 
 	void invalidatePendingSubmittedMessages() {}
-	@property string imageInputRefusal() { return acceptsImages ? null : unsupportedImageInput; }
+	@property ImageInputCapability imageInputCapability() { return acceptsImages ? ImageInputCapability.accepts : ImageInputCapability.refused(unsupportedImageInput); }
 	int interrupts;
 	void interrupt() { ++interrupts; }
 

@@ -3062,7 +3062,7 @@ struct RecordedImageRefusal
 {
 	string reason;
 	string agentName;
-	string model;
+	Nullable!string refusingModel;
 }
 
 struct OutboxReturnObligation

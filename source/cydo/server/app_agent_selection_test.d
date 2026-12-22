@@ -1624,7 +1624,7 @@ EOS");
 unittest
 {
 	import cydo.agent.drivers.copilot : CopilotAgent;
-	import cydo.agent.session : ImageInputRefused, unsupportedImageInput;
+	import cydo.agent.session : ImageInputCapability, ImageInputRefused, unsupportedImageInput;
 
 	foreach (atWrite; [false, true])
 	{
@@ -1637,6 +1637,7 @@ unittest
 		auto agent = new CopilotAgent;
 		app.runtimeState.testAgentsByName["developer-prompt"] = agent;
 		auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+		runner.binding.sessionConfig.agentName = "developer-prompt";
 		runner.binding.sessionConfig.model = agent.resolveModelSpec("large").model;
 		runner.onLaunch = (int tid) {
 			runner.mapTestSession(tid, fixture.session, agent, sessionConfig: runner.binding.sessionConfig);
@@ -1657,7 +1658,8 @@ unittest
 		if (atWrite)
 		{
 			assert(testOutboxReturns(fixture.socket.sent).length == 0);
-			fixture.session.gates[0].reject(new ImageInputRefused(writeRefusal));
+			fixture.session.gates[0].reject(new ImageInputRefused(ImageInputCapability.refusedForModel(writeRefusal,
+				runner.binding.sessionConfig.model)));
 			drainNextTicks();
 		}
 

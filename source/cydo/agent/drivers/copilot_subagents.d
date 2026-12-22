@@ -429,7 +429,7 @@ private final class CopilotSubagentRoute : AgentSession, LiveTurnSession
 		if (inputClosed)
 			return reject!AgentSubmissionReceipt(new Exception("Copilot subagent input is closed"));
 		if (content.any!(block => block.type == "image"))
-			return reject!AgentSubmissionReceipt(cast(Exception) new ImageInputRefused(unsupportedImageInput));
+			return reject!AgentSubmissionReceipt(cast(Exception) new ImageInputRefused(imageInputCapability));
 		auto submission = new Submission;
 		submission.text = extractContentText(content);
 		submission.correlation = correlationId;
@@ -521,7 +521,7 @@ private final class CopilotSubagentRoute : AgentSession, LiveTurnSession
 	@property void onModelChangeReady(void delegate() callback) {}
 	Promise!ModelSpec setModel(ModelChange change) { assert(false, "Copilot subagents have no model control"); }
 	void invalidatePendingSubmittedMessages() {}
-	@property string imageInputRefusal() { return unsupportedImageInput; }
+	@property ImageInputCapability imageInputCapability() { return ImageInputCapability.refused(unsupportedImageInput); }
 	void interrupt() { assert(false, "Copilot subagents interrupt through their owner"); }
 	void signalScopeKill() { assert(false, "Copilot subagents share the owner's process"); }
 	bool kill() { assert(false, "Copilot subagents share the owner's process"); }

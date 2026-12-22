@@ -70,7 +70,7 @@ import cydo.agent.drivers.copilot : CopilotSession, CopilotSubagentHistoryRefuse
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
 import cydo.domain.tasks.model : failureNote, ConditionWaitSpec, NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, runStateFromOwnerHost, resourceIdentity, statusFilePromptVar, worktreePathForTaskDir;
 import cydo.agent.contract : InterruptedToolCallRepair, ResourceDiscovery, ShutdownToolResultRepair, TaskResource;
-import cydo.agent.session : LiveTurnSession, NativeRunHost, NativeRunView, NativeRunWatch, NativeTitleSource;
+import cydo.agent.session : ImageInputCapability, LiveTurnSession, NativeRunHost, NativeRunView, NativeRunWatch, NativeTitleSource;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
@@ -2676,8 +2676,14 @@ class TaskSessionRunner
 		auto previous = publish && host_.actionRefusals !is null
 			? host_.actionRefusals(*task) : TaskActionRefusals.init;
 		removeLiveHistoryBinding(tid);
-		if (task !is null && task.nativeIdOnStartOwner is binding.session)
-			task.nativeIdOnStartOwner = null;
+		if (task !is null)
+		{
+			const capability = binding.session.imageInputCapability;
+			if (capability.kind != ImageInputCapability.Kind.unknown)
+				updateRecordedImageRefusal(task, binding, capability);
+			if (task.nativeIdOnStartOwner is binding.session)
+				task.nativeIdOnStartOwner = null;
+		}
 		unmapSession(tid);
 		if (publish && host_.mcpStatusChanged !is null)
 			host_.mcpStatusChanged(tid);
@@ -3669,11 +3675,20 @@ public:
 		return status == TaskStatus.active || status == TaskStatus.alive || status == TaskStatus.waiting;
 	}
 
-	package(cydo) void recordImageRefusal(int tid, string reason)
+	package(cydo) void recordImageRefusal(int tid, const ImageInputCapability capability)
 	{
 		auto task = requireTask(tid, "Image refusal requires an existing task");
-		task.recordedImageRefusal = typeof(task.recordedImageRefusal)(
-			reason, task.agentName, sessions_[tid].sessionConfig.model);
+		updateRecordedImageRefusal(task, sessions_[tid], capability);
+	}
+
+	private static void updateRecordedImageRefusal(TaskData* task, const ref SessionBinding binding,
+		const ImageInputCapability capability)
+	{
+		assert(capability.kind != ImageInputCapability.Kind.unknown);
+		alias Record = typeof(task.recordedImageRefusal);
+		task.recordedImageRefusal = capability.kind == ImageInputCapability.Kind.refused
+			? Record(capability.reason, binding.sessionConfig.agentName, capability.refusingModel)
+			: Record.init;
 	}
 
 	string imageInputRefusal(ref TaskData task, AgentSession liveSession)
@@ -3681,12 +3696,20 @@ public:
 		if (task.resource.isVirtual)
 		{
 			if (auto route = resourceSessionForTask(task))
-				return route.imageInputRefusal;
+			{
+				const capability = route.imageInputCapability;
+				if (capability.kind != ImageInputCapability.Kind.unknown)
+					return capability.reason;
+			}
 			auto agent = taskAgent(task.tid);
 			return agent is null ? null : agent.imageInputRefusal(task.resource.kind);
 		}
 		if (liveSession !is null)
-			return liveSession.imageInputRefusal;
+		{
+			const capability = liveSession.imageInputCapability;
+			if (capability.kind != ImageInputCapability.Kind.unknown)
+				return capability.reason;
+		}
 		auto selected = host_.taskAgent(&task);
 		if (selected.name.state == TaskAgentState.unallocatedPool || selected.agent is null)
 			return null;
@@ -3695,8 +3718,10 @@ public:
 		const recorded = task.recordedImageRefusal;
 		if (recorded.reason.length && recorded.agentName == task.agentName)
 		{
-			auto model = stoppedLaunchModel(&task);
-			if (!model.isNull && model.get == recorded.model)
+			if (recorded.refusingModel.isNull)
+				return recorded.reason;
+			const model = stoppedLaunchModel(&task);
+			if (!model.isNull && model.get.length && model.get == recorded.refusingModel.get)
 				return recorded.reason;
 		}
 		return null;
@@ -4667,7 +4692,6 @@ public:
 		}
 		if (tid in sessions_)
 			releaseSessionResources(tid);
-		td.recordedImageRefusal = typeof(td.recordedImageRefusal).init;
 		liveUsageBindings_.remove(tid);
 		if (cast(PlanUsageSource) session !is null)
 			liveUsageBindings_[tid] = LiveUsageBinding(td.agentName, taskAgent.driver, launch.sessionConfig.model);
@@ -9722,10 +9746,10 @@ unittest
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 	));
 	enum reason = "The launch model refused the attached image";
-	auto config = SessionConfig(model: agent.resolveModelSpec("small").model);
+	auto config = SessionConfig(agentName: "copilot", model: agent.resolveModelSpec("small").model);
 	auto session = new YieldGateTestSession;
 	runner.mapTestSession(task.tid, session, agent, sessionConfig: config);
-	runner.recordImageRefusal(task.tid, reason);
+	runner.recordImageRefusal(task.tid, ImageInputCapability.refusedForModel(reason, config.model));
 	assert(runner.imageInputRefusal(task, runner.sessionForTask(task.tid)) == unsupportedImageInput);
 
 	runner.unmapTestSession(task.tid);
@@ -9737,10 +9761,183 @@ unittest
 	assert(runner.imageInputRefusal(task, null) is null);
 	task.agentName = "copilot";
 	assert(runner.imageInputRefusal(task, null) == reason);
-
 }
 
-@("Starting a new session clears the last recorded image refusal")
+@("An accepting live answer clears the recorded image refusal")
+unittest
+{
+	auto task = TaskData(1, "local", "/tmp");
+	auto agent = new CopilotAgent;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int) => &task,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
+	));
+	runner.mapTestSession(task.tid, new YieldGateTestSession, agent);
+	runner.recordImageRefusal(task.tid, ImageInputCapability.refused("Image refused"));
+	assert(task.recordedImageRefusal.reason == "Image refused");
+
+	runner.recordImageRefusal(task.tid, ImageInputCapability.accepts);
+	assert(task.recordedImageRefusal.reason is null);
+}
+
+// Resumes the fixture's stopped task with a session that answers `liveAnswer`
+// about images. `whileLive` runs before the session is ended.
+version (unittest) private void resumeAndEndWithImageAnswer(MemoryExitFixture fixture,
+	ImageInputCapability liveAnswer, void delegate() whileLive = null)
+{
+	fixture.agent.configureSession = (DeferredExitTestSession session) {
+		session.imageCapability = liveAnswer;
+	};
+	// No consumer waits, so a clean exit finishes without the yield gates.
+	fixture.runner.host_.hasLiveBatchOwner = (int) => false;
+	fixture.runner.host_.broadcastHistoryOperations = (int) {};
+	fixture.runner.resumeTask(1).ignoreResult();
+	drainNextTicks();
+	auto session = fixture.agent.sessions[$ - 1];
+	assert(fixture.runner.sessionForTask(1) is session);
+	assert(session.inputState == InputState.ready);
+	if (whileLive !is null)
+		whileLive();
+	fixture.runner.endTask(1);
+	drainNextTicks();
+	session.exit(0);
+	drainNextTicks();
+	assert(fixture.runner.sessionForTask(1) is null);
+}
+
+@("Ending a session records its image refusal across a same-model resume")
+unittest
+{
+	auto scratch = TestDir("image-refusal-resume");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, startSession: false);
+	enum reason = "The launch model refuses images";
+
+	foreach (_; 0 .. 2)
+	{
+		resumeAndEndWithImageAnswer(fixture, ImageInputCapability.refusedForModel(reason, fixture.runner.launchModelSpec(fixture.task).model));
+		assert(fixture.runner.imageInputRefusal(*fixture.task, null) == reason);
+	}
+}
+
+@("Ending a session that accepts images clears the recorded refusal")
+unittest
+{
+	auto scratch = TestDir("image-refusal-vision");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, startSession: false);
+	enum reason = "Image refused";
+
+	// A send can be refused while the session otherwise answers that it accepts.
+	resumeAndEndWithImageAnswer(fixture, ImageInputCapability.accepts, {
+		fixture.runner.recordImageRefusal(1, ImageInputCapability.refused(reason));
+		assert(fixture.task.recordedImageRefusal.reason == reason);
+		assert(fixture.runner.imageInputRefusal(*fixture.task,
+			fixture.runner.sessionForTask(1)) is null);
+	});
+
+	assert(fixture.task.recordedImageRefusal.reason is null);
+	assert(fixture.runner.imageInputRefusal(*fixture.task, null) is null);
+}
+
+@("Ending a session before it answers about images preserves the recorded refusal")
+unittest
+{
+	auto scratch = TestDir("image-refusal-unanswered");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, startSession: false);
+	auto task = fixture.task;
+	enum reason = "The launch model refuses images";
+	const small = TaskOverrides(model_class: Nullable!string("small"));
+	resumeAndEndWithImageAnswer(fixture,
+		ImageInputCapability.refusedForModel(reason, fixture.runner.launchModelSpec(task).model));
+
+	resumeAndEndWithImageAnswer(fixture, ImageInputCapability.init);
+	assert(fixture.runner.imageInputRefusal(*task, null) == reason);
+
+	// An unanswered session for another model does not take over the record.
+	task.overrides = small;
+	resumeAndEndWithImageAnswer(fixture, ImageInputCapability.init);
+	assert(fixture.runner.imageInputRefusal(*task, null) is null);
+	task.overrides = TaskOverrides.init;
+	assert(fixture.runner.imageInputRefusal(*task, null) == reason);
+}
+
+@("A recorded image refusal is keyed by the ended session's agent and model")
+unittest
+{
+	auto scratch = TestDir("image-refusal-binding");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, startSession: false);
+	auto task = fixture.task;
+	enum reason = "The launch model refuses images";
+	const small = TaskOverrides(model_class: Nullable!string("small"));
+
+	// The selection changes while the session that answered is still live.
+	resumeAndEndWithImageAnswer(fixture,
+		ImageInputCapability.refusedForModel(reason, fixture.runner.launchModelSpec(task).model),
+		{ task.overrides = small; });
+	assert(fixture.runner.imageInputRefusal(*task, null) is null);
+	task.overrides = TaskOverrides.init;
+	assert(fixture.runner.imageInputRefusal(*task, null) == reason);
+
+	resumeAndEndWithImageAnswer(fixture,
+		ImageInputCapability.refusedForModel(reason, fixture.runner.launchModelSpec(task).model),
+		{ task.agentName = "other-claude"; });
+	assert(fixture.runner.imageInputRefusal(*task, null) is null);
+	task.agentName = "claude";
+	assert(fixture.runner.imageInputRefusal(*task, null) == reason);
+}
+
+@("A native model change records the refusing model instead of the launch model")
+unittest
+{
+	foreach (saveRefusingModel; [false, true])
+	{
+		auto scratch = TestDir("image-refusal-native-switch");
+		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, startSession: false);
+		auto task = fixture.task;
+		const vision = fixture.runner.launchModelSpec(task).model;
+		const textSelection = TaskOverrides(model_class: Nullable!string("small"));
+		task.overrides = textSelection;
+		const textModel = fixture.runner.launchModelSpec(task).model;
+		task.overrides = TaskOverrides.init;
+		assert(vision.length && textModel.length && vision != textModel);
+		enum reason = "The running model refuses images";
+
+		resumeAndEndWithImageAnswer(fixture, ImageInputCapability.accepts, {
+			assert(fixture.runner.sessionBinding(1).sessionConfig.model == vision);
+			fixture.agent.sessions[$ - 1].imageCapability =
+				ImageInputCapability.refusedForModel(reason, textModel);
+			if (saveRefusingModel)
+				task.overrides = textSelection;
+			assert(fixture.runner.imageInputRefusal(*task, fixture.runner.sessionForTask(1)) == reason);
+		});
+
+		assert(task.recordedImageRefusal.refusingModel.get == textModel);
+		assert(fixture.runner.imageInputRefusal(*task, null) == (saveRefusingModel ? reason : null));
+	}
+}
+
+@("Resuming with another model replaces or clears the recorded image refusal")
+unittest
+{
+	auto scratch = TestDir("image-refusal-new-model");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, startSession: false);
+	auto task = fixture.task;
+	const small = TaskOverrides(model_class: Nullable!string("small"));
+	resumeAndEndWithImageAnswer(fixture,
+		ImageInputCapability.refusedForModel("Large model refuses images", fixture.runner.launchModelSpec(task).model));
+
+	task.overrides = small;
+	assert(fixture.runner.imageInputRefusal(*task, null) is null);
+	resumeAndEndWithImageAnswer(fixture,
+		ImageInputCapability.refusedForModel("Small model refuses images", fixture.runner.launchModelSpec(task).model));
+	assert(fixture.runner.imageInputRefusal(*task, null) == "Small model refuses images");
+
+	resumeAndEndWithImageAnswer(fixture, ImageInputCapability.accepts);
+	assert(fixture.runner.imageInputRefusal(*task, null) is null);
+	task.overrides = TaskOverrides.init;
+	assert(fixture.runner.imageInputRefusal(*task, null) is null);
+}
+
+@("A session that has not answered about images leaves the recorded refusal showing")
 unittest
 {
 	auto scratch = TestDir("start-after-image-refusal");
@@ -9748,15 +9945,44 @@ unittest
 	auto task = fixture.task;
 	auto runner = fixture.runner;
 	auto model = runner.launchModelSpec(task).model;
-	task.recordedImageRefusal = typeof(task.recordedImageRefusal)("Image refused", task.agentName, model);
-	assert(runner.imageInputRefusal(*task, null) == "Image refused");
+	task.recordedImageRefusal = typeof(task.recordedImageRefusal)("Image refused", task.agentName, Nullable!string(model));
+	fixture.agent.configureSession = (DeferredExitTestSession session) {
+		session.imageCapability = ImageInputCapability.init;
+	};
 
 	runner.startTask(task.tid).ignoreResult();
 	drainNextTicks();
-	assert(runner.sessionForTask(task.tid) !is null);
-	fixture.exit(false);
-	assert(runner.sessionForTask(task.tid) is null);
-	assert(runner.imageInputRefusal(*task, null) is null);
+	auto session = fixture.agent.sessions[$ - 1];
+	assert(runner.sessionForTask(task.tid) is session);
+	assert(runner.imageInputRefusal(*task, session) == "Image refused");
+
+	// The fallback applies only to the agent and model that were refused.
+	task.overrides = TaskOverrides(model_class: Nullable!string("small"));
+	assert(runner.imageInputRefusal(*task, session) is null);
+	task.overrides = TaskOverrides.init;
+	task.agentName = "other-claude";
+	assert(runner.imageInputRefusal(*task, session) is null);
+	task.agentName = "claude";
+
+	session.imageCapability = ImageInputCapability.accepts;
+	assert(runner.imageInputRefusal(*task, session) is null);
+	session.imageCapability = ImageInputCapability.refused("Live refusal");
+	assert(runner.imageInputRefusal(*task, session) == "Live refusal");
+}
+
+@("A live session that has not answered about images falls back to the agent's refusal")
+unittest
+{
+	auto task = TaskData(1, "local", "/tmp");
+	auto agent = new CodexAgent;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int) => &task,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
+	));
+	auto session = new DeferredExitTestSession;
+	session.imageCapability = ImageInputCapability.init;
+	runner.mapTestSession(task.tid, session, agent);
+	assert(runner.imageInputRefusal(task, session) == unsupportedImageInput);
 }
 
 @("A virtual task uses the attached route's image acceptance")
@@ -9776,6 +10002,27 @@ unittest
 	));
 	assert(runner.imageInputRefusal(*child, null) is null);
 	runner.resourceSessions_[1] = [2: cast(AgentSession) new YieldGateTestSession];
+	assert(runner.imageInputRefusal(*child, null) == unsupportedImageInput);
+}
+
+@("A virtual task whose route has not answered about images falls back to the agent's refusal")
+unittest
+{
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "local", "/tmp");
+	tasks[2] = TaskData(2, "local", "/tmp");
+	auto child = &tasks[2];
+	child.parentTid = 1;
+	child.resource = TaskResource(TaskResourceKind.copilot_subagent, "child");
+	auto agent = new CopilotAgent;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tid in tasks,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
+		agentForTask: (int) => agent,
+	));
+	auto route = new DeferredExitTestSession;
+	route.imageCapability = ImageInputCapability.init;
+	runner.resourceSessions_[1] = [2: cast(AgentSession) route];
 	assert(runner.imageInputRefusal(*child, null) == unsupportedImageInput);
 }
 
@@ -9799,7 +10046,7 @@ version (unittest) class YieldGateTestSession : AgentSession
 		return resolve(AgentSubmissionReceipt.localEnqueued);
 	}
 	void invalidatePendingSubmittedMessages() {}
-	@property string imageInputRefusal() { return unsupportedImageInput; }
+	@property ImageInputCapability imageInputCapability() { return ImageInputCapability.refused(unsupportedImageInput); }
 	void interrupt() {}
 
 	bool kill() { return true; }
@@ -11011,6 +11258,8 @@ version (unittest) package(cydo) final class DeferredExitTestSession : YieldGate
 		++processKills;
 		return super.kill();
 	}
+	ImageInputCapability imageCapability = ImageInputCapability.refused(unsupportedImageInput);
+	override @property ImageInputCapability imageInputCapability() { return imageCapability; }
 	string failureAtExit;
 	TranslatedEvent reportAtExit;
 	void delegate(string) nativeSessionStarted;

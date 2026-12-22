@@ -10,7 +10,7 @@ import cydo.foundation.json : JSONFragment, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.resolver : TaskAgentUnavailable;
-import cydo.agent.session : AgentSession, ReturnCause, ImageInputRefused, InputState, ReportedStartFailure, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, startFailureReported;
+import cydo.agent.session : AgentSession, ReturnCause, ImageInputCapability, ImageInputRefused, InputState, ReportedStartFailure, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, startFailureReported;
 import cydo.domain.storage.persistence : OutboxItem, Persistence;
 import cydo.domain.task_types.definition : UserEntryPointDef, WorktreeMode;
 import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
@@ -581,12 +581,15 @@ final class Outbox
 			return resolve();
 		}
 		if (task.outbox[0].images.length)
-			if (auto reason = target.imageInputRefusal)
+		{
+			const capability = target.imageInputCapability;
+			if (capability.kind == ImageInputCapability.Kind.refused)
 			{
-				host.runner().recordImageRefusal(tid, reason);
+				host.runner().recordImageRefusal(tid, capability);
 				owe(*task, ReturnCause(Cause.imageRefused));
 				return resolve();
 			}
+		}
 		// Delivery refusals are SubmissionOutcomes. A rejected drain promise
 		// is an unexpected failure, such as a failure to publish its receipt.
 		return drain(*task, target).except(host.failFast);
@@ -615,7 +618,7 @@ final class Outbox
 				else if (imageRefused !is null)
 				{
 					if (!current.resource.isVirtual)
-						host.runner().recordImageRefusal(tid, imageRefused.msg);
+						host.runner().recordImageRefusal(tid, imageRefused.capability);
 					owe(*current, ReturnCause(Cause.imageRefused));
 				}
 				else if (target !is null && wakeCancelled(outcome.rejection))

@@ -229,7 +229,7 @@ export function draftBannerMetadata(task: TaskState) {
   return {
     ...taskBarInputs(task),
     error: task.error,
-    draftReturnReason: task.draftReturnReason,
+    draftReturn: task.draftReturn,
     sendRefusal: refusal(task, "send"),
     settingsRefusal: refusal(task, "overrides") ?? refusal(task, "configure"),
     status: task.status,
@@ -365,7 +365,7 @@ export function admits(
   );
 }
 
-function canCompose(task: TaskState): boolean {
+export function canCompose(task: TaskState): boolean {
   return (
     admits(task, "draft") &&
     !task.browseOnly &&
@@ -522,7 +522,7 @@ export function composer(task: TaskState) {
     ? task.pendingPermission
     : undefined;
   return {
-    canCompose: canCompose(task),
+    canCompose: task.publishedReplay?.canCompose ?? canCompose(task),
     imageInputUnavailable: task.imageInputUnavailable,
     detailsLoaded: task.detailsLoaded,
     actionRefusals: task.actionRefusals,

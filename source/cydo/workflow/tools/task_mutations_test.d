@@ -21,7 +21,7 @@ import cydo.agent.contract : SessionConfig;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskActionDecision;
 import cydo.workflow.sessions.task_runner : HistoryOperationLaunchContext;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
-import cydo.agent.session : unsupportedImageInput, InputState, AgentSession, ResourceSessionCallbacks, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome;
+import cydo.agent.session : ImageInputCapability, unsupportedImageInput, InputState, AgentSession, ResourceSessionCallbacks, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome;
 import cydo.domain.storage.persistence : Durability, Persistence;
 import cydo.domain.tasks.model : TaskData, TaskProcessQueue, TaskWakeWrite, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
@@ -77,7 +77,7 @@ unittest
 		Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[], string, bool,
 			string, MessageSource) { assert(false, "unexpected submission"); }
 		void invalidatePendingSubmittedMessages() {}
-		@property string imageInputRefusal() { return unsupportedImageInput; }
+		@property ImageInputCapability imageInputCapability() { return ImageInputCapability.refused(unsupportedImageInput); }
 		void interrupt() {}
 
 		bool kill() { ++stops; return true; }

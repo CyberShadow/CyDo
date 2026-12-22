@@ -105,7 +105,7 @@ export const taskStateFieldClasses = {
   undoResult: "connection",
   serverDraft: "catalog",
   draftRev: "catalog",
-  draftReturnReason: "connection",
+  draftReturn: "connection",
   outbox: "catalog",
   pendingSeals: "connection",
   composerSendBlocked: "connection",

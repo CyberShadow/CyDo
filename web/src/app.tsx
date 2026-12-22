@@ -986,7 +986,7 @@ function AppContent() {
                         bar={draftTask}
                         taskDriver={draftTask?.driver}
                         taskError={draftTask?.error}
-                        draftReturnReason={draftTask?.draftReturnReason}
+                        draftReturn={draftTask?.draftReturn}
                         savedTask={draftTask}
                         savedAgentName={draftTask?.agentName}
                         savedTypeAllowedAgents={draftType?.allowed_agents}

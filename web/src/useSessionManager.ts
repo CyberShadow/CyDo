@@ -29,6 +29,7 @@ import {
 } from "./promptControls";
 import {
   admits,
+  canCompose,
   canTaskActivateSuggestion,
   ordinaryDraftIndicatorPresent,
   sidebarRow,
@@ -722,15 +723,17 @@ function replayComposerFields(live: TaskState) {
     ordinaryDraftPresent: live.ordinaryDraftPresent,
     serverDraft: live.serverDraft,
     serverDraftImages: live.serverDraftImages,
+    imageInputUnavailable: live.imageInputUnavailable,
     composerSendBlocked: live.composerSendBlocked,
     ending: live.ending,
     actionRefusals: live.actionRefusals,
     inputState: live.inputState,
     draftRev: live.draftRev,
-    draftReturnReason: live.draftReturnReason,
+    draftReturn: live.draftReturn,
     outbox: live.outbox,
     pendingSeals: live.pendingSeals,
     publishedReplay: {
+      canCompose: canCompose(live),
       draftIndicatorPresent: ordinaryDraftIndicatorPresent(live),
       suggestionSendAllowed: canTaskActivateSuggestion(live),
     },
@@ -833,14 +836,17 @@ function useTaskPublication() {
           published.ordinaryDraftPresent !== draft.ordinaryDraftPresent ||
           published.serverDraft !== draft.serverDraft ||
           published.serverDraftImages !== draft.serverDraftImages ||
+          published.imageInputUnavailable !== draft.imageInputUnavailable ||
           published.composerSendBlocked !== draft.composerSendBlocked ||
           published.ending !== draft.ending ||
           published.actionRefusals !== draft.actionRefusals ||
           published.inputState !== draft.inputState ||
           published.draftRev !== draft.draftRev ||
-          published.draftReturnReason !== draft.draftReturnReason ||
+          published.draftReturn !== draft.draftReturn ||
           published.outbox !== draft.outbox ||
           published.pendingSeals !== draft.pendingSeals ||
+          (published.publishedReplay?.canCompose ?? canCompose(published)) !==
+            draft.publishedReplay.canCompose ||
           (published.publishedReplay
             ? published.publishedReplay.draftIndicatorPresent
             : ordinaryDraftIndicatorPresent(published)) !==
@@ -2006,7 +2012,7 @@ export function useTaskManager(
           if (
             task.pendingSeals !== pending ||
             task.composerSendBlocked !== blocked ||
-            (event.type === "press" && task.draftReturnReason !== undefined) ||
+            (event.type === "press" && task.draftReturn !== undefined) ||
             task.title !== title ||
             !!task.ordinaryDraftPresent !== ordinaryDraftPresent
           )
@@ -2015,8 +2021,8 @@ export function useTaskManager(
               pendingSeals: pending,
               composerSendBlocked: blocked,
               ordinaryDraftPresent,
-              draftReturnReason:
-                event.type === "press" ? undefined : task.draftReturnReason,
+              draftReturn:
+                event.type === "press" ? undefined : task.draftReturn,
               title,
             });
           if (model.local !== previous.local)
@@ -2107,6 +2113,8 @@ export function useTaskManager(
       const attachments = taskAttachmentView(task.tid);
       if (attachments.pending.length) return false;
       const settled = images ?? [];
+      if (settled.length && task.imageInputUnavailable !== undefined)
+        return false;
       if (text === "" && !settled.length) return false;
       dispatchComposer(task.tid, {
         type: "press",

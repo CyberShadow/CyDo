@@ -43,7 +43,7 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverSe
 import cydo.protocol : stampTurnBoundary, translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
 	ProcessStderrEvent, SessionContextUsageEvent, SessionStatusEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind,
 	McpServerState, McpServerStatus;
-import cydo.agent.session : unsupportedImageInput, ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, NativeRunHost, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : unsupportedImageInput, ImageInputCapability, ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, NativeRunHost, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver, McpStatusSession, McpStatusReply;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -1424,6 +1424,7 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 			session.visionModels_ = Nullable!(bool[string])(visionModels);
 			if (session.inputClosed)
 				return resolve();
+			session.notifyPublishedStateChanged();
 			return (resumed ? session.seedResumedProjection() : resolve())
 				.then(() => finishMcpSetup(resumed));
 		});
@@ -1905,8 +1906,11 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 			});
 		}
 		if (submission.attachments.length)
-			if (auto reason = modelImageInputRefusal())
-				return failed(new ImageInputRefused(reason));
+		{
+			const capability = imageInputCapability;
+			if (capability.kind == ImageInputCapability.Kind.refused)
+				return failed(new ImageInputRefused(capability));
+		}
 		auto params = SessionSendParams(sessionId, submission.text, submission.attachments);
 		try
 		{
@@ -2049,9 +2053,13 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 	private string currentModel_;
 	private Nullable!(bool[string]) visionModels_;
 
-	@property string imageInputRefusal()
+	@property ImageInputCapability imageInputCapability()
 	{
-		return inputState == InputState.starting ? null : modelImageInputRefusal();
+		if (visionModels_.isNull)
+			return ImageInputCapability.init;
+		if (auto reason = modelImageInputRefusal())
+			return ImageInputCapability.refusedForModel(reason, currentModel_);
+		return ImageInputCapability.accepts;
 	}
 
 	private string modelImageInputRefusal()
@@ -4494,7 +4502,8 @@ version (unittest) private struct TestCopilotImageSession
 		drainNextTicks();
 		models = connection.takeRequest("models.list");
 		assert(models.params.toJson() == "{}");
-		assert(session.inputState == InputState.starting && session.imageInputRefusal is null);
+		assert(session.inputState == InputState.starting
+			&& session.imageInputCapability.kind == ImageInputCapability.Kind.unknown);
 		assert(connection.sentMessages.length == 0);
 	}
 
@@ -4536,7 +4545,10 @@ unittest
 		auto expected = model == "vision" ? null : model.length
 			? "The current Copilot model (" ~ model ~ ") does not support image input"
 			: "Copilot has not selected a model for this session yet";
-		assert(test.session.imageInputRefusal == expected);
+		const capability = test.session.imageInputCapability;
+		assert(capability.kind == (expected is null
+			? ImageInputCapability.Kind.accepts : ImageInputCapability.Kind.refused));
+		assert(capability.reason == expected);
 	}
 }
 
@@ -4604,7 +4616,7 @@ unittest
 			test.finish();
 		}
 		assert(errors.length == 1 && cast(ImageInputRefused) errors[0]);
-		assert(errors[0].msg == test.session.imageInputRefusal);
+		assert(errors[0].msg == test.session.imageInputCapability.reason);
 		assert(test.connection.sentMessages.length == 0);
 	}
 }
@@ -4620,7 +4632,8 @@ unittest
 	test.connection.respond(test.connection.takeRequest("session.send"), test.response());
 	drainNextTicks();
 	test.event("user.message", "first-echo", `{"content":"first turn"}`, null);
-	assert(test.session.inputState == InputState.busy && test.session.imageInputRefusal is null);
+	assert(test.session.inputState == InputState.busy
+		&& test.session.imageInputCapability.kind == ImageInputCapability.Kind.accepts);
 
 	Exception refusal;
 	test.session.sendMessage([TestCopilotImageSession.image], "queued-image").except((Exception error) { refusal = error; }).ignoreResult();
@@ -4632,8 +4645,11 @@ unittest
 	assert(refusal is null && test.connection.sentMessages.length == 0);
 	test.event("session.idle", "idle", "{}", "switch", true);
 	drainNextTicks();
-	assert(cast(ImageInputRefused) refusal);
-	assert(refusal.msg == test.session.imageInputRefusal);
+	auto imageRefusal = cast(ImageInputRefused) refusal;
+	assert(imageRefusal !is null);
+	assert(imageRefusal.msg == test.session.imageInputCapability.reason);
+	assert(imageRefusal.capability.refusingModel.get == "text");
+	assert(test.session.imageInputCapability.refusingModel.get == "text");
 	auto send = test.connection.takeRequest("session.send");
 	assert(jsonParse!SessionSendParams(send.params.toJson()).prompt == "following prompt");
 	assert(test.connection.sentMessages.length == 0);

@@ -405,6 +405,15 @@ harnessTest(
       (await waitForCopilotStopped(client, tid)).imageInputUnavailable,
       reason,
     );
+    client.resumeTask(tid);
+    await client.waitFor("same-model Copilot resume", () => {
+      const task = client.tasks.get(tid);
+      return task?.alive && task.inputState === "ready";
+    });
+    client.closeStdin(tid);
+    const resumedThenStopped = await waitForCopilotStopped(client, tid);
+    assert.equal(resumedThenStopped.imageInputUnavailable, reason);
+    assert.deepEqual(resumedThenStopped.serverDraftImages.images, [next]);
     assert.equal(
       (await client.setTaskOverrides(tid, { model_class: "medium" })).error,
       undefined,

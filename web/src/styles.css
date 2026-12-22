@@ -5162,6 +5162,24 @@ div.task-panel-title .task-panel-title-control {
   text-align: left;
 }
 
+@media (max-height: 900px) {
+  .welcome-prompt {
+    padding-block: 8px;
+  }
+
+  .welcome-prompt > .session-empty-inner {
+    padding-block: 12px;
+  }
+
+  .welcome-prompt .welcome-page-header {
+    margin-bottom: 16px;
+  }
+
+  .welcome-prompt .task-type-picker {
+    margin-top: 8px;
+  }
+}
+
 .session-empty-inner > a,
 .not-found a {
   display: block;

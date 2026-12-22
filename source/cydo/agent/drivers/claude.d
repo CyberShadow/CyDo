@@ -38,7 +38,7 @@ import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsag
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, SpawnInvocation, TaskSpawnOptions;
-import cydo.agent.session : ResourceSessionCallbacks, AgentSession, McpStatusSession, McpStatusReply, EndingCause, SessionEnding, StartupEndingHold, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
+import cydo.agent.session : ImageInputCapability, ResourceSessionCallbacks, AgentSession, McpStatusSession, McpStatusReply, EndingCause, SessionEnding, StartupEndingHold, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
 	PermissionPromptSession, SubmissionHistoryCancelled, ToolPermissionRequest, betweenTurnsRejection, InputState, LiveSwitchStateObserver, LiveSwitchSession, NativeModelRefusal, OpenedModelReport;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -3401,7 +3401,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			message.receipt.reject(failure);
 	}
 
-	@property string imageInputRefusal() { return null; }
+	@property ImageInputCapability imageInputCapability() { return ImageInputCapability.accepts; }
 
 	/// Send a protocol-level interrupt via stdin (control_request with subtype "interrupt").
 	/// This tells Claude Code to cancel the current turn gracefully without killing the process.

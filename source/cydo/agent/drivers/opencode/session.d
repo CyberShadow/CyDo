@@ -1702,7 +1702,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 
 
 	void invalidatePendingSubmittedMessages() {}
-	@property string imageInputRefusal() { return null; }
+	@property ImageInputCapability imageInputCapability() { return ImageInputCapability.accepts; }
 
 	private bool modelChangeAdmissible()
 	{

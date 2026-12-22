@@ -5,7 +5,7 @@ import cydo.runtime.launch.types : MemoryKill;
 import std.algorithm : any;
 import std.datetime.systime : Clock, SysTime;
 import std.exception : basicExceptionCtors;
-import std.typecons : Nullable;
+import std.typecons : Nullable, nullable;
 
 import cydo.foundation.json : JSONFragment, OwnedJSONFragment, isOwnedJson;
 import ae.utils.promise : Promise;
@@ -40,7 +40,7 @@ package(cydo) bool satisfies(LiveSwitchSession live, ModelSpec desired, ModelSpe
 
 package(cydo.agent) mixin template OpenedModelReport()
 {
-	import std.typecons : Nullable;
+	import std.typecons : Nullable, nullable;
 	import cydo.agent.session : LiveSwitchSession, NativeModelRefusal;
 	import cydo.runtime.config : ModelSpec, ModelSpecFields;
 
@@ -160,19 +160,55 @@ final class NativeUndoSubmissionRefusal : Exception
 
 enum unsupportedImageInput = "This agent does not support image attachments";
 
+struct ImageInputCapability
+{
+	enum Kind { unknown, accepts, refused }
+
+	private Kind kind_;
+	private string reason_;
+	// Absence denotes a model-independent refusal. An empty model ID
+	// denotes a model-dependent refusal whose identity is unavailable.
+	private Nullable!string refusingModel_;
+	@property Nullable!string refusingModel() const { return refusingModel_; }
+	@property Kind kind() const { return kind_; }
+	@property string reason() const { return reason_; }
+
+	enum accepts = ImageInputCapability(Kind.accepts);
+
+	static ImageInputCapability refused(string reason)
+	{
+		assert(reason.length);
+		return ImageInputCapability(Kind.refused, reason);
+	}
+
+	static ImageInputCapability refusedForModel(string reason, string model)
+	{
+		auto answer = refused(reason);
+		answer.refusingModel_ = nullable(model);
+		return answer;
+	}
+}
+
 final class ImageInputRefused : Exception
 {
-	this(string reason)
+	immutable ImageInputCapability capability;
+
+	this(const ImageInputCapability capability)
 	{
-		super(reason);
+		assert(capability.kind == ImageInputCapability.Kind.refused);
+		this.capability = capability;
+		super(capability.reason);
 	}
 }
 
 Exception refuseUnacceptedImages(const(ContentBlock)[] content, AgentSession target)
 {
 	if (content.any!(block => block.type == "image"))
-		if (auto reason = target.imageInputRefusal)
-			return new ImageInputRefused(reason);
+	{
+		const capability = target.imageInputCapability;
+		if (capability.kind == ImageInputCapability.Kind.refused)
+			return new ImageInputRefused(capability);
+	}
 	return null;
 }
 
@@ -689,9 +725,9 @@ interface AgentSession
 	/// Discard submitted messages buffered locally across a history-lineage reset.
 	void invalidatePendingSubmittedMessages();
 
-	/// Null if image blocks are accepted, otherwise the user-facing refusal reason.
+	/// The live answer may be unknown while the driver loads capabilities.
 	/// Drivers whose acceptance depends on live state recheck at write time.
-	@property string imageInputRefusal();
+	@property ImageInputCapability imageInputCapability();
 
 	/// Send a protocol-level interrupt (cancel current turn gracefully).
 	void interrupt();

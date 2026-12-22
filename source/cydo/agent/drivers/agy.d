@@ -39,7 +39,7 @@ import cydo.agent.contract : ActionState, ActionSupport, Agent, HistoryTarget, R
 	NativeTitleAgent, PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
 import cydo.agent.contract : HistoryAccess, ResourceDiscovery;
 import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, FramingMode, SpawnInvocation, ReadinessQueue, TaskSpawnOptions;
-import cydo.agent.session : UnsupportedModelEffort, InputState, LiveSwitchStateObserver, LiveSwitchSession, OpenedModelReport, ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : ImageInputCapability, UnsupportedModelEffort, InputState, LiveSwitchStateObserver, LiveSwitchSession, OpenedModelReport, ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	 DeferredProcessSession, DeferredToolCallsSession, EndingCause, EndMode, MessageSource, ModelChange,
 	NativeHistoryMutationSession, NativeRunHost, NativeTitleSource, PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
 	ToolPermissionRequest;
@@ -1887,7 +1887,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		rejectPendingPrompts(new SubmissionHistoryCancelled("history lineage changed"));
 	}
 
-	@property string imageInputRefusal() { return null; }
+	@property ImageInputCapability imageInputCapability() { return ImageInputCapability.accepts; }
 
 	void interrupt()
 	{

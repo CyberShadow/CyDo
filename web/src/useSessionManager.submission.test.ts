@@ -349,7 +349,7 @@ function ManagerProbe() {
         imageStore,
         draftImageUploads,
         taskDriver: draftTask?.driver,
-        draftReturnReason: draftTask?.draftReturnReason,
+        draftReturn: draftTask?.draftReturn,
         savedTypeAllowedAgents:
           draftTask && manager.taskTypeInfo(draftTask)?.allowed_agents,
         serverDraftImages: draftTask?.serverDraftImages,
@@ -3352,85 +3352,94 @@ describe("submission acknowledgement routing", () => {
     });
   });
 
-  it("restores a stopped welcome draft with a notice and no toast", async () => {
-    showDraftComposer = true;
-    await prepareSubmittingDraft();
-    await act(() => {
-      acknowledgeSubmission(71);
-    });
-    testState.route.tid = "71";
-    await renderManager();
-    const connection = testState.connection!;
-    await acknowledgeComposerSave(connection);
-    const ready = (await renderManager()).draftView as DraftViewSnapshot;
-    await act(() => {
-      ready.onSubmit([]);
-    });
-    const seal = connection.writeComposer.mock.lastCall![0];
-    if (seal.type !== "seal_draft") throw new Error("Expected a seal");
-    const text = seal.text;
-    const queued = {
-      id: seal.item_id,
-      state: "queued" as const,
-      text,
-      images: [],
-    };
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "draft_updated",
-        tid: 71,
-        rev: seal.base_rev + 1,
-        op: "seal",
-        text: "",
-        outbox: [queued],
-        correlation_id: seal.correlation_id,
+  it.each([
+    {
+      scenario: "stopped",
+      reason: "The task was stopped before the message was sent",
+    },
+    { scenario: "returned without a reason", reason: undefined },
+  ])(
+    "restores a $scenario welcome draft with a notice and no toast",
+    async ({ reason }) => {
+      showDraftComposer = true;
+      await prepareSubmittingDraft();
+      await act(() => {
+        acknowledgeSubmission(71);
       });
-      connection.onControlMessage?.(
-        taskUpdateFixture({
-          ...persistedSnapshot(71, ""),
-          input_state: "starting",
-          draft_rev: seal.base_rev + 1,
-          outbox: [queued],
-        }),
-      );
-    });
-    expect(manager!.draftView).toBeNull();
-    expect(manager!.getByTid(71)).toMatchObject({
-      inputState: "starting",
-      outbox: [queued],
-    });
-    await act(() => {
-      connection.onControlMessage?.(
-        taskUpdateFixture({
-          ...persistedSnapshot(71, text),
-          draft_rev: seal.base_rev + 2,
-          outbox: [],
-        }),
-      );
-      connection.onControlMessage?.({
-        type: "draft_updated",
-        tid: 71,
-        rev: seal.base_rev + 2,
-        op: "return",
+      testState.route.tid = "71";
+      await renderManager();
+      const connection = testState.connection!;
+      await acknowledgeComposerSave(connection);
+      const ready = (await renderManager()).draftView as DraftViewSnapshot;
+      await act(() => {
+        ready.onSubmit([]);
+      });
+      const seal = connection.writeComposer.mock.lastCall![0];
+      if (seal.type !== "seal_draft") throw new Error("Expected a seal");
+      const text = seal.text;
+      const queued = {
+        id: seal.item_id,
+        state: "queued" as const,
         text,
-        prefix: text,
-        reason: "The task was stopped before the message was sent",
-        outbox: [],
+        images: [],
+      };
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "draft_updated",
+          tid: 71,
+          rev: seal.base_rev + 1,
+          op: "seal",
+          text: "",
+          outbox: [queued],
+          correlation_id: seal.correlation_id,
+        });
+        connection.onControlMessage?.(
+          taskUpdateFixture({
+            ...persistedSnapshot(71, ""),
+            input_state: "starting",
+            draft_rev: seal.base_rev + 1,
+            outbox: [queued],
+          }),
+        );
       });
-    });
-    expect(manager!.draftView).toMatchObject({ text, submitReady: true });
-    expect(root.querySelector("textarea")).toMatchObject({
-      value: text,
-      disabled: false,
-    });
-    const alerts = root.querySelectorAll('[role="alert"]');
-    expect(alerts).toHaveLength(1);
-    expect(alerts[0]?.textContent).toBe(
-      "Message returned to the composer The task was stopped before the message was sent",
-    );
-    expect(testState.addToast).not.toHaveBeenCalled();
-    expect(sealRequests(connection)).toHaveLength(1);
-  });
+      expect(manager!.draftView).toBeNull();
+      expect(manager!.getByTid(71)).toMatchObject({
+        inputState: "starting",
+        outbox: [queued],
+      });
+      await act(() => {
+        connection.onControlMessage?.(
+          taskUpdateFixture({
+            ...persistedSnapshot(71, text),
+            draft_rev: seal.base_rev + 2,
+            outbox: [],
+          }),
+        );
+        connection.onControlMessage?.({
+          type: "draft_updated",
+          tid: 71,
+          rev: seal.base_rev + 2,
+          op: "return",
+          text,
+          prefix: text,
+          ...(reason === undefined ? {} : { reason }),
+          outbox: [],
+        });
+      });
+      expect(manager!.draftView).toMatchObject({ text, submitReady: true });
+      expect(root.querySelector("textarea")).toMatchObject({
+        value: text,
+        disabled: false,
+      });
+      const alerts = root.querySelectorAll('[role="alert"]');
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]?.textContent).toBe(
+        ["Message returned to the composer", reason].filter(Boolean).join(" "),
+      );
+      expect(testState.addToast).not.toHaveBeenCalled();
+      expect(sealRequests(connection)).toHaveLength(1);
+    },
+  );
 
   it("does not route a submission acknowledgement after attachment changes", async () => {
     await prepareSubmittingDraft();
@@ -7489,6 +7498,55 @@ describe("submission acknowledgement routing", () => {
       });
       expect(publishedView()).toEqual({ persisted: [image], pending: [] });
 
+      const refusal = "The selected model does not accept images";
+      const returned = { images: [image], seq: stored.seq + 2 };
+      const queued = {
+        id: "image-seal",
+        text: "",
+        images: [image],
+        state: "queued" as const,
+      };
+      const draft = "save during expansion";
+      const rev = manager!.getByTid(tid)!.draftRev;
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "draft_updated",
+          tid,
+          rev: rev + 1,
+          op: "seal",
+          text: draft,
+          draft_images: { images: [], seq: stored.seq + 1 },
+          outbox: [queued],
+        });
+      });
+      expect(publishedView()).toEqual({ persisted: [], pending: [] });
+
+      await act(() => {
+        connection.onControlMessage?.(
+          taskUpdateFixture({ ...task, image_input_unavailable: refusal }),
+        );
+        connection.onControlMessage?.({
+          type: "draft_updated",
+          tid,
+          rev: rev + 2,
+          op: "return",
+          text: draft,
+          prefix: "",
+          draft_images: returned,
+          outbox: [],
+        });
+      });
+      expect(manager!.getByTid(tid)).toMatchObject({
+        ending: false,
+        imageInputUnavailable: refusal,
+      });
+      expect(composer(manager!.getByTid(tid)!).canCompose).toBe(true);
+      expect(publishedView()).toEqual({ persisted: [image], pending: [] });
+      await act(() => {
+        expect(manager!.send(uuid, draft, [image])).toBe(false);
+      });
+      expect(sealRequests(connection)).toEqual([]);
+
       historyEvent(1);
       historyEvent(2);
       connection.onControlMessage?.({ type: "task_history_end", tid });
@@ -8293,6 +8351,7 @@ describe("submission acknowledgement routing", () => {
             ...firstPublication,
             historyReceived: offset + chunk.length,
             publishedReplay: {
+              canCompose: true,
               draftIndicatorPresent: false,
               suggestionSendAllowed: !start.everLoaded,
             },

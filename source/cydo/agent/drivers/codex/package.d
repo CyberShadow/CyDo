@@ -49,7 +49,7 @@ version (unittest) import cydo.protocol : TaskDiagnosticEvent;
 import cydo.foundation.system.framing : isSystemFramed;
 import cydo.protocol : RawHistorySource;
 import cydo.agent.contract : ActionState, ActionSupport, ResourceDiscovery, TaskResource;
-import cydo.agent.session : unsupportedImageInput, LiveTurnSession, NativeRunHost, NativeRunView,
+import cydo.agent.session : ImageInputCapability, unsupportedImageInput, LiveTurnSession, NativeRunHost, NativeRunView,
 	PermissionPromptSession, ToolPermissionRequest;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallDecision, ToolCallRuling;
 import cydo.agent.contract : HistoryAccess;
@@ -3399,7 +3399,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			settleTurnStartWaiters();
 	}
 
-	@property string imageInputRefusal() { return unsupportedImageInput; }
+	@property ImageInputCapability imageInputCapability() { return ImageInputCapability.refused(unsupportedImageInput); }
 
 	private void updateThreadIdle(scope void delegate() change, scope void delegate() publish = null)
 	{

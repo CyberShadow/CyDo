@@ -92,6 +92,13 @@ const SUPPORTED_IMAGE_TYPES = new Set([
   "image/webp",
 ]);
 
+function imageRefusalBlocksSend(
+  unavailable: string | undefined,
+  imageCount: number,
+) {
+  return unavailable !== undefined && imageCount > 0;
+}
+
 function useImageAttachments(
   enabled: boolean,
   unavailable: string | undefined,
@@ -390,10 +397,10 @@ function useImageAttachments(
         : localReads.current.size + localImagesRef.current.length > 0),
     isDragging: enabled && unavailable === undefined && isDragging,
     addFiles,
-    refusals: (hasDraftImages: boolean) => {
+    refusals: (draftImageCount: number) => {
       const refusals = entryRefusals ?? localRefusals;
       return unavailableRefusal !== undefined &&
-        (hasDraftImages || images.length > 0) &&
+        imageRefusalBlocksSend(unavailable, draftImageCount + images.length) &&
         !refusals.includes(unavailableRefusal)
         ? [...refusals, unavailableRefusal]
         : refusals;
@@ -693,7 +700,7 @@ function OrdinaryInputBox({
     },
   );
   const refusals = [
-    ...intakeRefusals(images.length + pending.length > 0),
+    ...intakeRefusals(images.length + pending.length),
     ...uploadRefusals,
   ];
   const clearRefusals = () => {
@@ -804,12 +811,16 @@ function OrdinaryInputBox({
     }
   }, [text, textareaRef]);
 
-  const composerBlocked = (pending: readonly PendingImage[]) =>
+  const composerBlocked = (
+    imageCount: number,
+    pending: readonly PendingImage[],
+  ) =>
     disabled ||
     submitDisabled ||
     !!ending ||
     tid === undefined ||
-    attachmentsBusy(pending);
+    attachmentsBusy(pending) ||
+    imageRefusalBlocksSend(imageInputUnavailable, imageCount + pending.length);
 
   const sendMessage: OrdinaryProps["onSend"] = (...args) => {
     clearRefusals();
@@ -856,7 +867,7 @@ function OrdinaryInputBox({
 
   const send = () => {
     const { persisted: images, pending } = imageView();
-    if (!draftActive.current || composerBlocked(pending)) return;
+    if (!draftActive.current || composerBlocked(images.length, pending)) return;
     const text = textRef.current;
     if (text === "" && images.length === 0) return;
     const accepted = sendMessage(text, images);
@@ -955,7 +966,8 @@ function OrdinaryInputBox({
         }}
         onClick={send}
         disabled={
-          composerBlocked(pending) || (text === "" && images.length === 0)
+          composerBlocked(images.length, pending) ||
+          (text === "" && images.length === 0)
         }
       >
         Send
@@ -1021,14 +1033,15 @@ function ControlledInputBox({
     serverDraftImages ?? emptyDraftImageList,
     draftImageUploads,
   );
-  const sendBlocked = (pending: readonly PendingImage[]) =>
+  const sendBlocked = (imageCount: number, pending: readonly PendingImage[]) =>
     disabled ||
     submitDisabled ||
     tid === undefined ||
     !!ending ||
-    attachmentsBusy(pending);
+    attachmentsBusy(pending) ||
+    imageRefusalBlocksSend(imageInputUnavailable, imageCount + pending.length);
   const allRefusals = [
-    ...refusals(images.length + pending.length > 0),
+    ...refusals(images.length + pending.length),
     ...uploadRefusals,
   ];
   const clearRefusals = () => {
@@ -1108,7 +1121,7 @@ function ControlledInputBox({
   const submit = () => {
     const { persisted, pending } = imageView();
     if (
-      sendBlocked(pending) ||
+      sendBlocked(persisted.length + staged.length, pending) ||
       (valueRef.current === "" && !persisted.length && !staged.length)
     )
       return;
@@ -1210,7 +1223,7 @@ function ControlledInputBox({
         }}
         onClick={submit}
         disabled={
-          sendBlocked(pending) ||
+          sendBlocked(images.length + staged.length, pending) ||
           (value === "" && images.length === 0 && staged.length === 0)
         }
       >

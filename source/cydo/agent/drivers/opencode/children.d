@@ -402,7 +402,7 @@ package(cydo) final class OpencodeChildRoute : NativeHistoryMutationSession, Per
 		return queueSubmission(content, correlationId, () => null, source);
 	}
 	void invalidatePendingSubmittedMessages() {}
-	@property string imageInputRefusal() { return null; }
+	@property ImageInputCapability imageInputCapability() { return ImageInputCapability.accepts; }
 	void interrupt() { interrupt_(id_).except(&failInterrupt).ignoreResult(); }
 	private void failInterrupt(Exception error) { failRequest(error, null); }
 	void signalScopeKill() { assert(0, "OpenCode children share the owner's process"); }

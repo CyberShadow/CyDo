@@ -91,6 +91,8 @@ function mount(
   mode: "ordinary" | "controlled",
   options: {
     disabled?: boolean;
+    value?: string;
+    onRemoveAttachment?: (id: string) => void;
     imageInputUnavailable?: string;
     isProcessing?: boolean;
     ending?: boolean;
@@ -139,7 +141,7 @@ function mount(
           {...common}
           mode="controlled"
           composerResetToken={options.composerResetToken ?? 0}
-          value=""
+          value={options.value ?? ""}
           onChange={() => {}}
           tid={options.controlledTid}
           draftImageUploads={draftImageUploads}
@@ -330,30 +332,96 @@ it("retains a file selected before a controlled draft receives its refusal", asy
 });
 
 it.each(modes)(
-  "keeps the existing image available to send in the %s composer",
+  "blocks click and Enter while a refused image is attached in the %s composer",
   async (mode) => {
     const onSend = vi.fn(() => true);
     const onSubmit = vi.fn();
-    const props = {
+    mount(mode, {
       controlledTid: tid,
       onSend,
       onSubmit,
       serverDraftImages: { images: [draftImage], seq: 1 },
+      imageInputUnavailable: unsupportedModel,
+    });
+
+    expect(previews()).toHaveLength(1);
+    expect(container.querySelector(".attach-error")?.textContent).toBe(
+      imageRefusal,
+    );
+    expect(sendButton().disabled).toBe(true);
+    await act(() => {
+      sendButton().click();
+      container
+        .querySelector("textarea")!
+        .dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+        );
+    });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+  },
+);
+
+it.each(modes)(
+  "re-enables Send after removing the refused image in the %s composer",
+  async (mode) => {
+    const value = "Send without the image";
+    const props = {
+      controlledTid: tid,
+      value,
+      imageInputUnavailable: unsupportedModel,
+      serverDraftImages: { images: [draftImage], seq: 1 },
+      onRemoveAttachment: (id: string) => {
+        expect(id).toBe(draftImage.id);
+        mount(mode, { ...props, serverDraftImages: { images: [], seq: 2 } });
+      },
     };
     mount(mode, props);
-    const source = previews()[0]!.getAttribute("src");
+    if (mode === "ordinary") await enterText(value);
+    expect(sendButton().disabled).toBe(true);
+
+    await removePreview();
+
+    expect(previews()).toHaveLength(0);
+    expect(container.querySelector(".attach-error")).toBeNull();
+    expect(sendButton().disabled).toBe(false);
+    expect(attach().disabled).toBe(true);
+  },
+);
+
+it.each(modes)(
+  "re-enables Send and keeps the image when the refusal clears in the %s composer",
+  (mode) => {
+    const props = {
+      controlledTid: tid,
+      serverDraftImages: { images: [draftImage], seq: 1 },
+    };
     mount(mode, { ...props, imageInputUnavailable: unsupportedModel });
+    expect(sendButton().disabled).toBe(true);
+    const source = previews()[0]!.getAttribute("src");
+
+    mount(mode, props);
 
     expect(previews()).toHaveLength(1);
     expect(previews()[0]?.getAttribute("src")).toBe(source);
-    expect(status()?.textContent).toBe(imageRefusal);
+    expect(container.querySelector(".attach-error")).toBeNull();
     expect(sendButton().disabled).toBe(false);
-    await act(() => {
-      sendButton().click();
+  },
+);
+
+it.each(modes)(
+  "allows a text-only draft when image input is refused in the %s composer",
+  async (mode) => {
+    const value = "Send text only";
+    mount(mode, {
+      controlledTid: tid,
+      value,
+      imageInputUnavailable: unsupportedModel,
     });
-    if (mode === "ordinary")
-      expect(onSend).toHaveBeenCalledExactlyOnceWith("", [draftImage]);
-    else expect(onSubmit).toHaveBeenCalledExactlyOnceWith([draftImage]);
+    if (mode === "ordinary") await enterText(value);
+
+    expect(container.querySelector(".attach-error")).toBeNull();
+    expect(sendButton().disabled).toBe(false);
   },
 );
 

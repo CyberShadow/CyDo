@@ -2495,7 +2495,7 @@ struct TaskCatalogRow
 	@JSONOptional string agent_name;
 	@WireSemantics("Omitted while the task names a pool.")
 	@JSONOptional string driver;
-	@WireSemantics("Why the task currently refuses image attachments. Omitted when accepted or unknown. A live session reports its current state, including Copilot's current model. A stopped task reports the agent's refusal or the refusal recorded when its last session returned an image, while the agent and launch model still match. The record is cleared on session start and is not retained across server restarts. The server re-checks at dispatch.")
+	@WireSemantics("Why the task currently refuses image attachments. A known live answer takes precedence, including Copilot's current model. While stopped or while the live answer is unknown, the task reports the agent's refusal or the last recorded refusal for the selected agent. A model-dependent refusal applies only when its originating model matches the resolved launch model. An accepting exit clears the record, an unknown exit preserves it, and server restart discards it. The server re-checks at dispatch.")
 	@JSONOptional string image_input_unavailable;
 	@JSONOptional TaskOverrides overrides;
 	@WireSemantics("The running model and effort become available after the driver reports opening, or at launch for Copilot. The row carries the phase for its saved overrides. Identical catalog rows are coalesced.")

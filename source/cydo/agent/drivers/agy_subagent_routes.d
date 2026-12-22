@@ -524,7 +524,7 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[], string = null, bool = false,
 		string = null, MessageSource = MessageSource.harness) { assert(false); }
 	void invalidatePendingSubmittedMessages() { assert(false); }
-	@property string imageInputRefusal() { return unsupportedImageInput; }
+	@property ImageInputCapability imageInputCapability() { return ImageInputCapability.refused(unsupportedImageInput); }
 	void interrupt() { assert(false); }
 	void signalScopeKill() { assert(false); }
 	bool kill() { assert(false); }

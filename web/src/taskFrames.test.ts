@@ -172,13 +172,56 @@ it.each([
     text: "Returned prompt",
     reason: "The agent stopped",
   });
-  expect(draftBannerMetadata(returned).draftReturnReason).toBe(
-    "The agent stopped",
-  );
-  expect(
-    draftBannerMetadata(update(returned)).draftReturnReason,
-  ).toBeUndefined();
+  expect(draftBannerMetadata(returned).draftReturn).toEqual({
+    reason: "The agent stopped",
+  });
+  expect(draftBannerMetadata(update(returned)).draftReturn).toBeUndefined();
 });
+
+it.each(["error first", "return first"] as const)(
+  "keeps the catalog launch failure as the only explanation with %s",
+  (order) => {
+    const task = makeTaskState(tid);
+    const error = "The agent could not start";
+    const snapshot = taskUpdateFixture(
+      taskListEntry({
+        tid,
+        error,
+        ...(order === "return first"
+          ? { draft: "Returned prompt", draft_rev: 1 }
+          : {}),
+      }),
+    );
+    const applyError = (state: TaskState) =>
+      taskStateFromCatalogRow(
+        snapshot.task,
+        state,
+        undefined,
+        snapshot.draft_images_seq,
+      );
+    const applyReturn = (state: TaskState) => {
+      const restored = applyTaskControl(state, {
+        type: "draft_updated",
+        tid,
+        rev: 1,
+        op: "return",
+        text: "Returned prompt",
+      });
+      expect(restored.serverDraft).toBe("Returned prompt");
+      expect(restored.draftRev).toBe(1);
+      return restored;
+    };
+    const final =
+      order === "error first"
+        ? applyReturn(applyError(task))
+        : applyError(applyReturn(task));
+    const { error: shownError, draftReturn } = draftBannerMetadata(final);
+    expect(shownError).toBe(error);
+    expect(draftReturn?.reason).toBeUndefined();
+    expect(final.serverDraft).toBe("Returned prompt");
+    expect(final.draftRev).toBe(1);
+  },
+);
 
 const userEvent: ItemStartedEvent = {
   type: "item/started",

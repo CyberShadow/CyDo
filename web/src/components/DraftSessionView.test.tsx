@@ -172,7 +172,12 @@ describe("DraftSessionView draft availability", () => {
     createdByTid?: number,
     actions?: Pick<
       Parameters<typeof DraftSessionView>[0],
-      "onSetArchived" | "bar" | "killScope" | "onKill" | "taskError"
+      | "onSetArchived"
+      | "bar"
+      | "killScope"
+      | "onKill"
+      | "taskError"
+      | "draftReturn"
     >,
     taskDriver?: "codex",
     savedTypeAllowedAgents?: readonly string[],
@@ -279,59 +284,88 @@ describe("DraftSessionView draft availability", () => {
     },
   );
 
-  it("shows one startup failure notice beside the returned prompt", () => {
-    const returned: DraftViewSnapshot = {
-      kind: "resolved",
-      editorId: "task:5",
-      viewKey: "task:5",
-      workspace: "workspace",
-      projectName: "project",
-      projectPath: "/project",
-      remoteTid: 5,
-      text: "First prompt returned",
-      title: "",
-      overrides: {},
-      settingsLocked: false,
-      titleLocked: false,
-      errors: [],
-      serverSettings: {
+  it.each([
+    {
+      scenario: "a reasonless return",
+      taskError: undefined,
+      draftReturn: {},
+      heading: "Message returned to the composer",
+      noticeText: "Message returned to the composer",
+    },
+    {
+      scenario: "a reasonless return with a catalog launch failure",
+      taskError: "The agent could not start",
+      draftReturn: {},
+      heading: "Agent startup failed",
+      noticeText: "Agent startup failed The agent could not start",
+    },
+    {
+      scenario: "a catalog launch failure alone",
+      taskError: "The agent could not start",
+      draftReturn: undefined,
+      heading: "Agent startup failed",
+      noticeText: "Agent startup failed The agent could not start",
+    },
+    {
+      scenario: "an older catalog failure and a newer reasoned return",
+      taskError: "The agent could not start",
+      draftReturn: { reason: "Task is archived" },
+      heading: "Message returned to the composer",
+      noticeText: "Message returned to the composer Task is archived",
+    },
+  ])(
+    "shows exactly one notice for $scenario",
+    ({ taskError, draftReturn, heading, noticeText }) => {
+      const returned: DraftViewSnapshot = {
+        kind: "resolved",
+        editorId: "task:5",
+        viewKey: "task:5",
+        workspace: "workspace",
+        projectName: "project",
+        projectPath: "/project",
+        remoteTid: 5,
+        text: "First prompt returned",
         title: "",
         overrides: {},
-        entryPoint: null,
-        agent: null,
-      },
-      onTitleChange: vi.fn(),
-      onOverridesChange: vi.fn(),
-      requestPrompts: vi.fn(),
-      entryPoint: "implement",
-      agent: "codex",
-      lifecycle: "present",
-      disabled: false,
-      metadataReady: true,
-      submitReady: true,
-      composerResetToken: 0,
-      onTextChange: vi.fn(),
-      onRemoveAttachment: vi.fn(),
-      onEntryPointChange: vi.fn(),
-      onAgentChange: vi.fn(),
-      onSubmit: vi.fn(),
-    };
-    mount(returned, undefined, undefined, undefined, {
-      taskError: "The agent could not start",
-    });
-    expect(controls().textarea.value).toBe("First prompt returned");
-    const alerts = container.querySelectorAll('[role="alert"]');
-    expect(alerts).toHaveLength(1);
-    const notice = alerts[0]!;
-    expect(notice.matches(".notice-bar")).toBe(true);
-    expect(notice.querySelector("strong")?.textContent).toBe(
-      "Agent startup failed",
-    );
-    expect(notice.textContent).toBe(
-      "Agent startup failed The agent could not start",
-    );
-    expect(container.querySelector(".task-settings-error")).toBeNull();
-  });
+        settingsLocked: false,
+        titleLocked: false,
+        errors: [],
+        serverSettings: {
+          title: "",
+          overrides: {},
+          entryPoint: null,
+          agent: null,
+        },
+        onTitleChange: vi.fn(),
+        onOverridesChange: vi.fn(),
+        requestPrompts: vi.fn(),
+        entryPoint: "implement",
+        agent: "codex",
+        lifecycle: "present",
+        disabled: false,
+        metadataReady: true,
+        submitReady: true,
+        composerResetToken: 0,
+        onTextChange: vi.fn(),
+        onRemoveAttachment: vi.fn(),
+        onEntryPointChange: vi.fn(),
+        onAgentChange: vi.fn(),
+        onSubmit: vi.fn(),
+      };
+      mount(returned, undefined, undefined, undefined, {
+        draftReturn,
+        taskError,
+      });
+      expect(controls().textarea.value).toBe("First prompt returned");
+      const alerts = container.querySelectorAll('[role="alert"]');
+      expect(alerts).toHaveLength(1);
+      const notice = alerts[0]!;
+      expect(notice.matches(".notice-bar")).toBe(true);
+      expect(notice.querySelector("strong")?.textContent).toBe(heading);
+      expect(notice.textContent).toBe(noticeText);
+      expect(container.querySelector(".task-settings-error")).toBeNull();
+    },
+  );
 
   it("discards a pending image read from the retired editor after clear", async () => {
     const reader = mockImageReader();
