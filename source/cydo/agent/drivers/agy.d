@@ -613,12 +613,15 @@ package(cydo.agent) final class AgyUpdateTranslator
 			static struct FileDiff
 			{
 				string type = "diff";
-				string path, oldText, newText;
+				string path;
+				Nullable!string oldText;  // null for a new file
+				string newText;
 			}
 			FileDiff[] diffs;
 			foreach (ref entry; entries)
 				if (entry.type == "diff" && entry.path.length > 0 && !entry.newText.isNull)
-					diffs ~= FileDiff("diff", entry.path, entry.oldText, entry.newText.get);
+					diffs ~= FileDiff("diff", entry.path,
+						entry.oldText is null ? Nullable!string.init : Nullable!string(entry.oldText), entry.newText.get);
 			if (diffs.length > 0)
 			{
 				result.content = JSONFragment(toJson(diffs));
@@ -3332,6 +3335,15 @@ unittest
 	auto res6 = translatedEventAs!ItemResultEvent(evs6[1].translated);
 	assert(res6.item_id == "call_2" && res6.content.json == `"clean text"` && !res6.is_error
 		&& res6.tool_result.json is null);
+
+	// A diff without an old text creates a file, one with "" fills an empty file.
+	tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call","toolCallId":"diff","name":"write_file","rawInput":{},"status":"in_progress","kind":"edit"}`));
+	auto diffs = tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call_update","toolCallId":"diff","status":"completed","content":[`
+			~ `{"type":"diff","path":"/a","newText":"x"},{"type":"diff","path":"/b","oldText":"","newText":"y"}]}`));
+	assert(translatedEventAs!ItemResultEvent(diffs[1].translated).content.json
+		== `[{"type":"diff","path":"/a","oldText":null,"newText":"x"},{"type":"diff","path":"/b","oldText":"","newText":"y"}]`);
 
 	// tool_call_update for an unknown, missing, or empty toolCallId fails fast
 	import std.exception : collectException;

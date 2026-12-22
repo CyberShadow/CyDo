@@ -3358,7 +3358,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 				break;
 		}
 		return UserLine(toJson(ClaudeInput("user", inputUuid,
-			ClaudeInputMessage("user", claudeContent), "default", null, origin, textNotTyped)), inputUuid);
+			ClaudeInputMessage("user", claudeContent), "default", Nullable!string.init, origin, textNotTyped)), inputUuid);
 	}
 
 	private void writeUserLine(UserLine input)
@@ -3377,6 +3377,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		auto typed = serializeClaudeInput([ContentBlock("text", "hi")], uuid, MessageSource.user).line;
 		assert(typed.canFind(`"origin":{"kind":"human"}`), typed);
 		assert(typed.canFind(`"text_not_typed":true`), typed);
+		assert(typed.canFind(`"session_id":"default","parent_tool_use_id":null,"origin"`), typed);
 		auto harness = serializeClaudeInput([ContentBlock("text", "hi")], uuid, MessageSource.harness).line;
 		assert(!harness.canFind(`"origin"`), harness);
 		assert(harness.canFind(`"text_not_typed":true`), harness);
@@ -9210,7 +9211,7 @@ struct ClaudeInput
 	string uuid;
 	ClaudeInputMessage message;
 	string session_id;
-	string parent_tool_use_id;
+	Nullable!string parent_tool_use_id;  // always null for a prompt to the main agent
 	@JSONOptional ClaudeInputOrigin origin;
 	@JSONOptional bool text_not_typed;
 }

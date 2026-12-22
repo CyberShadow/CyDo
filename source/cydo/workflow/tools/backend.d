@@ -3957,7 +3957,7 @@ private:
 					auto q = questions_[ev.qid];
 					auto asker = host_.getTask(q.askerTid);
 					result = McpResult.structured(toJson(QuestionResult("question",
-						q.askerTid, q.qid, asker is null ? null : asker.title, q.text)));
+						q.askerTid, q.qid, asker is null ? Nullable!string.init : nullable(asker.title), q.text)));
 					break;
 				}
 				case MailboxEvent.Kind.answer:

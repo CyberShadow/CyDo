@@ -3318,7 +3318,7 @@ struct QuestionResult
 	string status = "question";
 	int tid;
 	int qid;
-	string title;
+	Nullable!string title;  // null when the asking task no longer exists
 	string message;
 }
 
@@ -3483,4 +3483,10 @@ unittest
 	assert(overrides.effort.isNull);
 	assert(toJson(overrides) ==
 		`{"model_class":"small","read_only":false,"isolate_environment":true,"prompt_template":""}`);
+}
+
+unittest
+{
+	assert(toJson(QuestionResult("question", 1, 2, Nullable!string.init, "text"))
+		== `{"status":"question","tid":1,"qid":2,"title":null,"message":"text"}`);
 }
