@@ -1,13 +1,14 @@
 /// CTFE-based TypeScript codegen for cydo.protocol structs.
 module cydo.protocol.typescript;
 
-import std.algorithm : canFind;
+import std.algorithm : canFind, sort, uniq;
 import std.conv : to;
 
 import std.meta : AliasSeq, Filter, staticIndexOf;
 import std.string : indexOf;
 import std.typecons : Nullable;
-import std.traits : Fields, FieldNameTuple, isArray, ForeachType, OriginalType, Unqual;
+import std.range : walkLength;
+import std.traits : EnumMembers, Fields, FieldNameTuple, isArray, ForeachType, OriginalType, Unqual;
 import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONExtras;
 import cydo.protocol;
 
@@ -15,35 +16,57 @@ import cydo.protocol;
 // Compile-time type name mapping
 // ---------------------------------------------------------------------------
 
-template tsTypeName(T)
+private struct TsType
 {
-	static if (is(Unqual!T == string))
-		enum tsTypeName = "string";
+	string name;
+	/// Why the D type has no faithful TypeScript equivalent.
+	string error;
+}
+
+private template tsType(T)
+{
+	static if (!is(T == Unqual!T))
+		enum tsType = TsType(null, "qualified type " ~ T.stringof ~ " is not supported");
+	else static if (is(T == string))
+		enum tsType = TsType("string");
 	else static if (is(T == bool))
-		enum tsTypeName = "boolean";
-	else static if (is(T == int) || is(T == uint) || is(T == double) || is(T == float) || is(T == long) || is(T == size_t))
-		enum tsTypeName = "number";
+		enum tsType = TsType("boolean");
+	else static if (is(T == int) || is(T == uint) || is(T == double) || is(T == float) || is(T == long) || is(T == ulong))
+		enum tsType = TsType("number");
 	else static if (is(T == JSONFragment))
-		enum tsTypeName = "unknown";
+		enum tsType = TsType("unknown");
 	else static if (is(T == AskExtraFields))
-		enum tsTypeName = "Record<string, unknown>";
-	else static if (is(T == JSONExtras))
-		enum tsTypeName = "__jsonextras__";
-	else static if (is(T == enum))
-		enum tsTypeName = T.stringof;
+		enum tsType = TsType("Record<string, unknown>");
 	else static if (is(T == V[K], V, K))
-		enum tsTypeName = "Record<" ~ tsTypeName!K ~ ", " ~ tsTypeName!V ~ ">";
-	else static if (isArray!T)
 	{
-		enum element = tsTypeName!(ForeachType!T);
-		enum tsTypeName = element.indexOf(" | ") >= 0 ? "(" ~ element ~ ")[]" : element ~ "[]";
+		static if (is(K == string))
+			enum tsType = TsType("Record<string, " ~ tsType!V.name ~ ">", tsType!V.error);
+		else
+			enum tsType = TsType(null, T.stringof ~ " has non-string keys");
 	}
+	else static if (is(T == E[], E))
+	{
+		// Arrays of immutable strings are the one qualified element type in use.
+		static if (is(E == immutable(string)))
+			enum element = tsType!string;
+		else
+			enum element = tsType!E;
+		enum tsType = TsType(element.name.indexOf(" | ") >= 0 ? "(" ~ element.name ~ ")[]" : element.name ~ "[]",
+			element.error);
+	}
+	else static if (is(T == Nullable!(Nullable!U), U))
+		enum tsType = TsType(null, T.stringof ~ " has two null states");
 	else static if (is(T == Nullable!U, U))
-		enum tsTypeName = tsTypeName!U ~ " | null";
-	else static if (is(T == struct))
-		enum tsTypeName = T.stringof;
+		enum tsType = TsType(tsType!U.name ~ " | null", tsType!U.error);
+	else static if (is(T == enum) || is(T == struct))
+	{
+		static if (staticIndexOf!(T, EmittedStructs, EmittedEnums, TaskPromptPreview) >= 0)
+			enum tsType = TsType(T.stringof);
+		else
+			enum tsType = TsType(null, T.stringof ~ " is not an emitted struct or enum");
+	}
 	else
-		enum tsTypeName = "unknown";
+		enum tsType = TsType(null, "unsupported type " ~ T.stringof);
 }
 
 // ---------------------------------------------------------------------------
@@ -152,7 +175,11 @@ template fieldTypeName(T, alias field)
 		}();
 	}
 	else
-		enum fieldTypeName = tsTypeName!T;
+	{
+		static assert(tsType!T.error is null,
+			__traits(parent, field).stringof ~ "." ~ __traits(identifier, field) ~ ": " ~ tsType!T.error);
+		enum fieldTypeName = tsType!T.name;
+	}
 }
 
 private struct InvalidTSTypeField
@@ -228,7 +255,7 @@ alias EventStructs = Filter!(isAgnosticEventStruct, allProtocolStructs);
 // Dependency collection
 // ---------------------------------------------------------------------------
 
-// Follow the same containers as tsTypeName to find named DTO dependencies.
+// Follow the same containers as tsType to find named DTO dependencies.
 template referencesType(FT, T)
 {
 	static if (is(FT == T))
@@ -382,12 +409,6 @@ string generateStruct(S)() pure
 	static foreach (i, FT; Fields!S)
 	{{
 		enum fname = FieldNameTuple!S[i];
-		enum fieldType = fieldTypeName!(FT, S.tupleof[i]);
-		static if (is(FT == enum) && hasUDA!(S.tupleof[i], JSONOptional))
-			enum tsType = "Exclude<" ~ fieldType ~ ", \"" ~ (S.init.tupleof[i]).to!string ~ "\">";
-		else
-			enum tsType = fieldType;
-
 		// JSONExtras — emit as index signature at end, skip the field itself
 		enum docs = jsDoc("  ", wireSemanticsOf!(__traits(getAttributes, S.tupleof[i])));
 		static if (is(FT == JSONExtras))
@@ -402,6 +423,12 @@ string generateStruct(S)() pure
 		}
 		else
 		{
+			enum fieldType = fieldTypeName!(FT, S.tupleof[i]);
+			static if (is(FT == enum) && hasUDA!(S.tupleof[i], JSONOptional))
+				enum tsType = "Exclude<" ~ fieldType ~ ", \"" ~ (S.init.tupleof[i]).to!string ~ "\">";
+			else
+				enum tsType = fieldType;
+
 			out_ ~= docs;
 			// Pass S.tupleof[i] directly to UDA helpers — no alias needed
 			enum jsonName = getJSONName!(S.tupleof[i]);
@@ -427,9 +454,19 @@ string generateStruct(S)() pure
 	return out_ ~ extrasSignature ~ "}\n";
 }
 
+/// Why the enum has no faithful TypeScript union, or null.
+private template enumError(E)
+{
+	static if ([EnumMembers!E].sort.uniq.walkLength == EnumMembers!E.length)
+		enum string enumError = null;
+	else
+		enum enumError = E.stringof ~ " has members with equal values, which serialize under one name";
+}
+
 string generateEnum(E)() pure
 {
 	static assert(checkWireSemanticsSites!(E, true, true));
+	static assert(enumError!E is null, enumError!E);
 	auto texts = wireSemanticsOf!(__traits(getAttributes, E)).dup;
 	string values;
 	static foreach (i, member; __traits(allMembers, E))
@@ -498,13 +535,12 @@ static assert(firstExport >= 0 && protocolRulesDoc.length <= firstExport);
 static assert(protocolTypeScript.indexOf(`export type TaskDiagnosticSeverity = "info" | "warning" | "error";`) >= 0);
 static assert(protocolTypeScript.indexOf("severity: TaskDiagnosticSeverity;") >= 0);
 
-private enum OptionalEnumValues : string { added = "added", deleted = "deleted" }
 private struct OptionalEnumDefault
 {
-	@JSONOptional OptionalEnumValues value = OptionalEnumValues.deleted;
+	@JSONOptional HistoryOutlineKind value = HistoryOutlineKind.agent;
 }
 static assert(generateStruct!OptionalEnumDefault().indexOf(
-	`value?: Exclude<OptionalEnumValues, "deleted">;`) >= 0);
+	`value?: Exclude<HistoryOutlineKind, "agent">;`) >= 0);
 
 private enum CodegenTestEnum : string { added = "added", deleted = "deleted" }
 private enum MismatchedWireEnum : string { kill = "stop" }
@@ -763,9 +799,9 @@ unittest
 	{
 		enum State
 		{
-			available = 0,
+			available,
 			@WireSemantics("The agent is missing.")
-			not_installed = 0,
+			not_installed,
 		}
 	}
 
@@ -773,9 +809,9 @@ unittest
 	{
 		enum State
 		{
-			available = 0,
+			available,
 			@WireSemantics("The agent could not be found.")
-			not_installed = 0,
+			not_installed,
 		}
 	}
 
@@ -831,4 +867,47 @@ unittest
 		assert(declaration.startsWith("/**\n"), S.stringof ~ " needs a wire-semantics annotation");
 		assert(protocolTypeScriptBody.indexOf(declaration) >= 0, S.stringof);
 	}}
+}
+
+unittest
+{
+	import std.typecons : Tuple;
+
+	enum Unemitted { value }
+	struct Field(T) { T value; }
+
+	template rejects(T, string error)
+	{
+		static assert(tsType!T.error == error, tsType!T.error);
+		static assert(!__traits(compiles, generateStruct!(Field!T)()));
+		enum rejects = true;
+	}
+
+	// The same wrapper compiles for supported types.
+	static assert(generateStruct!(Field!(Nullable!(immutable(string)[])))().indexOf("  value: string[] | null;\n") >= 0);
+	static assert(generateStruct!(Field!(Nullable!int[]))().indexOf("  value: (number | null)[];\n") >= 0);
+	static assert(generateStruct!(Field!JSONFragment)().indexOf("  value: unknown;\n") >= 0);
+
+	static assert(rejects!(const int, "qualified type const(int) is not supported"));
+	static assert(rejects!(immutable string, "qualified type immutable(string) is not supported"));
+	static assert(rejects!(const(int)[], "qualified type const(int) is not supported"));
+	static assert(rejects!(Tuple!(int, string), "Tuple!(int, string) is not an emitted struct or enum"));
+	static assert(rejects!(int[2], "unsupported type int[2]"));
+	static assert(rejects!(string[int], "string[int] has non-string keys"));
+	static assert(rejects!(int[HistoryOutlineKind], "int[HistoryOutlineKind] has non-string keys"));
+	static assert(rejects!(Nullable!(Nullable!int), "Nullable!(Nullable!int) has two null states"));
+	static assert(rejects!(Unemitted, "Unemitted is not an emitted struct or enum"));
+	static assert(rejects!(TSType, "TSType is not an emitted struct or enum"));
+	static assert(rejects!(JSONExtras[], tsType!JSONExtras.error));
+	static assert(rejects!(char[], "unsupported type char"));
+	static foreach (T; AliasSeq!(byte, ubyte, short, ushort, char, wchar, dchar, real, void*, Object))
+		static assert(rejects!(T, "unsupported type " ~ T.stringof));
+	// Errors propagate through supported containers.
+	static assert(rejects!(Nullable!(short[string])[], "unsupported type short"));
+
+	enum Distinct { first = 0, second = 1 }
+	enum Duplicate { first = 0, second = 0 }
+	static assert(__traits(compiles, generateEnum!Distinct()));
+	static assert(enumError!Duplicate == "Duplicate has members with equal values, which serialize under one name");
+	static assert(!__traits(compiles, generateEnum!Duplicate()));
 }
