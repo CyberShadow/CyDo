@@ -1,8 +1,5 @@
 module cydo.web.catalog_publisher;
 
-debug version = CatalogPublicationChecking;
-else version (unittest) version = CatalogPublicationChecking;
-
 import core.time : MonoTime;
 import std.algorithm : sort;
 import std.logger : infof;
@@ -16,7 +13,7 @@ import cydo.foundation.json : toJson;
 import cydo.domain.tasks.model : CatalogObserver, TaskData;
 import cydo.protocol : TaskAttentionMessage, TaskCatalogRow, TaskCatalogUpdatedMessage,
 	TaskDeletedMessage, TaskDetails, TaskStatus, TaskUpdatedMessage;
-import cydo.web.catalog_store : AttentionTriple, CatalogStore, TaskLaunchAvailability;
+import cydo.web.catalog_store : AttentionTriple, CatalogStore, TaskLaunchAvailability, catalogPublicationChecking;
 import cydo.web.client_hub : ClientHub;
 
 alias CatalogAvailability = TaskLaunchAvailability delegate(ref const TaskData);
@@ -142,7 +139,7 @@ final class CatalogPublisher : CatalogObserver
 			scope (exit) flushing = false;
 			flushBatch(detailTid, availability, checkedDetails);
 		}
-		version (CatalogPublicationChecking)
+		static if (catalogPublicationChecking)
 			verifyCatalogStore(checkedDetails);
 		if (measure)
 			infof("catalog flush tids=%d elapsed_us=%d",
@@ -217,7 +214,7 @@ final class CatalogPublisher : CatalogObserver
 			if (full || !storedDetails.isNull || tid == detailTid)
 			{
 				details = Nullable!TaskDetails(host.details(*task, entry.availability));
-				version (CatalogPublicationChecking)
+				static if (catalogPublicationChecking)
 					checkedDetails[tid] = true;
 				if (!storedDetails.isNull && details != storedDetails)
 					full = true;
@@ -267,7 +264,7 @@ final class CatalogPublisher : CatalogObserver
 	TaskCatalogRow[] rowsForBootstrap(int[] tids)
 	{
 		flush();
-		version (CatalogPublicationChecking)
+		static if (catalogPublicationChecking)
 			verifyCatalogStore();
 		auto children = host.allChildCounts();
 		auto rows = new TaskCatalogRow[tids.length];
@@ -276,6 +273,20 @@ final class CatalogPublisher : CatalogObserver
 			assert(tid in store, "Catalog row requires a published task");
 			rows[i] = store.row(tid, children[tid]);
 		}
+		return rows;
+	}
+
+	CatalogStore.Changes changesSince(string epoch, long base)
+	{
+		flush();
+		return store.changesSince(epoch, base);
+	}
+
+	TaskCatalogRow[] rowsForResume(int[] tids)
+	{
+		auto rows = new TaskCatalogRow[tids.length];
+		foreach (i, tid; tids)
+			rows[i] = store.row(tid, 0);
 		return rows;
 	}
 
@@ -306,7 +317,7 @@ final class CatalogPublisher : CatalogObserver
 	}
 
 
-	version (CatalogPublicationChecking)
+	static if (catalogPublicationChecking)
 	{
 		private void verifyCatalogStore(bool[int] checkedDetails = null)
 		{
