@@ -721,7 +721,7 @@ describe("WelcomePage", () => {
         hasPendingQuestion: true,
       },
       { ...makeTaskState(4), needsAttention: true },
-      { ...makeTaskState(5), alive: true },
+      { ...makeTaskState(5), alive: true, status: "alive" as const },
     ];
     mount(
       new Map(tasks.map((task) => [task.uuid, task])),
@@ -766,6 +766,54 @@ describe("WelcomePage", () => {
     expect(running?.querySelector(".active-sessions-title")?.textContent).toBe(
       "Task 1",
     );
+  });
+
+  it("lists starting and ending tasks under Running", () => {
+    const tasks = [
+      {
+        ...makeTaskState(1),
+        status: "alive" as const,
+        alive: true,
+        ending: true,
+      },
+      {
+        ...makeTaskState(2),
+        status: "alive" as const,
+        alive: true,
+        endRequested: true,
+      },
+      // Starting drafts: with a process, and sent but not yet alive.
+      { ...makeTaskState(3), alive: true },
+      {
+        ...makeTaskState(4),
+        pendingSeals: [{ id: "seal", text: "go", images: [] }],
+      },
+      {
+        ...makeTaskState(5),
+        status: "alive" as const,
+        alive: true,
+        ending: true,
+        hasPendingQuestion: true,
+      },
+      { ...makeTaskState(6), status: "alive" as const, alive: true },
+      // Stale ending flags on a stopped task do not make it active.
+      { ...makeTaskState(7), ending: true, endRequested: true },
+    ];
+    mount(new Map(tasks.map((task) => [task.uuid, task])), true);
+
+    const titles = (heading: string) =>
+      Array.from(
+        [...container.querySelectorAll(".workspace-group")]
+          .find((section) =>
+            section
+              .querySelector(".workspace-group-title")
+              ?.textContent.startsWith(heading),
+          )!
+          .querySelectorAll(".active-sessions-title"),
+        (title) => title.textContent,
+      ).sort();
+    expect(titles("Running")).toEqual(["Task 1", "Task 2", "Task 3", "Task 4"]);
+    expect(titles("Idle")).toEqual(["Task 5", "Task 6"]);
   });
 
   it("omits an empty active sessions section", () => {

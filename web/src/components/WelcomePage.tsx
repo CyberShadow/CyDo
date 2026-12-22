@@ -212,7 +212,8 @@ function ActiveSessions({
         t.needsAttention ||
         t.hasPendingQuestion ||
         t.status === "waiting" ||
-        t.status === "sleeping";
+        t.status === "sleeping" ||
+        t.startingDraft;
       if (!includeInActiveSessions) continue;
       if (filterLower) {
         const title = (t.title || `Task ${t.tid}`).toLowerCase();
@@ -227,11 +228,15 @@ function ActiveSessions({
       }
       const { tid } = t;
       if (tid === null) throw new Error(`Active task ${t.uuid} has no tid`);
-      // Running: the agent is working or waiting on something. Idle: it is
-      // the user's turn (including a pending question).
+      // Running: the agent is starting, working, waiting on something or
+      // ending. Idle: it is the user's turn (including a pending question).
       const isRunning =
-        (t.isProcessing || t.status === "waiting" || t.status === "sleeping") &&
-        !t.hasPendingQuestion;
+        !t.hasPendingQuestion &&
+        (t.isProcessing ||
+          t.status === "waiting" ||
+          t.status === "sleeping" ||
+          (t.alive && (t.ending || t.endRequested)) ||
+          t.startingDraft);
       (isRunning ? running : idle).push({ ...t, tid });
     }
     idle.sort(compareTasksByAttention);
