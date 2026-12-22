@@ -75,17 +75,19 @@ final class ConditionProbe
 	/// last maxOutputBytes), arms a timer that SIGKILLs the group at `expires`
 	/// (none when null), and fulfils `done` exactly once.
 	/// `release` runs exactly once on exit, cancel, or launch failure.
+	/// A `scoped` command in an agent scope takes the whole scope with it when it
+	/// ends.
 	version (unittest)
 	this(string[] prefix, string command, Duration timeout, size_t maxOutputBytes,
 		void delegate(ProbeResult) done, void delegate() release = null)
 	{
 		assert(timeout > Duration.zero, "ConditionProbe timeout must be positive");
-		this(testLaunch(unscopedWrapper: prefix).launch, command,
+		this(testLaunch(unscopedWrapper: prefix).launch, command, false,
 			Nullable!MonoTime(MonoTime.currTime() + timeout), maxOutputBytes, done, release);
 	}
 
-	this(ProcessLaunch launch, string command, Nullable!MonoTime expires, size_t maxOutputBytes,
-		void delegate(ProbeResult) done, void delegate() release = null)
+	this(ProcessLaunch launch, string command, bool scoped, Nullable!MonoTime expires,
+		size_t maxOutputBytes, void delegate(ProbeResult) done, void delegate() release = null)
 	{
 		this.done = done;
 		this.release = release;
@@ -100,9 +102,12 @@ final class ConditionProbe
 		try
 		{
 			auto invocation = SpawnInvocation.forTask(launch, ["/bin/sh", "-c", command],
-				TaskSpawnOptions(reportBwrapChild: false, scoped: false));
+				TaskSpawnOptions(reportBwrapChild: false, scoped: scoped,
+					memoryScopeSlice: scoped && !launch.sandbox.agentScope.isNull
+						? launch.sandbox.agentScope.get.host.slice : null));
 			proc = new TerminalProcess(invocation, maxOutputBytes,
-				ownProcessGroup: true, killGroupOnLeaderExit: true, keepOutputTail: true);
+				ownProcessGroup: true, killGroupOnLeaderExit: true, keepOutputTail: true,
+				holdScope: scoped);
 		}
 		catch (Exception e)
 		{
@@ -162,18 +167,21 @@ final class ConditionProbe
 		auto sig = proc.exitSignal();
 		const timedOut = timeoutKillSent && sig == "SIGKILL";
 		auto failure = proc.execFailure;
-		const code = sig.length > 0 || !failure.isNull ? -1 : proc.exitCode();
+		// A command which never started has no result of its own.
+		const launchError = failure.isNull ? proc.launchError : failure.get.description;
+		const launched = launchError is null;
+		const code = sig.length > 0 || !launched ? -1 : proc.exitCode();
 		bool truncated;
 		auto output = capSanitizedOutput(proc.output(), maxOutputBytes, proc.truncated, truncated);
 		auto check = ConditionCheck(
-			outcome: classify(code, sig, timedOut, !failure.isNull),
+			outcome: classify(code, sig, timedOut, !launched),
 			finished_at: stdTimeToUnixMillis(Clock.currStdTime),
 			exit_code: code,
-			signal: sig,
-			timed_out: timedOut,
+			signal: launched ? sig : null,
+			timed_out: launched && timedOut,
 			output: output,
 			truncated: truncated,
-			launch_error: failure.isNull ? null : failure.get.description,
+			launch_error: launchError,
 		);
 		if (done !is null)
 			done(ProbeResult(check));
@@ -481,7 +489,7 @@ unittest
 	scope (exit) if (watchdog.isWaiting()) watchdog.cancel();
 
 	auto launch = testLaunch().launch;
-	auto probe = new ConditionProbe(launch, "sleep 0.1; exit 0", Nullable!MonoTime.init, 1024,
+	auto probe = new ConditionProbe(launch, "sleep 0.1; exit 0", false, Nullable!MonoTime.init, 1024,
 		(ProbeResult r) {
 			got = r;
 			watchdog.cancel();
@@ -490,6 +498,48 @@ unittest
 	socketManager.loop();
 
 	assert(got.check.outcome == ConditionCheckOutcome.met && !got.check.timed_out);
+}
+
+@("A check in a scope is an error unless its command was started")
+unittest
+{
+	import cydo.runtime.launch.types : AgentScope, AgentScopeHost, ResolvedSandbox;
+	import std.algorithm : canFind;
+
+	auto scratch = TestDir("probe-gate");
+	auto marker = buildPath(scratch.path, "ran");
+
+	ConditionCheck check(string[] launcher)
+	{
+		ResolvedSandbox sandbox;
+		sandbox.agentScope = AgentScope(host: AgentScopeHost("cydo_test.slice", "cydo.service"));
+		auto launch = testLaunch(sandbox, wrapper: launcher).launch;
+		ProbeResult got;
+		auto watchdog = setTimeout({ assert(false, "gated probe timed out"); }, hangTimeout);
+		new ConditionProbe(launch, "touch '" ~ marker ~ "'; exit 1", true,
+			Nullable!MonoTime.init, 1024, (ProbeResult r) {
+				got = r;
+				watchdog.cancel();
+			});
+		socketManager.loop();
+		return got.check;
+	}
+
+	// The test is in no agent scope, so no holder can attach.
+	auto unheld = check(["/bin/sh", "-c", `exec "$@"`, "launcher"]);
+	assert(unheld.outcome == ConditionCheckOutcome.error && unheld.exit_code == -1);
+	assert(unheld.launch_error.canFind("Cannot attach the scope holder"), unheld.launch_error);
+	assert(unheld.signal.length == 0 && !unheld.timed_out);
+	assert(!exists(marker));
+
+	// Like `systemd-run` failing to create the scope. The background child
+	// keeps the exec status open until the launcher has been reaped.
+	auto failed = check(["/bin/sh", "-c", `echo no scope; sleep 1000 & exit 1`, "launcher"]);
+	assert(failed.outcome == ConditionCheckOutcome.error && failed.exit_code == -1);
+	assert(failed.launch_error == "The launcher exited before the command started",
+		failed.launch_error);
+	assert(failed.output == "no scope\n", failed.output);
+	assert(!exists(marker));
 }
 
 @("ConditionProbe timeout SIGKILLs the entire process group with no live survivors")

@@ -86,13 +86,25 @@ final class ConditionWaits
 	private final class ProbeSlot
 	{
 		ConditionProbe probe;
+		bool blocking;
 		void delegate() onCancel;
+		/// Fulfilled once the command has been reaped and its launch released.
+		Promise!void ended;
 
-		this(void delegate() onCancel) { this.onCancel = onCancel; }
+		this(bool blocking, void delegate() onCancel)
+		{
+			this.blocking = blocking;
+			this.onCancel = onCancel;
+			ended = new Promise!void;
+		}
 	}
 	private ProbeSlot[int] probes;
+	/// Cancelled blocking commands which have not ended yet.
+	private Promise!void[int] retiring;
 	private long delegate(long) startupJitter;
 	private enum attentionErrorStreak = 3;
+	/// How long the first run of a blocking command may take before the wait is armed.
+	private enum blockingGrace = 5.seconds;
 
 	this(ConditionWaitsHost host, long delegate(long) startupJitter = null)
 	{
@@ -113,58 +125,80 @@ final class ConditionWaits
 			: state.startedAt + state.spec.timeoutSeconds.get * 1000;
 	}
 
-	ConditionWaitSpec clampSpec(string description, string command, long interval, long timeout)
+	ConditionWaitSpec clampSpec(string description, string command, long interval, long timeout,
+		bool blocking)
 	{
 		auto config = &host.currentConfig().wait_until;
 		auto effective = interval == 0 ? config.defaultInterval().total!"seconds"
 			: max(interval, config.minInterval().total!"seconds");
 		return ConditionWaitSpec(description, command, effective,
-			timeout == 0 ? Nullable!long.init : Nullable!long(timeout));
+			timeout == 0 ? Nullable!long.init : Nullable!long(timeout), blocking);
 	}
 
-	private void startProbe(int tid, string command, Duration timeout,
+	/// A blocking run waits for the run it replaces to end, so the two never
+	/// overlap. `scoped` is set for blocking waits.
+	private void startProbe(int tid, string command, Nullable!Duration timeout, bool scoped,
 		void delegate(ProbeResult) done, long deadlineAt = long.max,
 		void delegate() onExpired = null, void delegate() onCancel = null)
 	{
 		assert(tid !in probes);
-		auto slot = new ProbeSlot(onCancel);
+		auto slot = new ProbeSlot(scoped, onCancel);
 		probes[tid] = slot;
-		host.acquireOperationLaunch(tid).then((LaunchLease launch) {
-			if (probes.get(tid, null) !is slot)
-			{
-				launch.release();
-				return;
-			}
-			const sampled = MonoTime.currTime();
-			const remaining = deadlineAt - now();
-			if (remaining <= 0)
-			{
-				launch.release();
-				probes.remove(tid);
-				onExpired();
-				return;
-			}
-			auto expires = sampled + timeout;
-			if (deadlineAt != long.max)
-				expires = min(expires, sampled + remaining.msecs);
-			slot.probe = new ConditionProbe(launch.launch, command, Nullable!MonoTime(expires),
-				cast(size_t) host.currentConfig().wait_until.max_output_bytes, (ProbeResult result) {
+		void start()
+		{
+			host.acquireOperationLaunch(tid).then((LaunchLease launch) {
+				if (probes.get(tid, null) !is slot)
+				{
+					launch.release();
+					return;
+				}
+				const sampled = MonoTime.currTime();
+				const remaining = deadlineAt - now();
+				if (remaining <= 0)
+				{
+					launch.release();
 					probes.remove(tid);
-					done(result);
-				}, () => launch.release());
-		}, (Exception error) {
-			if (probes.get(tid, null) !is slot)
-				return;
-			probes.remove(tid);
-			done(ProbeResult(ConditionCheck(outcome: ConditionCheckOutcome.error,
-				finished_at: now(), exit_code: -1, launch_error: error.msg)));
-		}).ignoreResult();
+					onExpired();
+					return;
+				}
+				Nullable!MonoTime expires;
+				if (!timeout.isNull)
+					expires = sampled + timeout.get;
+				if (deadlineAt != long.max)
+				{
+					const atDeadline = sampled + remaining.msecs;
+					if (expires.isNull || atDeadline < expires.get)
+						expires = atDeadline;
+				}
+				slot.probe = new ConditionProbe(launch.launch, command, scoped, expires,
+					cast(size_t) host.currentConfig().wait_until.max_output_bytes, (ProbeResult result) {
+						probes.remove(tid);
+						done(result);
+					}, () { launch.release(); slot.ended.fulfill(); });
+			}, (Exception error) {
+				if (probes.get(tid, null) !is slot)
+					return;
+				probes.remove(tid);
+				done(ProbeResult(ConditionCheck(outcome: ConditionCheckOutcome.error,
+					finished_at: now(), exit_code: -1, launch_error: error.msg)));
+			}).ignoreResult();
+		}
+		if (auto previous = tid in retiring)
+			(*previous).then(() {
+				// Pause, End or shutdown may have cancelled the restart.
+				if (probes.get(tid, null) is slot)
+					start();
+			}).ignoreResult();
+		else
+			start();
 	}
 
 	version (unittest) void delegate() preflightFulfilledForTest;
 
 	/// Returns null when another check already owns the task's probe slot.
-	Promise!ConditionCheck preflight(int tid, string command, ToolCallCancellation cancellation)
+	/// A blocking command that outlives its grace period is killed and reported unmet.
+	Promise!ConditionCheck preflight(int tid, const ref ConditionWaitSpec spec,
+		ToolCallCancellation cancellation)
 	{
 		ConditionCheck cancelled()
 		{
@@ -178,10 +212,15 @@ final class ConditionWaits
 
 		auto result = new Promise!ConditionCheck;
 		bool settled;
-		startProbe(tid, command, host.currentConfig().wait_until.checkTimeout(),
-			(ProbeResult probeResult) {
+		const blocking = spec.blocking;
+		startProbe(tid, spec.command,
+			Nullable!Duration(blocking ? blockingGrace : host.currentConfig().wait_until.checkTimeout()),
+			blocking, (ProbeResult probeResult) {
 				settled = true;
-				result.fulfill(probeResult.check);
+				auto check = probeResult.check;
+				if (blocking && check.timed_out)
+					check.outcome = ConditionCheckOutcome.unmet;
+				result.fulfill(check);
 				version (unittest)
 					if (preflightFulfilledForTest !is null)
 						preflightFulfilledForTest();
@@ -204,7 +243,7 @@ final class ConditionWaits
 		task.pendingContinuation = null;
 		auto started = now();
 		host.persistence.insertConditionWait(tid, spec.description, spec.command,
-			spec.intervalSeconds, spec.timeoutSeconds, started);
+			spec.intervalSeconds, spec.timeoutSeconds, started, spec.blocking);
 		host.applyTransition(tid, [TaskStatus.active, TaskStatus.alive], TaskStatus.sleeping,
 			TaskNotificationChange.preserve);
 		task.conditionWait = Nullable!ConditionWaitState(ConditionWaitState(spec, started));
@@ -226,8 +265,9 @@ final class ConditionWaits
 					TaskStatus.sleeping, TaskNotificationChange.preserve);
 			}
 			task.conditionWait = Nullable!ConditionWaitState(ConditionWaitState(
-				ConditionWaitSpec(row.description, row.command, row.intervalSeconds, row.timeoutSeconds),
-				row.startedAt, row.lastCheckAt, Nullable!long.init, false, row.checkCount,
+				ConditionWaitSpec(row.description, row.command, row.intervalSeconds, row.timeoutSeconds,
+					row.blocking),
+				row.startedAt, row.lastCheckAt, Nullable!long.init, Nullable!long.init, row.checkCount,
 				row.consecutiveErrors, row.lastCheckJson.length == 0 ? Nullable!ConditionCheck.init
 					: Nullable!ConditionCheck(jsonParse!ConditionCheck(row.lastCheckJson))));
 		}
@@ -239,7 +279,8 @@ final class ConditionWaits
 		}
 	}
 
-	void schedule(int tid, bool startupJitter = false)
+	/// A blocking command starts at once, except after a check of it has just finished.
+	void schedule(int tid, bool startupJitter = false, bool afterCheck = false)
 	{
 		auto task = host.getTask(tid);
 		if (task.status != TaskStatus.sleeping || task.paused || tid in probes
@@ -248,8 +289,9 @@ final class ConditionWaits
 		ConditionWaitState state = task.conditionWait.get();
 		auto current = now();
 		auto interval = state.spec.intervalSeconds * 1000;
-		auto next = max(current, state.lastCheckAt.isNull ? state.startedAt + interval
-			: state.lastCheckAt.get + interval);
+		auto next = state.spec.blocking && !afterCheck ? current
+			: max(current, state.lastCheckAt.isNull ? state.startedAt + interval
+				: state.lastCheckAt.get + interval);
 		if (startupJitter)
 			next += this.startupJitter(min(interval, 60_000));
 		next = min(next, deadline(state));
@@ -279,7 +321,17 @@ final class ConditionWaits
 			auto slot = *entry;
 			probes.remove(tid);
 			if (slot.probe !is null)
+			{
 				slot.probe.cancel();
+				if (slot.blocking)
+				{
+					retiring[tid] = slot.ended;
+					slot.ended.then(() {
+						if (retiring.get(tid, null) is slot.ended)
+							retiring.remove(tid);
+					}).ignoreResult();
+				}
+			}
 			if (slot.onCancel !is null)
 				slot.onCancel();
 		}
@@ -294,7 +346,7 @@ final class ConditionWaits
 		{
 			ConditionWaitState state = task.conditionWait.get();
 			state.nextCheckAt.nullify();
-			state.checking = false;
+			state.checkingSince.nullify();
 			task.conditionWait = Nullable!ConditionWaitState(state);
 		}
 	}
@@ -327,7 +379,11 @@ final class ConditionWaits
 		if (task.paused)
 			return "Task is paused";
 		if (tid in probes)
-			return "A check is already running";
+		{
+			if (!task.conditionWait.get.spec.blocking)
+				return "A check is already running";
+			cancelProbe(tid);
+		}
 		cancelTimer(tid);
 		runCheck(tid);
 		return null;
@@ -344,10 +400,11 @@ final class ConditionWaits
 			return;
 		}
 		state.nextCheckAt.nullify();
-		state.checking = true;
+		state.checkingSince = now();
 		task.conditionWait = Nullable!ConditionWaitState(state);
-		auto timeout = host.currentConfig().wait_until.checkTimeout();
-		startProbe(tid, state.spec.command, timeout,
+		auto timeout = state.spec.blocking ? Nullable!Duration.init
+			: Nullable!Duration(host.currentConfig().wait_until.checkTimeout());
+		startProbe(tid, state.spec.command, timeout, state.spec.blocking,
 			(ProbeResult result) => recordCheck(tid, result.check), deadline(state),
 			onExpired: () => finishWait(tid, "timeout"));
 		host.catalogChanged(tid);
@@ -357,9 +414,18 @@ final class ConditionWaits
 	{
 		auto task = host.getTask(tid);
 		ConditionWaitState state = task.conditionWait.get();
-		state.checking = false;
+		state.checkingSince.nullify();
 		if (check.outcome != ConditionCheckOutcome.met && now() >= deadline(state))
 		{
+			// The deadline is what ends a blocking command, so its output is the result.
+			// It does not count as a check.
+			if (state.spec.blocking)
+			{
+				state.lastCheckAt = check.finished_at;
+				state.lastCheck = check;
+				host.persistence.recordConditionCheck(tid, check.finished_at, state.checkCount,
+					state.consecutiveErrors, toJson(check));
+			}
 			task.conditionWait = Nullable!ConditionWaitState(state);
 			finishWait(tid, "timeout");
 			return;
@@ -383,7 +449,7 @@ final class ConditionWaits
 			task.notificationBody = "Wait check failing: " ~ conditionCheckExit(check);
 			host.persistNeedsAttention(tid, true);
 		}
-		schedule(tid);
+		schedule(tid, afterCheck: true);
 	}
 
 	bool waking(int tid)
@@ -497,6 +563,7 @@ version (unittest) private final class ConditionWaitFixture
 	string[] notices;
 	long jitterLimit;
 	void delegate() publish;
+	void delegate() onAcquire;
 
 	this(Promise!LaunchLease pending = null)
 	{
@@ -519,6 +586,8 @@ version (unittest) private final class ConditionWaitFixture
 			},
 			acquireOperationLaunch: (int id) {
 				++launches;
+				if (onAcquire !is null)
+					onAcquire();
 				if (pending !is null)
 					return pending;
 				return resolve(testLaunch());
@@ -538,9 +607,9 @@ version (unittest) private final class ConditionWaitFixture
 		lifecycle.onSleepEnded = &waits.onSleepEnded;
 	}
 
-	void enter(string command, long timeout = 0)
+	void enter(string command, long timeout = 0, bool blocking = false, long interval = 60)
 	{
-		auto spec = waits.clampSpec("marker", command, 60, timeout);
+		auto spec = waits.clampSpec("marker", command, interval, timeout, blocking);
 		task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.waitUntil,
 			null, null, null, spec);
 		waits.enter(tid);
@@ -580,7 +649,7 @@ unittest
 	auto f = new ConditionWaitFixture;
 	assert(f.waits.checkNow(f.tid) == "Task is not waiting for a condition");
 	auto started = stdTimeToUnixMillis(Clock.currStdTime);
-	f.persistence.insertConditionWait(f.tid, "marker", "exit 1", 60, Nullable!long(90), started);
+	f.persistence.insertConditionWait(f.tid, "marker", "exit 1", 60, Nullable!long(90), started, false);
 	f.waits.restore();
 	assert(f.task.status == TaskStatus.sleeping);
 	assert(f.task.conditionWait.get.nextCheckAt.isNull);
@@ -617,7 +686,7 @@ unittest
 	assert(f.waits.checkNow(f.tid) == "Task is paused");
 	f.task.paused = false;
 	f.publish = {
-		if (f.task.status == TaskStatus.sleeping && !f.waits.waking(f.tid) && !f.task.conditionWait.get.checking)
+		if (f.task.status == TaskStatus.sleeping && !f.waits.waking(f.tid) && f.task.conditionWait.get.checkingSince.isNull)
 		{
 			auto state = &f.task.conditionWait.get();
 			assert(state.nextCheckAt.get == state.lastCheckAt.get + 60_000);
@@ -734,7 +803,7 @@ unittest
 	{
 		auto f = new ConditionWaitFixture;
 		const started = stdTimeToUnixMillis(Clock.currStdTime) - 2_000;
-		f.persistence.insertConditionWait(f.tid, "marker", "exit 1", 60, Nullable!long(1), started);
+		f.persistence.insertConditionWait(f.tid, "marker", "exit 1", 60, Nullable!long(1), started, false);
 		auto previous = ConditionCheck(outcome: ConditionCheckOutcome.unmet, finished_at: started,
 			exit_code: 1, output: "previous result");
 		f.persistence.recordConditionCheck(f.tid, started, 1, 0, toJson(previous));
@@ -826,7 +895,7 @@ unittest
 	scope (exit) f.waits.shutdown();
 	assert(f.waits.checkNow(f.tid) is null);
 	assert(f.waits.checkNow(f.tid) == "A check is already running");
-	assert(f.launches == 1 && f.task.conditionWait.get.checking);
+	assert(f.launches == 1 && !f.task.conditionWait.get.checkingSince.isNull);
 }
 
 @("Cancelling a pending condition check releases its late launch once without recording a check")
@@ -892,7 +961,7 @@ unittest
 	drainNextTicks();
 
 	auto state = f.task.conditionWait.get;
-	assert(!state.checking && state.checkCount == 1 && state.consecutiveErrors == 1);
+	assert(state.checkingSince.isNull && state.checkCount == 1 && state.consecutiveErrors == 1);
 	auto check = state.lastCheck.get;
 	assert(check.outcome == ConditionCheckOutcome.error && check.exit_code == -1);
 	assert(check.launch_error == "Git probe failed");
@@ -946,7 +1015,8 @@ unittest
 	auto pending = new Promise!LaunchLease;
 	auto f = new ConditionWaitFixture(pending);
 	auto cancellation = new ToolCallCancellation;
-	auto result = f.waits.preflight(f.tid, "exit 0", cancellation);
+	auto spec = f.waits.clampSpec("marker", "exit 0", 0, 0, false);
+	auto result = f.waits.preflight(f.tid, spec, cancellation);
 	auto slot = f.waits.probes[f.tid];
 	Nullable!ConditionCheck check;
 	result.then((ConditionCheck completed) { check = completed; }).ignoreResult();
@@ -963,4 +1033,274 @@ unittest
 	pending.fulfill(launch);
 	drainNextTicks();
 	assert(slot.probe is null && !exists(temp));
+}
+
+version (unittest)
+{
+	/// Run the event loop until `ready` holds, then stop watching, run `observed`
+	/// and drop the wait's probe.
+	private void runUntil(ConditionWaitFixture f, bool delegate() ready, string what,
+		void delegate() observed = null)
+	{
+		import ae.net.asockets : socketManager;
+		import ae.sys.timing : setInterval;
+		import cydo.foundation.testing : hangTimeout;
+
+		TimerTask observe;
+		auto watchdog = setTimeout({ assert(false, "Timed out waiting for " ~ what); }, hangTimeout);
+		observe = setInterval({
+			if (!ready())
+				return;
+			observe.cancel();
+			watchdog.cancel();
+			if (observed !is null)
+				observed();
+			f.waits.suspend(f.tid);
+		}, 10.msecs);
+		socketManager.loop();
+		assert(ready(), what);
+	}
+
+	/// The process IDs that a command wrote with `echo $$ >> file`.
+	private int[] loggedPids(string file)
+	{
+		import std.algorithm : map;
+		import std.array : array;
+		import std.conv : to;
+		import std.file : exists, readText;
+		import std.string : splitLines;
+
+		return exists(file) ? readText(file).splitLines.map!(line => line.to!int).array : null;
+	}
+
+	private void waitForStopped(int pid)
+	{
+		import core.thread : Thread;
+		import cydo.foundation.testing : fixtureProcessStopped, hangTimeout;
+
+		const until = MonoTime.currTime + hangTimeout;
+		while (!fixtureProcessStopped(pid))
+		{
+			assert(MonoTime.currTime < until, format("Process %s is still running", pid));
+			Thread.sleep(10.msecs);
+		}
+	}
+}
+
+@("A blocking wait starts on entering sleep and again after a restore")
+unittest
+{
+	auto f = new ConditionWaitFixture;
+	f.enter("exit 0", 0, true, 3600);
+	assert(f.task.conditionWait.get.nextCheckAt.get <= ConditionWaits.now());
+	runUntil(f, () => f.woke !is null, "the blocking command to wake the task");
+	assert(f.woke == "met marker ");
+
+	auto restoredFixture = new ConditionWaitFixture;
+	restoredFixture.enter("exit 1", 0, true, 3600);
+	restoredFixture.waits.shutdown();
+	restoredFixture.task.conditionWait = Nullable!ConditionWaitState.init;
+	auto restored = new ConditionWaits(restoredFixture.waits.host, (long limit) => 0);
+	restored.restore();
+	assert(restored.host.getTask(restoredFixture.tid).conditionWait.get.spec.blocking);
+	restored.schedule(restoredFixture.tid, true);
+	assert(restoredFixture.task.conditionWait.get.nextCheckAt.get <= ConditionWaits.now());
+	restored.shutdown();
+}
+
+@("A blocking command is retried after exit 1 or an error only after the interval")
+unittest
+{
+	foreach (code; [1, 2])
+	{
+		auto f = new ConditionWaitFixture;
+		f.enter(format("exit %s", code), 0, true, 3600);
+		runUntil(f, () => !f.task.conditionWait.get.lastCheck.isNull, "the first run", {
+			auto state = f.task.conditionWait.get;
+			assert(state.checkCount == 1 && state.consecutiveErrors == (code == 2 ? 1 : 0));
+			assert(state.checkingSince.isNull && f.waits.probes.length == 0);
+			assert(f.waits.timers.length == 1);
+			assert(state.nextCheckAt.get == state.lastCheckAt.get + 3_600_000);
+		});
+		assert(f.launches == 1);
+	}
+}
+
+@("A blocking command outlives the check timeout")
+unittest
+{
+	auto f = new ConditionWaitFixture;
+	f.config.wait_until.check_timeout = typeof(f.config.wait_until.check_timeout)(1.seconds, true);
+	f.enter("sleep 2", 0, true, 3600);
+	runUntil(f, () => f.woke !is null, "the blocking command to finish");
+	assert(f.woke == "met marker ");
+}
+
+@("The deadline kills a blocking command and the wake message shows its output")
+unittest
+{
+	auto f = new ConditionWaitFixture;
+	f.enter("printf blocked-output; sleep 1000", 1, true, 3600);
+	runUntil(f, () => f.woke !is null, "the deadline");
+	assert(f.woke == "timeout marker blocked-output", f.woke);
+	auto row = f.persistence.loadConditionWaits()[0];
+	assert(row.checkCount == 0 && jsonParse!ConditionCheck(row.lastCheckJson).output == "blocked-output");
+}
+
+@("Check now replaces a running blocking command")
+unittest
+{
+	import std.file : exists;
+	import std.path : buildPath;
+	import cydo.foundation.testing : fixtureProcessStopped, TestDir;
+
+	auto scratch = TestDir("condition-wait-replace");
+	auto log = buildPath(scratch.path, "pids");
+	auto f = new ConditionWaitFixture;
+	scope (exit) f.waits.shutdown();
+	f.enter(format("echo $$ >> '%s'; exec sleep 1000", log), 0, true, 3600);
+	// The run being replaced is reaped before its replacement is launched.
+	f.onAcquire = {
+		foreach (pid; loggedPids(log))
+			assert(!exists(format("/proc/%s", pid)), "The replaced command is still there");
+	};
+
+	import ae.net.asockets : socketManager;
+	import ae.sys.timing : setInterval;
+	import cydo.foundation.testing : hangTimeout;
+
+	TimerTask observe;
+	bool replaced;
+	auto watchdog = setTimeout({ assert(false, "The command was not replaced"); }, hangTimeout);
+	observe = setInterval({
+		auto pids = loggedPids(log);
+		if (!replaced && pids.length == 1)
+		{
+			assert(!fixtureProcessStopped(pids[0]));
+			assert(f.waits.checkNow(f.tid) is null);
+			replaced = true;
+		}
+		else if (pids.length == 2 && fixtureProcessStopped(pids[0]))
+		{
+			assert(!fixtureProcessStopped(pids[1]));
+			assert(!f.task.conditionWait.get.checkingSince.isNull);
+			assert(f.task.conditionWait.get.checkCount == 0 && f.task.conditionWait.get.lastCheck.isNull);
+			observe.cancel();
+			watchdog.cancel();
+			f.waits.suspend(f.tid);
+		}
+	}, 10.msecs);
+	socketManager.loop();
+	assert(replaced && loggedPids(log).length == 2 && f.launches == 2);
+	waitForStopped(loggedPids(log)[1]);
+}
+
+@("Pausing, ending or shutting down cancels the restart of a replaced blocking command")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.path : buildPath;
+	import cydo.foundation.testing : TestDir;
+
+	foreach (cancel; ["suspend", "forget", "shutdown"])
+	{
+		auto scratch = TestDir("condition-wait-cancel-restart");
+		auto log = buildPath(scratch.path, "pids");
+		auto f = new ConditionWaitFixture;
+		f.enter(format("echo $$ >> '%s'; exec sleep 1000", log), 0, true, 3600);
+		f.onAcquire = { assert(f.launches == 1, "A cancelled restart launched"); };
+		runUntil(f, () => loggedPids(log).length == 1, "the first run", {
+			assert(f.waits.checkNow(f.tid) is null);
+			assert(f.launches == 1 && f.waits.probes.length == 1, "The restart did not wait");
+			switch (cancel)
+			{
+				case "suspend": f.waits.suspend(f.tid); break;
+				case "forget": f.waits.forget(f.tid); break;
+				case "shutdown": f.waits.shutdown(); break;
+				default: assert(false);
+			}
+		});
+		assert(f.launches == 1 && f.waits.probes.length == 0 && f.waits.retiring.length == 0, cancel);
+	}
+}
+
+@("A blocking preflight reports a running command unmet and kills its group")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.path : buildPath;
+	import cydo.foundation.testing : TestDir;
+
+	auto scratch = TestDir("condition-preflight-grace");
+	auto log = buildPath(scratch.path, "pids");
+	auto f = new ConditionWaitFixture;
+	auto spec = f.waits.clampSpec("marker",
+		format("echo $$ >> '%1$s'; sleep 1000 & echo $! >> '%1$s'; wait", log), 0, 0, true);
+	Nullable!ConditionCheck check;
+	f.waits.preflight(f.tid, spec, new ToolCallCancellation)
+		.then((ConditionCheck completed) { check = completed; }).ignoreResult();
+	socketManager.loop();
+	assert(check.get.outcome == ConditionCheckOutcome.unmet && check.get.timed_out);
+	auto pids = loggedPids(log);
+	assert(pids.length == 2);
+	foreach (pid; pids)
+		waitForStopped(pid);
+}
+
+@("Cancelling the tool call during the grace period kills a blocking command")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.sys.timing : setInterval;
+	import std.path : buildPath;
+	import cydo.foundation.testing : fixtureProcessStopped, TestDir;
+
+	auto scratch = TestDir("condition-preflight-cancel");
+	auto log = buildPath(scratch.path, "pids");
+	auto f = new ConditionWaitFixture;
+	auto spec = f.waits.clampSpec("marker", format("echo $$ >> '%s'; exec sleep 1000", log), 0, 0, true);
+	auto cancellation = new ToolCallCancellation;
+	Nullable!ConditionCheck check;
+	f.waits.preflight(f.tid, spec, cancellation)
+		.then((ConditionCheck completed) { check = completed; }).ignoreResult();
+	TimerTask observe;
+	observe = setInterval({
+		auto pids = loggedPids(log);
+		if (pids.length != 1)
+			return;
+		assert(!fixtureProcessStopped(pids[0]));
+		observe.cancel();
+		cancellation.cancel();
+	}, 10.msecs);
+	socketManager.loop();
+	assert(check.get.launch_error == "cancelled by the agent");
+	waitForStopped(loggedPids(log)[0]);
+}
+
+@("Shutting down a running blocking command records nothing")
+unittest
+{
+	import std.file : write;
+	import std.path : buildPath;
+	import cydo.foundation.testing : fixtureProcessStopped, TestDir;
+
+	auto scratch = TestDir("condition-wait-shutdown");
+	auto marker = buildPath(scratch.path, "block");
+	auto log = buildPath(scratch.path, "pids");
+	auto f = new ConditionWaitFixture;
+	f.enter(format("test -e '%s' || exit 2; echo $$ >> '%s'; exec sleep 1000", marker, log),
+		0, true, 3600);
+	runUntil(f, () => !f.task.conditionWait.get.lastCheck.isNull, "the failing run");
+	auto before = f.persistence.loadConditionWaits()[0];
+	assert(before.checkCount == 1 && before.consecutiveErrors == 1);
+
+	write(marker, "");
+	assert(f.waits.checkNow(f.tid) is null);
+	runUntil(f, () => loggedPids(log).length == 1, "the blocking run", {
+		assert(!fixtureProcessStopped(loggedPids(log)[0]));
+		f.waits.shutdown();
+		assert(f.waits.probes.length == 0 && f.task.conditionWait.get.checkingSince.isNull);
+	});
+	waitForStopped(loggedPids(log)[0]);
+	assert(f.persistence.loadConditionWaits()[0] == before);
 }

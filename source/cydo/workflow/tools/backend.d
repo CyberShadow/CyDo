@@ -1143,10 +1143,10 @@ public:
 			return resolve(McpResult(refusal, true));
 
 		auto waits = host_.conditionWaits();
-		auto spec = waits.clampSpec(description, command, interval, timeout);
+		auto spec = waits.clampSpec(description, command, interval, timeout, false);
 		const submissions = task.acceptedSubmissionCount;
 		const incarnation = task.sessionIncarnation;
-		auto preflight = waits.preflight(tid, command, cancellation);
+		auto preflight = waits.preflight(tid, spec, cancellation);
 		if (preflight is null)
 			return resolve(McpResult("A condition check is already running for this task.", true));
 		return preflight.then((ConditionCheck check) {

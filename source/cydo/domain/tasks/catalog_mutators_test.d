@@ -23,7 +23,7 @@ unittest
 		task.conditionWait.nullify();
 	}));
 	static assert(!__traits(compiles, (ref TaskData task) {
-		task.conditionWait.get().checking = false;
+		task.conditionWait.get().checkingSince = 1;
 	}));
 	static assert(!__traits(compiles, (ref TaskData task) {
 		task.pendingContinuation.wait.intervalSeconds = 60;

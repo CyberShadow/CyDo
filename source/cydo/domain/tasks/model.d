@@ -2372,6 +2372,8 @@ struct ConditionWaitSpec
 	string command;
 	long intervalSeconds;
 	Nullable!long timeoutSeconds;
+	/// The command waits by itself and has no per-check timeout.
+	bool blocking;
 }
 
 static assert(isOwnedJson!ConditionWaitSpec);
@@ -2382,7 +2384,8 @@ struct ConditionWaitState
 	long startedAt;
 	Nullable!long lastCheckAt;
 	Nullable!long nextCheckAt;
-	bool checking;
+	/// Start time of the running check; null when none runs.
+	Nullable!long checkingSince;
 	long checkCount;
 	long consecutiveErrors;
 	Nullable!ConditionCheck lastCheck;

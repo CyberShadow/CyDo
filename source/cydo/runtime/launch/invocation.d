@@ -164,6 +164,7 @@ final class SpawnInvocation
 	}
 
 	@property inout(string[]) argv() inout { return core.argv; }
+	@property bool hasMemoryScope() const { return memoryScopeSlice.length != 0; }
 
 	version (unittest) @property ProcessSpec coreForTest() { return core; }
 	version (unittest) @property bool isWrappedForTest() const { return wrapped; }

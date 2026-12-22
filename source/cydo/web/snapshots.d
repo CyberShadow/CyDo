@@ -100,7 +100,7 @@ TaskDetails buildTaskDetails(ref TaskData td,
 			deadline = state.startedAt + state.spec.timeoutSeconds.get * 1000;
 		conditionWait = ConditionWaitView(state.spec.description, state.spec.command,
 			state.spec.intervalSeconds, state.startedAt, deadline, state.lastCheckAt,
-			state.nextCheckAt, state.checking, state.checkCount, state.consecutiveErrors, state.lastCheck);
+			state.nextCheckAt, !state.checkingSince.isNull, state.checkCount, state.consecutiveErrors, state.lastCheck);
 	}
 	return TaskDetails(inputState, conditionWait, omitEmpty(runtimeDriver),
 		omitEmpty(killScope),

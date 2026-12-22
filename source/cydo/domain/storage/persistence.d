@@ -325,6 +325,8 @@ struct Persistence
 			"",
 			// Migration 48: keep the reason for a task failure separately from its output.
 			"ALTER TABLE tasks ADD COLUMN failure_text TEXT NOT NULL DEFAULT '';",
+			// Migration 49: condition waits whose command waits by itself.
+			"ALTER TABLE condition_waits ADD COLUMN blocking INTEGER NOT NULL DEFAULT 0;",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -973,17 +975,18 @@ struct Persistence
 		long checkCount;
 		long consecutiveErrors;
 		string lastCheckJson;
+		bool blocking;
 	}
 
 	void insertConditionWait(int tid, string description, string command,
-		long intervalSeconds, Nullable!long timeoutSeconds, long startedAt)
+		long intervalSeconds, Nullable!long timeoutSeconds, long startedAt, bool blocking)
 	{
 		if (timeoutSeconds.isNull)
-			db.stmt!"INSERT INTO condition_waits (tid, description, command, interval_seconds, timeout_seconds, started_at) VALUES (?, ?, ?, ?, NULL, ?)"
-				.exec(tid, description, command, intervalSeconds, startedAt);
+			db.stmt!"INSERT INTO condition_waits (tid, description, command, interval_seconds, timeout_seconds, started_at, blocking) VALUES (?, ?, ?, ?, NULL, ?, ?)"
+				.exec(tid, description, command, intervalSeconds, startedAt, blocking);
 		else
-			db.stmt!"INSERT INTO condition_waits (tid, description, command, interval_seconds, timeout_seconds, started_at) VALUES (?, ?, ?, ?, ?, ?)"
-				.exec(tid, description, command, intervalSeconds, timeoutSeconds.get, startedAt);
+			db.stmt!"INSERT INTO condition_waits (tid, description, command, interval_seconds, timeout_seconds, started_at, blocking) VALUES (?, ?, ?, ?, ?, ?, ?)"
+				.exec(tid, description, command, intervalSeconds, timeoutSeconds.get, startedAt, blocking);
 	}
 
 	void recordConditionCheck(int tid, long lastCheckAt, long checkCount,
@@ -998,11 +1001,11 @@ struct Persistence
 		ConditionWaitRow[] result;
 		foreach (int tid, string description, string command, long intervalSeconds,
 			Nullable!long timeoutSeconds, long startedAt, Nullable!long lastCheckAt,
-			long checkCount, long consecutiveErrors, string lastCheckJson;
-			db.stmt!"SELECT tid, description, command, interval_seconds, timeout_seconds, started_at, last_check_at, check_count, consecutive_errors, last_check FROM condition_waits ORDER BY tid".iterate())
+			long checkCount, long consecutiveErrors, string lastCheckJson, bool blocking;
+			db.stmt!"SELECT tid, description, command, interval_seconds, timeout_seconds, started_at, last_check_at, check_count, consecutive_errors, last_check, blocking FROM condition_waits ORDER BY tid".iterate())
 		{
 			result ~= ConditionWaitRow(tid, description, command, intervalSeconds,
-				timeoutSeconds, startedAt, lastCheckAt, checkCount, consecutiveErrors, lastCheckJson);
+				timeoutSeconds, startedAt, lastCheckAt, checkCount, consecutiveErrors, lastCheckJson, blocking);
 		}
 		return result;
 	}
@@ -1015,6 +1018,8 @@ private void removeOutboxSchema(ref Persistence persistence)
 		"DROP TABLE outbox_items;" ~
 		"ALTER TABLE tasks DROP COLUMN draft_rev;" ~
 		"ALTER TABLE tasks DROP COLUMN failure_text;");
+	foreach (int present; persistence.db.stmt!"SELECT 1 FROM sqlite_master WHERE name = 'condition_waits'".iterate())
+		persistence.db.db.exec("ALTER TABLE condition_waits DROP COLUMN blocking;");
 	foreach (int present; persistence.db.stmt!"SELECT 1 FROM sqlite_master WHERE name = 'draft_images'".iterate())
 		persistence.db.db.exec("ALTER TABLE draft_images DROP COLUMN item_seq;");
 }
@@ -1223,7 +1228,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 49);
+	assert(userVersion == 50);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -1337,7 +1342,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 49);
+	assert(userVersion == 50);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1378,7 +1383,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 49);
+	assert(userVersion == 50);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
 }
@@ -1409,7 +1414,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 49);
+	assert(userVersion == 50);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 4, "/workspace", "Other title", true)]);
 }
@@ -1441,7 +1446,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 49);
+	assert(userVersion == 50);
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
 	assert(rows == [
@@ -1555,7 +1560,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 49);
+	assert(userVersion == 50);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1971,7 +1976,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 49);
+		assert(userVersion == 50);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -2085,7 +2090,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [49]);
+	assert(versions == [50]);
 }
 
 @("Importable tasks round-trip their identity and metadata")
@@ -2244,7 +2249,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 49);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 50);
 	auto tasks = migrated.loadTasks();
 	assert(tasks.length == 1 && tasks[0].tid == tid && tasks[0].title == "Existing task");
 	assert(migrated.loadDraftImageMetadata().length == 0);
@@ -2286,7 +2291,7 @@ unittest
 	}
 	{
 		auto migrated = Persistence(path, Durability.fast);
-		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 49);
+		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 50);
 		auto taskType = migrated.db.stmt!"SELECT task_type FROM tasks WHERE tid = ?";
 		assert(taskType.iterate(importableTid).selectValue!string == "blank");
 		assert(taskType.iterate(conversationTid).selectValue!string == "conversation");
@@ -2413,7 +2418,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 49);
+	assert(userVersion == 50);
 
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
@@ -2494,7 +2499,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 49);
+	assert(userVersion == 50);
 
 	auto rows = persistence.loadTasks();
 	auto ownerRow = rows.find!(r => r.tid == owner)[0];
@@ -2522,7 +2527,7 @@ unittest
 	// Inserting a row allows transitioning to sleeping, and loadConditionWaits round-trips
 	// both null timeout_seconds and recorded last_check JSON.
 	persistence.insertConditionWait(tid1, "wait for marker", "test -e marker", 60,
-		Nullable!long.init, 1_700_000_000_000L);
+		Nullable!long.init, 1_700_000_000_000L, true);
 	persistence.setStatus(tid1, "sleeping");
 	enum checkJson = `{"outcome":"unmet","finished_at":1700000060000,"exit_code":1,"output":"still waiting"}`;
 	persistence.recordConditionCheck(tid1, 1_700_000_060_000L, 2, 1, checkJson);
@@ -2539,6 +2544,7 @@ unittest
 	assert(rows[0].checkCount == 2);
 	assert(rows[0].consecutiveErrors == 1);
 	assert(rows[0].lastCheckJson == checkJson);
+	assert(rows[0].blocking);
 
 	// Leaving sleeping deletes the condition_waits row.
 	persistence.setStatus(tid1, "active");
@@ -2546,7 +2552,7 @@ unittest
 
 	// Deleting a sleeping task deletes its condition_waits row.
 	persistence.insertConditionWait(tid2, "bounded wait", "true", 30,
-		Nullable!long(3600), 1_700_000_100_000L);
+		Nullable!long(3600), 1_700_000_100_000L, false);
 	persistence.setStatus(tid2, "sleeping");
 	rows = persistence.loadConditionWaits();
 	assert(rows.length == 1 && !rows[0].timeoutSeconds.isNull && rows[0].timeoutSeconds.get == 3600);
@@ -2574,7 +2580,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 49);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 50);
 	auto row = migrated.loadTasks()[0];
 	assert(row.tid == tid && row.draft == "Draft before upgrade" && row.draftRev == 0);
 	assert(migrated.loadDraftImageMetadata() == [tid: [image]]);
@@ -2598,6 +2604,31 @@ unittest
 			assert(row.draft == "seed" && row.draftRev == 1);
 }
 
+@("Migration 49 keeps an existing sleeping wait as non-blocking")
+unittest
+{
+	import ae.sys.database : selectValue;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("blocking-wait-migration");
+	auto path = buildPath(scratch.path, "cydo.sqlite");
+	int tid;
+	{
+		auto previous = Persistence(path, Durability.fast);
+		tid = previous.createTask("local");
+		previous.setStatus(tid, "active");
+		previous.insertConditionWait(tid, "marker", "test -e marker", 60, Nullable!long.init, 1000, false);
+		previous.setStatus(tid, "sleeping");
+		previous.db.db.exec("ALTER TABLE condition_waits DROP COLUMN blocking; PRAGMA user_version = 49;");
+	}
+
+	auto migrated = Persistence(path, Durability.fast);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 50);
+	assert(migrated.loadTasks()[0].status == "sleeping");
+	auto rows = migrated.loadConditionWaits();
+	assert(rows.length == 1 && rows[0].tid == tid && rows[0].command == "test -e marker" && !rows[0].blocking);
+}
+
 @("migration 48 preserves legacy output and stores the failure reason independently")
 unittest
 {
@@ -2613,11 +2644,12 @@ unittest
 		tid = previous.createTask("local");
 		previous.setStatus(tid, "failed");
 		previous.setResultText(tid, "legacy report");
-		previous.db.db.exec("ALTER TABLE tasks DROP COLUMN failure_text; PRAGMA user_version = 48;");
+		previous.db.db.exec("ALTER TABLE tasks DROP COLUMN failure_text;" ~
+			"ALTER TABLE condition_waits DROP COLUMN blocking; PRAGMA user_version = 48;");
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 49);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 50);
 	auto row = migrated.loadTasks()[0];
 	assert(row.status == "failed" && row.resultText == "legacy report" && row.failureText == "");
 	migrated.setLifecycleStatus(tid, "failed", "partial output", "agent error");

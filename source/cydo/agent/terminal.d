@@ -31,12 +31,13 @@ version (Windows)
 		}
 
 		this(SpawnInvocation launch, size_t outputByteLimit, bool ownProcessGroup = false,
-			bool killGroupOnLeaderExit = false, bool keepOutputTail = false)
+			bool killGroupOnLeaderExit = false, bool keepOutputTail = false, bool holdScope = false)
 		{
 			throw unsupported();
 		}
 
 		@property Nullable!ExecFailure execFailure() { throw unsupported(); }
+		@property string launchError() { throw unsupported(); }
 
 		string output() { throw unsupported(); }
 		@property bool truncated() { throw unsupported(); }
@@ -57,14 +58,18 @@ version (Windows)
 version (linux):
 
 import core.stdc.config : c_long;
-import core.stdc.errno : EINTR, EINVAL, errno, ESRCH;
+import core.stdc.errno : EINTR, EINVAL, ENODEV, ENOENT, EPIPE, errno, ESRCH;
 import core.sys.posix.signal : SIGKILL, SIGTERM, siginfo_t, signalProcess = kill;
 import core.sys.posix.fcntl : fcntl;
 import core.sys.posix.poll : poll, pollfd, POLLIN;
-import core.sys.posix.unistd : close;
+import core.sys.posix.unistd : close, write;
 import core.sys.posix.sys.types : pid_t;
 
-import std.exception : errnoEnforce;
+import core.lifetime : move;
+import std.exception : ErrnoException, errnoEnforce;
+import std.stdio : File;
+import cydo.runtime.launch.invocation : withArgv;
+import cydo.runtime.launch.scope_holder : ScopeHolder;
 import std.process : Pid, wait, killProcess = kill;
 version (unittest) import std.process : spawnProcess;
 import cydo.foundation.process : F_DUPFD_CLOEXEC, inheritReportPipes, prepareProcessStdio, ProcessSpec, ProcessStream;
@@ -134,8 +139,19 @@ class TerminalProcess
 	private ubyte[] outputBuf;
 	private size_t outputByteLimit_;
 	private bool keepOutputTail_;
+	// Set for a command in a scope that dies with its leader. Its leader waits
+	// for a line on `gate`, so it cannot exit or start anything before the
+	// holder that kills the scope is in place.
+	private string heldScopeSlice;
+	private File gate;
+	/// Whether the command behind the gate was released.
+	private bool gateOpened;
+	private string scopeAttachError;
+	private ScopeHolder scopeHolder;
+	private bool killRequested;
 
 	version (unittest) private static void delegate(int) launchFaultForTest;
+	version (unittest) package(cydo) static ScopeHolder delegate() scopeAttachForTest;
 
 	/// Called after the leader is reaped, output is drained, and group supervision ends.
 	void delegate() onExit;
@@ -160,19 +176,32 @@ class TerminalProcess
 	}
 
 	/// `keepOutputTail` keeps the last `outputByteLimit` bytes instead of the first.
+	/// `holdScope` makes a command in a scope take the whole scope with it.
 	this(SpawnInvocation launch, size_t outputByteLimit, bool ownProcessGroup = false,
-		bool killGroupOnLeaderExit = false, bool keepOutputTail = false)
+		bool killGroupOnLeaderExit = false, bool keepOutputTail = false, bool holdScope = false)
 	{
 		keepOutputTail_ = keepOutputTail;
 		launchLease = launch.holdLaunch();
 		scope (failure)
 			if (launchLease !is null)
 				launchLease.release();
+		assert(!holdScope || killGroupOnLeaderExit);
+		const gated = holdScope && launch.hasMemoryScope;
+		if (gated)
+			// The command keeps its argv and gets the usual empty stdin. A gate
+			// closed without a line must not look like exit 1.
+			launch = withArgv(launch, ["/bin/sh", "-c",
+				`read -r _ || exit 125; exec "$0" "$@" </dev/null`] ~ launch.argv);
 		SetupPhase phase;
-		auto lowered = lowerInvocation(launch, ProcessStream.discard, ProcessStream.pipe,
-			ProcessStream.otherOutput, phase);
+		auto lowered = lowerInvocation(launch, gated ? ProcessStream.pipe : ProcessStream.discard,
+			ProcessStream.pipe, ProcessStream.otherOutput, phase);
 		scope (exit) lowered.closeReportPipes();
 		assert(lowered.bwrapInfoFd < 0, "Terminals signal their process group");
+		if (gated)
+		{
+			assert(lowered.execStatusFd >= 0);
+			heldScopeSlice = lowered.memoryScopeSlice;
+		}
 		initialize(lowered, outputByteLimit, ownProcessGroup, killGroupOnLeaderExit);
 	}
 
@@ -186,7 +215,7 @@ class TerminalProcess
 		outputByteLimit_ = outputByteLimit;
 		auto reservation = prepareAsyncWait();
 		auto launch = lowered.process;
-		auto io = prepareProcessStdio(launch);
+		auto io = prepareProcessStdio(launch, closeOnExecInput: heldScopeSlice.length != 0);
 
 		auto outFd = fcntl(io.parentStdout.fileno, F_DUPFD_CLOEXEC, 0);
 		errnoEnforce(outFd >= 0, "Cannot duplicate terminal output descriptor");
@@ -235,12 +264,18 @@ class TerminalProcess
 			execStatusConn = readExecStatus(takeFd(lowered.execStatusFd), lowered.executable, (failure) {
 				execFailure_ = failure;
 				execStatusSettled = true;
+				if (heldScopeSlice.length)
+					openGate();
 				tryFireExit();
 			});
 		}
 		scope (failure)
 			if (execStatusConn !is null)
+			{
+				// The handler would act on a launch that does not exist.
+				execStatusConn.handleDisconnect = null;
 				execStatusConn.disconnect("Terminal launch failed", DisconnectType.error);
+			}
 
 		launch.cwd = launch.cwd.length > 0 ? launch.cwd : null;
 		inheritReportPipes(lowered.childFds);
@@ -256,7 +291,58 @@ class TerminalProcess
 		}
 		scope (failure) closeGroupFd();
 
+		if (heldScopeSlice.length)
+			gate = move(io.parentStdin);
 		asyncWaitPrepared(reservation, pid, &onLeaderReaped);
+	}
+
+	/// The launch chain has entered the scope and the leader is at the gate.
+	private void openGate()
+	{
+		scope (exit) gate = File.init;
+		if (killRequested || exited || !execFailure_.isNull)
+			return;
+		try
+			scopeHolder = attachScope();
+		catch (Exception e)
+		{
+			// Without a holder, nothing could kill what the command leaves behind.
+			scopeAttachError = e.msg;
+			forceKill();
+			return;
+		}
+		gateOpened = write(gate.fileno, "\n".ptr, 1) == 1;
+		// EPIPE: something else has killed the leader.
+		errnoEnforce(gateOpened || errno == EPIPE, "Cannot open the scope gate");
+	}
+
+	private ScopeHolder attachScope()
+	{
+		version (unittest)
+			if (scopeAttachForTest !is null)
+				return scopeAttachForTest();
+		return ScopeHolder.attach(processGroup, heldScopeSlice, "condition check");
+	}
+
+	/// Kill whatever is left in the held scope, including processes which have
+	/// left the group.
+	private void killScope()
+	{
+		if (scopeHolder is null)
+			return;
+		scope (exit)
+		{
+			scopeHolder.release();
+			scopeHolder = null;
+		}
+		try
+			scopeHolder.kill();
+		catch (ErrnoException e)
+		{
+			// systemd can stop the scope before CyDo does.
+			if (e.errno != ENOENT && e.errno != ENODEV)
+				throw e;
+		}
 	}
 
 	private void onLeaderReaped(int status)
@@ -264,7 +350,10 @@ class TerminalProcess
 		exited = true;
 		exitStatus_ = status;
 		if (killGroupOnLeaderExit)
+		{
 			signalGroup(SIGKILL);
+			killScope();
+		}
 		tryFireExit();
 	}
 
@@ -297,6 +386,19 @@ class TerminalProcess
 
 	@property Nullable!ExecFailure execFailure() { return execFailure_; }
 
+	/// Why the command of a gated launch was never started, unless we killed the
+	/// launch or an exec failed (see `execFailure`). Valid once the process is done.
+	@property string launchError()
+	{
+		if (!heldScopeSlice.length || gateOpened || !execFailure_.isNull)
+			return null;
+		if (scopeAttachError.length)
+			return "Cannot attach the scope holder: " ~ scopeAttachError;
+		if (killRequested && exitStatus_ == -SIGKILL)
+			return null;
+		return "The launcher exited before the command started";
+	}
+
 	/// Normal exit code (0 if killed by signal).
 	int exitCode() { return exitStatus_ >= 0 ? exitStatus_ : 0; }
 
@@ -322,6 +424,9 @@ class TerminalProcess
 	/// has reached every member CyDo is permitted to signal.
 	bool forceKill()
 	{
+		killRequested = true;
+		// After the group, so that the result tells whether the leader was running.
+		scope (exit) killScope();
 		if (ownProcessGroup)
 		{
 			if (groupFd < 0)
@@ -1064,6 +1169,70 @@ unittest
 
 	assert(terminal.exitCode() == 0 && terminal.exitSignal() is null);
 	assert(terminal.output().length == 0, "Unexpected terminal descriptors: " ~ terminal.output());
+}
+
+version (linux)
+@("A command behind the scope gate runs as it would without one")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : HangGuard, TestDir;
+	import cydo.runtime.launch.scope_holder : attachScopeHolderFixture;
+	import std.file : mkdir, readText, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("terminal-gate");
+	enum path = "/run-test.scope";
+	auto cgroup = scratch.path ~ path;
+	mkdir(cgroup);
+	write(buildPath(cgroup, "memory.events.local"), "oom 0\noom_kill 0\n");
+	write(buildPath(cgroup, "cgroup.procs"), "");
+	write(buildPath(cgroup, "cgroup.kill"), "");
+	TerminalProcess.scopeAttachForTest = () => attachScopeHolderFixture(scratch.path, path);
+	scope (exit) TerminalProcess.scopeAttachForTest = null;
+
+	auto invocation = SpawnInvocation.wrappedForTest([], ["/bin/sh", "-c", `
+			printf '%s|%s|' "$0" "$1"
+			readlink /proc/self/fd/0
+			for fd in /proc/self/fd/*; do
+				case "$fd" in
+					*/0|*/1|*/2) ;;
+					*) if [ -e "$fd" ]; then printf '%s\n' "$fd"; fi ;;
+				esac
+			done
+			exit 7
+		`, "name", "first argument"], memoryScopeSlice: "cydo_test.slice");
+	auto terminal = new TerminalProcess(invocation, 1024, ownProcessGroup: true,
+		killGroupOnLeaderExit: true, holdScope: true);
+	auto guard = HangGuard("gated terminal command", { terminal.forceKill(); });
+	scope (exit) guard.cancel();
+	terminal.onExit = &guard.cancel;
+	socketManager.loop();
+	guard.assertNotFired();
+
+	assert(terminal.launchError is null, terminal.launchError);
+	assert(terminal.exitCode() == 7 && terminal.exitSignal() is null);
+	assert(terminal.output() == "name|first argument|/dev/null\n", terminal.output());
+	assert(readText(buildPath(cgroup, "cgroup.procs")).length);
+	assert(readText(buildPath(cgroup, "cgroup.kill")) == "1");
+}
+
+version (linux)
+@("A gated terminal which fails to spawn keeps the spawn error")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+
+	TerminalProcess.scopeAttachForTest = () {
+		assert(false, "Attached a scope holder for a launch which failed");
+	};
+	scope (exit) TerminalProcess.scopeAttachForTest = null;
+	auto invocation = SpawnInvocation.wrappedForTest([], ["/bin/true"],
+		memoryScopeSlice: "cydo_test.slice").withLauncherForTest(null, "/nonexistent/cydo-cwd");
+	auto failure = collectException(new TerminalProcess(invocation, 1024, ownProcessGroup: true,
+		killGroupOnLeaderExit: true, holdScope: true));
+	assert(failure !is null && failure.msg.canFind("working directory"), failure.msg);
 }
 
 version (linux)

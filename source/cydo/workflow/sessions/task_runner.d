@@ -6452,7 +6452,7 @@ unittest
 		{
 			import cydo.workflow.sessions.condition_waits : ConditionWaitsHost;
 			persistence.insertConditionWait(tid, "marker", "exit 1", 60, Nullable!long.init,
-				stdTimeToUnixMillis(Clock.currStdTime));
+				stdTimeToUnixMillis(Clock.currStdTime), false);
 			persistence.setLifecycleStatus(tid, before, null, null);
 			waits = new ConditionWaits(ConditionWaitsHost(
 				getTask: id => &task, snapshotTaskIds: () => [tid], persistence: &persistence,
@@ -15814,7 +15814,7 @@ version (unittest) package(cydo) final class SleepingExitFixture
 		database = Persistence(":memory:", Durability.fast);
 		assert(database.createTask() == 1);
 		started = stdTimeToUnixMillis(Clock.currStdTime) - age;
-		database.insertConditionWait(1, "marker", command, 60, Nullable!long(timeout), started);
+		database.insertConditionWait(1, "marker", command, 60, Nullable!long(timeout), started, false);
 		database.setLifecycleStatus(1, TaskStatus.sleeping, null, null);
 		previousCheck = toJson(ConditionCheck(outcome: ConditionCheckOutcome.unmet,
 			finished_at: started, exit_code: 1, output: "previous output"));
