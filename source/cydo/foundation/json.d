@@ -7,10 +7,9 @@
 module cydo.foundation.json;
 
 public import ae.utils.json : JSONName,
-	JSONOptional, JSONPartial, JSONRequired, toJson;
-public import ae.utils.serialization.json : JsonOptions, jsonCustomDeserializer, encodeJson = toJson;
-public import ae.utils.serialization.serialization : SerializerOptions,
-	getSerializedName, isProtocolArray, isProtocolBoolean, isProtocolField,
+	JSONOptional, JSONPartial, JSONRequired;
+public import ae.utils.serialization.json : jsonCustomDeserializer;
+public import ae.utils.serialization.serialization : getSerializedName, isProtocolArray, isProtocolBoolean, isProtocolField,
 	isProtocolMap, isProtocolNull, isProtocolNumeric, isProtocolString;
 public import ae.utils.serialization.json_slice : JsonKind;
 public import ae.utils.serialization.store : SerializedObject;
@@ -135,6 +134,16 @@ JsonView jsonView(const(char)[] input)
 JsonView storable(ref JsonReaderValue value)
 {
 	return JsonView(value.slice);
+}
+
+/// Serialize a value. A null string is written as `""`, wherever it occurs.
+/// Use `Nullable!string` for a string that must be written as `null`.
+string toJson(T)(auto ref T value)
+{
+	import ae.utils.serialization.json : encode = toJson, JsonOptions;
+	import ae.utils.serialization.serialization : SerializerOptions;
+	enum options = SerializerOptions(nullStringHandling: SerializerOptions.NullHandling.asEmpty);
+	return encode!(JsonOptions.init, options)(value);
 }
 
 template jsonParse(T)
@@ -283,4 +292,26 @@ unittest
 	assert(jsonParse!Optional(`{"raw":null}`).raw.json == "null");
 	assert(jsonParse!Optional(`{"raw":""}`).raw.json == `""`);
 	assert(jsonParse!string(`""`) !is null);
+}
+
+unittest
+{
+	import std.typecons : Nullable;
+
+	struct Value
+	{
+		string text;
+		@JSONOptional string optional;
+		Nullable!string absent;
+		Nullable!string engaged;
+		JSONFragment fragment;
+		SerializedObject!() tree;
+		string[] list;
+		string[string] map;
+	}
+	auto value = Value(engaged: Nullable!string(cast(string) null), fragment: JSONFragment(`{"a":null}`),
+		tree: `{"b":[null]}`.jsonParse!(SerializedObject!()), list: [null], map: ["k": null]);
+	assert(toJson(value) == `{"text":"","absent":null,"engaged":"","fragment":{"a":null},`
+		~ `"tree":{"b":[null]},"list":[""],"map":{"k":""}}`);
+	assert(toJson(cast(string) null) == `""`);
 }

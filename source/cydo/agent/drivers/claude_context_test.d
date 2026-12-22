@@ -750,19 +750,20 @@ unittest
 		["queue", `"type":"queue-operation","operation":"enqueue"`],
 	];
 
-	// SHA-256 of the display payloads on 94ec016a1 with the undecodable
-	// classification cases excluded. Context events are excluded below.
+	// SHA-256 of the display payloads on 94ec016a1, with null strings written
+	// as "" and the undecodable classification cases excluded. Context events
+	// are excluded below.
 	auto baseDisplays = [
 		"attachment": "ed986130399acfb282993eb256dac52178340d27c7f5b1450967989b61b5a238",
 		"rendered": "d8b9fe88c66aed597cceb1661d12defa927ded8603b4199781d3adedd103d403",
 		"queued": "f1e0efd18ea5088ec77e400f5f3facc01613c6bf46194ede27178d5df13a07b2",
-		"hook": "d6def53dcf68637171f389de6caf5f8fa9c8cea626aafb02f6651e2184012e5c",
-		"string-prompt": "e37e73425b90607e256ee73c60dfc8937908dadfad56f3cfa2e8003dbdf9562e",
-		"array-prompt": "7ef7ba78870bcc9957af687d2c3b697ec089c7de1db65d78c7d5b68a297a6926",
-		"tool-result": "aae7acdc87334d446c94bb413989556edf4526476d7aab46dd67d7d91dafcded",
-		"meta": "85d3fec99ad3e082a101ad9bdd860353842624284c7b8d297474e71b8827ad63",
-		"summary": "c2d9e8f05decf541dfcbde7dc6ddfb67c2cec48df15cae55cafafbc27d027062",
-		"stdout": "b0b6fa5023f7135c32075391455d8b95b53bc73acedc48c2a5e57fdbd924a80c",
+		"hook": "8a0eb58b245ca914275e8d059bdbc0043758cedf346a24f8d50bb7366c9da8af",
+		"string-prompt": "38a214497767ffa9b12e91d1f574f9bd3b00ba69aee0da4005209331e6d3dec8",
+		"array-prompt": "4e53941408816f8bc8423216d12e1a4818c18cb52e10fb7783f5779a91438cf5",
+		"tool-result": "4031afa75c5af268db1c5ee3c64ec3a1158c266bccea2e2364ac4b0116c5bc96",
+		"meta": "84b584d777f411c54d80e54484e5b8be9ae2cb2195584bec1e7dbb68f5304a66",
+		"summary": "e8377e927c3264506a33587725ecd3850cf4b98e1f20303fcbd3c12edfab8e5e",
+		"stdout": "b1f6abf9711f3f3c448ffc7f4ce573300e362004341deffa357cfd060e22b774",
 		"assistant": "336c9431ae5ef6e83c39b5770d1533747a7b93cdb122bb55c2c633f9b36955a2",
 		"tool-use": "6c5f41c1b48ce11caccb009151550e5b1eaf26d0fe3e0c7c2aeefce66417ee3a",
 		"boundary": "4d90c957497eb3ac0f6893ea31a13577e5b6fa6fc020d8b8091571d0f73ea770",

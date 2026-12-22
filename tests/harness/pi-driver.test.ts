@@ -705,7 +705,7 @@ harnessTest(
       "<task_results>",
       JSON.stringify([
         {
-          summary: null,
+          summary: "",
           note: "Read the output file for findings.",
           tid: child,
           status: "success",

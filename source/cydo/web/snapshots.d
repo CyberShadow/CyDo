@@ -11,8 +11,6 @@ import std.regex : matchAll, regex;
 import std.typecons : Nullable;
 
 import cydo.foundation.json : toJson;
-import cydo.foundation.json : JsonOptions, encodeJson;
-import cydo.foundation.json : SerializerOptions;
 
 import cydo.agent.contract : Agent;
 import cydo.domain.tasks.model : TaskData, stdTimeToUnixMillis, taskArchiveState;
@@ -338,9 +336,6 @@ alias TaskSettingsDefaultsScope = TaskSettingsDefaults delegate(
 	const TaskTypeDef type, string edgeTemplate, bool interactive, string workspace, string agentName,
 	string modelClass);
 
-private enum taskTypesSerializer = SerializerOptions(
-	SerializerOptions.NullHandling.asEmpty);
-
 string buildTaskTypesList(
 	const(TaskTypeDef)[] types,
 	const(UserEntryPointDef)[] entryPoints,
@@ -352,7 +347,7 @@ string buildTaskTypesList(
 )
 {
 	TypeInfoEntry[] typeInfo;
-	return encodeJson!(JsonOptions.init, taskTypesSerializer)(TaskTypesListMessage(
+	return toJson(TaskTypesListMessage(
 		"task_types_list",
 		workspace,
 		"",
@@ -373,7 +368,7 @@ string buildTaskTypesListForProject(
 )
 {
 	TypeInfoEntry[] typeInfo;
-	return encodeJson!(JsonOptions.init, taskTypesSerializer)(ProjectTaskTypesListMessage(
+	return toJson(ProjectTaskTypesListMessage(
 		"project_task_types_list",
 		workspace,
 		projectPath,

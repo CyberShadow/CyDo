@@ -15441,9 +15441,9 @@ unittest
 	feed(`{"type":"content_block_stop"}`);
 	assert(events == [
 		`{"type":"item/started","item_id":"cc-block-0","item_type":"text"}`,
-		`{"type":"item/started","item_id":"cc-block-1","item_type":null}`,
+		`{"type":"item/started","item_id":"cc-block-1","item_type":""}`,
 		`{"type":"item/delta","item_id":"cc-block-0","delta_type":"text_delta","content":"no index"}`,
-		`{"type":"item/delta","item_id":"cc-block-0","delta_type":"text_delta","content":null}`,
+		`{"type":"item/delta","item_id":"cc-block-0","delta_type":"text_delta","content":""}`,
 		`{"type":"item/completed","item_id":"cc-block-0"}`,
 	], toJson(events));
 }

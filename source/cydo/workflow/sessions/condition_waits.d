@@ -879,6 +879,7 @@ unittest
 @("A rejected condition launch acquisition records an error check")
 unittest
 {
+	import std.algorithm : canFind;
 	import cydo.foundation.testing : drainNextTicks;
 
 	auto pending = new Promise!LaunchLease;
@@ -894,7 +895,12 @@ unittest
 	auto check = state.lastCheck.get;
 	assert(check.outcome == ConditionCheckOutcome.error && check.exit_code == -1);
 	assert(check.launch_error == "Git probe failed");
-	assert(jsonParse!ConditionCheck(f.persistence.loadConditionWaits()[0].lastCheckJson) == check);
+	auto stored = f.persistence.loadConditionWaits()[0].lastCheckJson;
+	assert(stored.canFind(`"output":""`), stored);
+	assert(jsonParse!ConditionCheck(stored) == check);
+	// Rows written before toJson wrote null strings as "" hold null.
+	auto old = jsonParse!ConditionCheck(`{"outcome":"error","finished_at":1,"exit_code":-1,"output":null}`);
+	assert(old.output.length == 0);
 }
 
 @("A condition wait whose deadline passes during launch acquisition wakes with timeout")

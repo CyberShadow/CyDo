@@ -259,6 +259,11 @@ Unit tests and the e2e backend run with `AE_DEBUG_DATA_GUARD`. Reparse owned fra
 Use unrenamed selective imports for `ae.utils.jsonrpc`, `ae.net.jsonrpc`
 and its submodules, and `ae.net.http.responseex`. Use the wrapper to parse
 JSON-RPC instead of ae's borrowing request and response helpers.
+Write JSON only through its `toJson`, which writes a null string as `""`.
+Use `Nullable!string` where the receiver needs `null`. Do not call
+`HttpResponseEx.serveJson`, which bypasses the wrapper. Accepted limit:
+`SerializedObject.from` and ae's JSON-RPC envelopes bypass `toJson` and
+still write a null string as `null`.
 The checker guards against accidental use of borrowing parsers. Accepted
 limits include computed mixins, targets split across strings, and deliberate
 circumvention through `__traits(parent, ...)`, template-origin recovery from

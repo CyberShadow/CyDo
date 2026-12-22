@@ -43,6 +43,33 @@ harnessTest(
   },
 );
 
+harnessTest(
+  "delivers an image without text",
+  {
+    only: ["claude", "pi", "opencode"],
+    because: "Uses the Anthropic mock’s image acknowledgment",
+  },
+  async ({ client, agentType }) => {
+    const tid = await client.createTask(agentType, "Reply exactly with Ready");
+    const view = await messageListView(client, tid);
+    await expect(assistantText(view, "Ready")).toBeVisible();
+    await client.waitForTurnIdle(tid);
+
+    const id = crypto.randomUUID();
+    await client.uploadDraftImage(tid, id, "photo.png", "image/png", png);
+    await client.waitFor("uploaded draft image", () =>
+      client.tasks
+        .get(tid)
+        ?.serverDraftImages.images.some((image) => image.id === id),
+    );
+
+    client.sendMessage(tid, "", [{ type: "draft_image", id }]);
+    await expect(
+      assistantText(view, "image received: image/png 89504e"),
+    ).toBeVisible();
+  },
+);
+
 // Codex declines image input.
 harnessTest(
   "returns a sealed message with an unsupported image",

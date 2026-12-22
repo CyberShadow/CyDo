@@ -22,6 +22,7 @@ enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=
 @WireSemantics("A frame without type is a task envelope carrying event or unconfirmedUserEvent, with seq when sequenced.")
 @WireSemantics("Browser requests are WsMessage objects whose type is a WsRequestType. If decoding the request frame or its nested payloads fails, the connection closes without a reply. Handlers validate user-entered content, such as JSON in the raw-event editor, and return the existing error reply on the same connection. A request targeting an importable task can receive an import-first error.")
 @WireSemantics("After a config or task-type reload returns from installing its snapshots and publishing their load notices, the server reconciles each running task's saved model and effort. A live_model-only change uses task_catalog_updated. Status or stored details changes use task_updated. Identical catalog state sends no delta.")
+@WireSemantics("A field typed string is never null. An unset required string is sent as an empty string. Raw agent JSON keeps its nulls.")
 struct ProtocolRules {}
 
 version (unittest) size_t translatedEventParses;
