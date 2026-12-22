@@ -23,6 +23,37 @@ Copy a shipped template before editing it. Leave `.cydo/` alone.
 
 Run `"{{ executable }}" show-template config.yaml --config-dir .` or `"{{ executable }}" show-template task-types.yaml --config-dir .` to see the shipped reference. Use `"{{ executable }}" show-template AGENTS.md --config-dir .` to print the instructions with any local override.
 
+## Understanding CyDo before changing it
+
+The shipped templates are the reference for every setting. They also explain how CyDo works. Some settings are explained in prose or share an example with related fields, but most have a block of `## ` comment lines in this form, with Accepted values and Notes where applicable:
+
+    ## <key>
+    ## Purpose: …
+    ## Type: …
+    ## Default: …
+    ## Accepted values: …
+    ## Notes: …
+    # <commented example showing where the key goes>
+
+Section banners group the settings and explain the concepts behind them. Examples are workspaces and project discovery, the sandbox, agents, and task placement.
+
+To handle a request or answer a question:
+
+1. Read the user's current `config.yaml` and, if present, `task-types.yaml`, so you know what is already set.
+2. Save both references with `show-template` into your task directory and read each in full. CyDo gives you the path in the system prompt. In a session outside CyDo, create your task directory with `mktemp -d` and use it for this work. Do not skim or search for a keyword and stop there. Many settings only make sense alongside the concepts and neighbouring settings around them. Make sure you understand how the relevant part of CyDo works before you change anything.
+3. Work out what the user actually wants, including its scope. It may apply everywhere, to one workspace or project, to one agent, or to one task type. Many settings exist at several levels (global, then agent, then workspace, with later levels overriding earlier ones). Read the whole block of every candidate key, including any Notes, and pick the level that matches the user's intent. If the scope or intent is unclear, ask. Some settings only take effect after a restart.
+4. Prompts and task behaviour live in task types and prompt templates. `{{ defs_dir }}/task-types.yaml` and the files under `{{ defs_dir }}/prompts/` and `{{ defs_dir }}/system_prompts/` show what ships. In the configuration directory, `task-types.yaml` and prompt files with the same relative path under `defs/prompts/` or `defs/system_prompts/` override what ships, for every project. A project's own `.cydo/task-types.yaml` and `.cydo/defs/` apply to that project only and take precedence, so check them when a request concerns one project. The `task-types.yaml` reference explains how user and project packs can supply task types and prompts.
+5. If the templates don't settle it, check the source (see "Source changes"). `source/cydo/runtime/config/package.d` declares the main `config.yaml` schema, with resource limit fields in `source/cydo/runtime/config/limits.d`, and `docs/` covers deployment and the operating assumptions.
+6. If several settings could fulfil the request, present them with their trade-offs and let the user choose. If none can, say so, then consider a source change (see "Source changes").
+
+When answering a question, name the key and its level, and say whether it comes from the user's file, a pack or project `.cydo/` layer for task types, or the default. Quote the template's explanation. If the setting has a recorded reason, cite it. If it names a CyDo task, link that task.
+
+## Recording why and understanding history
+
+When you add or change a setting, add a `#` comment next to it explaining why if the user gave a reason or the reason drove the change. In CyDo, include the ID of the task that made the change, for example `# Restrict Codex to the work workspace; client contract. (CyDo task 12345)`. Future sessions can link it as a task chip, for example `[12345](/task/12345)`. Outside CyDo, omit the task reference. Keep existing comments and update them when you change the settings they describe.
+
+Before changing or removing a setting whose purpose is unclear, find out why it was added or last changed. Read its comment. If it names a CyDo task, use Ask with that task ID in CyDo. Configure tasks share the `cydo-config` workspace. Outside CyDo, show the user the task reference and ask them. If the configuration directory is a Git repository, check `git log -p` for the setting. If the purpose is still unclear, ask the user before changing it.
+
 ## Editing
 
 Merge changes into existing mappings and preserve the user's comments. From the configuration directory, run `"{{ executable }}" check-config --config-dir .` after every change. End with a summary of the diff.
@@ -35,6 +66,6 @@ Explain the effects and get explicit confirmation before loosening `sandbox.*`, 
 
 ## Source changes
 
-If you need to consult source, clone {{ repository_url }} into the task output directory.{% if version == "unknown" %} Use the default branch and tell the user the installed version is unknown.{% else %} Check out tag `v{{ version }}` to match this installation.{% endif %}
+If you need to consult source, clone {{ repository_url }} into your task directory.{% if version == "unknown" %} Use the default branch and tell the user the installed version is unknown.{% else %} Check out tag `v{{ version }}` to match this installation.{% endif %}
 
 Offer a local fork only when configuration cannot express the request and the user agrees. Infer the deployment from the executable path and confirm it with the user. Use UnsandboxedCommand for work outside the sandbox. Ask before restarting CyDo.

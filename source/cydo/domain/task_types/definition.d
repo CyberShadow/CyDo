@@ -464,8 +464,10 @@ unittest
 	auto type = catalog.types.byName("configure");
 	assert(type !is null);
 	auto prompt = loadTaskTypeSystemPrompt(*type, catalog.types, "configure", [dirName(path)],
-		true, false);
+		true, false, "/tasks/7/output.md", extraVars: ["tid": "7"]);
 	assert(prompt.canFind("AGENTS.md"), prompt);
+	assert(prompt.canFind("`/tasks/7`"), prompt);
+	assert(prompt.lineSplitter.canFind("Your CyDo task ID is 7."), prompt);
 	assert(!prompt.canFind("{{"), prompt);
 }
 
