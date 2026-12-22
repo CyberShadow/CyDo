@@ -1,3 +1,4 @@
+import type { interruptControl } from "../taskBarSlots";
 import type { TaskState } from "../types";
 import { TaskLink, resourceOwnerTid } from "./TaskLink";
 import { useTaskIndex } from "../useTaskStore";
@@ -16,6 +17,8 @@ export function ResourceTaskNotice({
   task,
   missing = false,
   onInterrupt,
+  interrupt = { shown: false },
+  disabled,
 }: {
   task: Pick<
     TaskState,
@@ -23,6 +26,8 @@ export function ResourceTaskNotice({
   >;
   missing?: boolean;
   onInterrupt?: () => void;
+  interrupt?: ReturnType<typeof interruptControl>;
+  disabled?: boolean;
 }) {
   const { byTid } = lineageLookup(useTaskIndex("lineage"));
   if (!task.resourceKind)
@@ -58,8 +63,13 @@ export function ResourceTaskNotice({
           )}
         </span>
       )}
-      {onInterrupt && (
-        <button class="btn btn-stop" onClick={onInterrupt}>
+      {interrupt.shown && (
+        <button
+          class="btn btn-stop"
+          onClick={onInterrupt}
+          disabled={disabled || !interrupt.enabled}
+          title={interrupt.reason}
+        >
           Interrupt
         </button>
       )}

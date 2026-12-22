@@ -1,16 +1,20 @@
 /** @vitest-environment jsdom */
 
 import { h } from "preact";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { makeTaskState } from "../types";
+import { interruptControl } from "../taskBarSlots";
 import { ResourceTaskNotice } from "./ResourceTaskNotice";
 
 describe("Antigravity subagent notice", () => {
   const roots = ownedRoots();
 
-  function mount(missing: boolean) {
+  function mount(
+    missing: boolean,
+    controls: Partial<Parameters<typeof ResourceTaskNotice>[0]> = {},
+  ) {
     const owner = makeTaskState(1, false, false, "Owner session");
     const parent = {
       ...makeTaskState(2),
@@ -24,13 +28,16 @@ describe("Antigravity subagent notice", () => {
     };
     const root = roots.create();
     roots.render(
-      withTaskLinks(h(ResourceTaskNotice, { task: child, missing }), {
-        tasks: new Map([
-          [owner.uuid, owner],
-          [parent.uuid, parent],
-        ]),
-        getTaskHref: (id) => `/task/${id}`,
-      }),
+      withTaskLinks(
+        h(ResourceTaskNotice, { task: child, missing, ...controls }),
+        {
+          tasks: new Map([
+            [owner.uuid, owner],
+            [parent.uuid, parent],
+          ]),
+          getTaskHref: (id) => `/task/${id}`,
+        },
+      ),
       root,
     );
     return root;
@@ -48,5 +55,21 @@ describe("Antigravity subagent notice", () => {
     expect(mount(true).textContent).toContain(
       "This subagent no longer exists in Antigravity.",
     );
+  });
+  it("keeps Interrupt visible and disabled while disconnected", () => {
+    const onInterrupt = vi.fn();
+    const root = mount(false, {
+      interrupt: interruptControl({
+        hasActionRefusals: true,
+        isProcessing: true,
+        interruptRefusal: undefined,
+      }),
+      disabled: true,
+      onInterrupt,
+    });
+    const button = root.querySelector<HTMLButtonElement>(".btn-stop");
+    expect(button).toMatchObject({ disabled: true, textContent: "Interrupt" });
+    button!.click();
+    expect(onInterrupt).not.toHaveBeenCalled();
   });
 });

@@ -34,7 +34,6 @@ import {
   flatTaskOrder as flatStructureOrder,
   flattenTree,
   Sidebar,
-  shouldHandleSidebarAltArchive,
 } from "./Sidebar";
 
 describe("computeGlobalAttention", () => {
@@ -143,7 +142,7 @@ describe("computeStatusClass", () => {
 describe("Sidebar archive click guard", () => {
   const roots = ownedRoots();
 
-  it("leaves Alt-click unconsumed when the row loses manage", () => {
+  it("archives a list-only row on Alt-click until it loses Archive admission", () => {
     const root = roots.create();
     const onArchive = vi.fn();
     const click = () => {
@@ -155,13 +154,16 @@ describe("Sidebar archive click guard", () => {
       root.querySelector('[data-tid="7"]')!.dispatchEvent(event);
       return event.defaultPrevented;
     };
-    const renderRow = (canManage: boolean) => {
+    const renderRow = (canArchive: boolean) => {
       const state = {
         ...makeTaskState(7),
+        historyLoaded: false,
+        alive: true,
+        canKill: true,
+        archiving: true,
         actionRefusals: {
           ...testTaskActionRefusals,
-          manage: canManage ? null : "Task management is unavailable",
-          archive: canManage ? null : "Archiving is unavailable",
+          archive: canArchive ? null : "Archiving is unavailable",
         },
       };
       roots.render(
@@ -187,19 +189,6 @@ describe("Sidebar archive click guard", () => {
     renderRow(false);
     expect(click()).toBe(false);
     expect(onArchive).toHaveBeenCalledTimes(1);
-  });
-
-  it("allows Alt-click archive when task is not archiving", () => {
-    expect(shouldHandleSidebarAltArchive(true, true, false)).toBe(true);
-  });
-
-  it("blocks Alt-click archive while task is archiving", () => {
-    expect(shouldHandleSidebarAltArchive(true, true, true)).toBe(false);
-  });
-
-  it("blocks non-Alt clicks and missing handlers", () => {
-    expect(shouldHandleSidebarAltArchive(false, true, false)).toBe(false);
-    expect(shouldHandleSidebarAltArchive(true, false, false)).toBe(false);
   });
 });
 

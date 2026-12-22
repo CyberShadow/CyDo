@@ -62,7 +62,7 @@ describe("taskView", () => {
     ).toBe(1);
   });
 
-  it("shows stopped-task Archive and Resume once session history loads", async () => {
+  it("enables the visible Archive and Resume actions once session history loads", async () => {
     const { client, task } = fixture();
     Object.assign(task, {
       alive: false,
@@ -76,18 +76,18 @@ describe("taskView", () => {
     const resume = view.locator(".btn-banner-resume");
 
     expect(await loading.count()).toBe(1);
-    expect(await archive.count()).toBe(0);
-    expect(await resume.count()).toBe(0);
+    expect(await archive.getAttribute("disabled")).toBe("");
+    expect(await resume.getAttribute("disabled")).toBe("");
 
     task.historyRequests = [];
     expect(await loading.count()).toBe(0);
-    expect(await archive.count()).toBe(0);
-    expect(await resume.count()).toBe(0);
+    expect(await archive.getAttribute("disabled")).toBe("");
+    expect(await resume.getAttribute("disabled")).toBe("");
 
     task.historyLoaded = true;
     expect(await loading.count()).toBe(0);
-    expect(await archive.count()).toBe(1);
-    expect(await resume.count()).toBe(1);
+    expect(await archive.getAttribute("disabled")).toBeNull();
+    expect(await resume.getAttribute("disabled")).toBeNull();
   });
 
   it("queries Task results and nested user rows before tool input completes", async () => {

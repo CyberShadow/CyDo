@@ -27,6 +27,7 @@ import type {
   DraftImageUploadResponse,
   HeicConversionStatus,
 } from "../protocol";
+import { interruptControl } from "../taskBarSlots";
 import { InputBox } from "./InputBox";
 
 vi.hoisted(() => vi.stubGlobal("CSS", { supports: () => false }));
@@ -111,6 +112,11 @@ function mount(
   currentConversion = options.heicConversion ?? unavailable;
   const common = {
     isProcessing: false,
+    interrupt: interruptControl({
+      hasActionRefusals: true,
+      isProcessing: options.isProcessing ?? false,
+      interruptRefusal: undefined,
+    }),
     onInterrupt: () => {},
     disabled: false,
     ...options,
@@ -889,6 +895,7 @@ it("clears a refusal when sending a text-only suggestion", async () => {
           getHeicConversion={() => unavailable}
           disabled={false}
           isProcessing={false}
+          interrupt={{ shown: false }}
           onInterrupt={() => {}}
           sessionId="session"
           ordinaryDraftStore={ordinaryDraftStore}

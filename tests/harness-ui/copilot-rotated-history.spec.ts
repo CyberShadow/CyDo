@@ -100,7 +100,7 @@ workspaces:
           });
           await importButton.click();
           await expect(importButton).toHaveCount(0);
-          await expect(page.locator(".btn-banner-resume")).toBeVisible();
+          await expect(page.locator(".btn-banner-resume")).toBeEnabled();
           await expectRotatedTurns(page, 3);
 
           const sourceTid = currentTaskTid(page);

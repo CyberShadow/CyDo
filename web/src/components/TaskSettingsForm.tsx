@@ -367,7 +367,8 @@ export function TaskSettingsForm({
   const promptReasonId = restartLock && gate ? `${id}-prompt-lock` : undefined;
   const formDisabled = disabledReason !== undefined;
   const existingTextDisabled = mode === "existing" && formDisabled;
-  const canEditTemplate = gate && !lockedReason && !formDisabled;
+  const canEditTemplate = gate && !lockedReason;
+  // The fieldset key resets editor buffers without resetting the selected view.
   const editingTemplate =
     (canEditTemplate || defaultsLoading) && templateEditSelected;
   const lockReasonId =
@@ -1221,7 +1222,7 @@ export function TaskSettingsForm({
             multiline
             class="text-input task-settings-prompt-body"
             aria-label="Prompt template"
-            disabled={defaultsLoading}
+            disabled={defaultsLoading || existingTextDisabled}
             aria-describedby={loadingReasonId}
             value={effectiveTemplate ?? ""}
             onCommit={(value) => {
@@ -1231,16 +1232,12 @@ export function TaskSettingsForm({
         ) : (
           promptPreview()
         )}
-        {!defaultsLoading &&
-          !gate &&
-          !lockedReason &&
-          !formDisabled &&
-          !gateReasonId && (
-            <p class="task-settings-note">
-              Editing templates requires{" "}
-              <code>sandbox.allow_privileged_task_overrides</code>.
-            </p>
-          )}
+        {!defaultsLoading && !gate && !lockedReason && !gateReasonId && (
+          <p class="task-settings-note">
+            Editing templates requires{" "}
+            <code>sandbox.allow_privileged_task_overrides</code>.
+          </p>
+        )}
         {mode === "draft" && renderInlineErrors(template)}
       </section>
     </>
@@ -1254,17 +1251,23 @@ export function TaskSettingsForm({
       ref={formRef}
       class="task-settings-form"
       disabled={formDisabled}
+      title={disabledReason}
       aria-describedby={fieldsetReasonId}
       aria-label="Task settings"
     >
-      {disabledReason && (
-        <p
-          id={`${id}-disabled-reason`}
-          class="task-settings-note task-settings-form-reason"
-        >
-          {disabledReason}
-        </p>
-      )}
+      {disabledReason &&
+        (mode === "existing" ? (
+          <span id={fieldsetReasonId} hidden>
+            {disabledReason}
+          </span>
+        ) : (
+          <p
+            id={`${id}-disabled-reason`}
+            class="task-settings-note task-settings-form-reason"
+          >
+            {disabledReason}
+          </p>
+        ))}
       {gateReasonId && (
         <p
           id={gateReasonId}

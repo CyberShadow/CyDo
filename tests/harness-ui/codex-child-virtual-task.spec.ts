@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  waitForTaskAlive,
   currentTaskTid,
   enterSession,
   expect,
@@ -106,9 +107,7 @@ v2(
         }),
       ).toBeVisible({ timeout });
       await owner.getByRole("button", { name: "End", exact: true }).click();
-      await expect(
-        owner.getByRole("button", { name: "Resume", exact: true }),
-      ).toBeVisible({ timeout });
+      await waitForTaskAlive(page, false, ownerTid);
 
       await backend.restart();
       await page.reload();

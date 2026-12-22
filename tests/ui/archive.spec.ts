@@ -19,15 +19,17 @@ async function createCompletedTask(
 ) {
   await enterSession(page);
   await sendMessage(page, `Please reply with "${keyword}"`);
-  // Wait for the assistant response — confirms system/init was output and
-  // agentSessionId is set, so killSession leaves a resumable task.
-  await expect(
-    page.locator(".message.assistant-message", { hasText: keyword }),
-  ).toBeVisible({ timeout: responseTimeout(agentType) });
+  const reply = page.locator(".message.assistant-message", { hasText: keyword });
+  await expect(reply).toBeVisible({ timeout: responseTimeout(agentType) });
   await killSession(page, agentType);
+
+  // Load the stopped task's transcript before interacting with its Archive action.
+  await page.reload();
+  await expect(reply).toBeVisible();
+  await expect(page.locator(".btn-banner-archive")).toBeEnabled();
 }
 
-test("archive button appears for inactive tasks, not active ones", async ({
+test("Archive replaces Kill when a task stops", async ({
   page,
   agentType,
 }) => {
@@ -40,13 +42,12 @@ test("archive button appears for inactive tasks, not active ones", async ({
     page.locator(".message.assistant-message", { hasText: "arch-alive-test" }),
   ).toBeVisible({ timeout: responseTimeout(agentType) });
 
-  // Task is alive — archive button must NOT be visible
+  await expect(page.locator(".btn-banner-stop")).toBeVisible();
   await expect(page.locator(".btn-banner-archive")).not.toBeVisible();
 
   await killSession(page, agentType);
 
-  // The stopped task exposes the Archive action.
-  await expect(page.locator(".btn-banner-archive")).toBeVisible();
+  await expect(page.locator(".btn-banner-archive")).toBeEnabled();
   await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
     "aria-label",
     "Archive",
@@ -214,7 +215,7 @@ test("archived task cannot be resumed without unarchiving", async ({
   await createCompletedTask(page, "arch-no-resume", agentType);
 
   // Resume button must be visible before archiving
-  await expect(page.locator(".btn-banner-resume")).toBeVisible();
+  await expect(page.locator(".btn-banner-resume")).toBeEnabled();
 
   // Archive the task
   await page.locator(".btn-banner-archive").click();
@@ -233,14 +234,10 @@ test("archived task cannot be resumed without unarchiving", async ({
   await noResumeLabel.scrollIntoViewIfNeeded();
   await noResumeLabel.click();
 
-  // If the resume button is visible, click it and verify the task stays non-alive
   const resumeBtn = page.locator(".btn-banner-resume");
-  if (await resumeBtn.isVisible()) {
-    await resumeBtn.click();
-    // The task must NOT become alive (stop button must not appear)
-    await expect(page.locator(".btn-banner-stop")).not.toBeVisible();
-    await expect(resumeBtn).toBeVisible();
-  }
+  await expect(resumeBtn).toBeDisabled();
+  await expect(resumeBtn).toHaveAttribute("title", "Task is archived");
+  await expect(page.locator(".btn-banner-stop")).not.toBeVisible();
 });
 
 test("URL routing for archive nodes", async ({ page, agentType }) => {

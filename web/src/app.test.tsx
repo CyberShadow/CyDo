@@ -1314,6 +1314,176 @@ describe("server command errors", () => {
     } satisfies DraftViewSnapshot;
   }
 
+  const barCases = [
+    {
+      name: "paused sleeping",
+      task: { paused: true, status: "sleeping" },
+      taskEnd: true,
+      taskArchive: false,
+      draftArchive: false,
+      archiveRefusal: "Task is paused",
+    },
+    {
+      name: "paused waiting",
+      task: { paused: true, alive: true, status: "waiting" },
+      taskEnd: true,
+      taskArchive: false,
+      draftArchive: false,
+      archiveRefusal: "Task is paused",
+    },
+    {
+      name: "paused with Stop refused",
+      task: { paused: true, alive: true },
+      stopRefusal: "Task is paused",
+      taskEnd: false,
+      taskArchive: false,
+      draftArchive: false,
+      archiveRefusal: "Task is paused",
+    },
+    {
+      name: "running without Stop",
+      task: { alive: true },
+      stopRefusal: "This agent does not support ending sessions",
+      taskEnd: false,
+      taskArchive: false,
+      draftArchive: false,
+    },
+    {
+      name: "ending",
+      stopRefusal: "The session is already ending",
+      task: { alive: true, ending: true },
+      taskEnd: false,
+      taskArchive: false,
+      draftArchive: false,
+    },
+    {
+      name: "stopped with loaded history",
+      task: {},
+      taskEnd: null,
+      taskArchive: true,
+      draftArchive: true,
+    },
+    {
+      name: "stopped with unloaded history",
+      task: { historyLoaded: false },
+      taskEnd: null,
+      taskArchive: false,
+      draftArchive: true,
+    },
+    {
+      name: "stopped with a killable child",
+      task: {},
+      child: true,
+      taskEnd: null,
+      taskArchive: null,
+      draftArchive: null,
+    },
+    {
+      name: "empty pending task",
+      task: { status: "pending" },
+      taskEnd: null,
+      taskArchive: null,
+      draftArchive: true,
+    },
+    {
+      name: "archive refused",
+      task: {},
+      archiveRefusal: "Archiving is unavailable",
+      taskEnd: null,
+      taskArchive: false,
+      draftArchive: false,
+    },
+  ] satisfies Array<{
+    name: string;
+    task: Partial<TaskState>;
+    taskEnd: boolean | null;
+    taskArchive: boolean | null;
+    draftArchive: boolean | null;
+    stopRefusal?: string;
+    archiveRefusal?: string;
+    child?: boolean;
+  }>;
+
+  it.each(
+    (["task", "draft"] as const).flatMap((pane) =>
+      barCases.map((scenario) => ({ pane, ...scenario })),
+    ),
+  )(
+    "checks End and Archive buttons and shortcuts on the $pane pane with $name",
+    async (scenario) => {
+      const { pane } = scenario;
+      const draft = pane === "draft";
+      const tid = draft ? 95 : 7;
+      const previousUrl = location.href;
+      const previousState: unknown = history.state;
+      onTestFinished(() => {
+        history.replaceState(previousState, "", previousUrl);
+      });
+      history.replaceState(null, "", `/task/${tid}`);
+      state.realNavigation = true;
+
+      if (draft) setupNumericRouteDraft(true);
+      else state.hasNewTaskRow = false;
+      const task = {
+        ...(draft
+          ? state.tasks.get("pending-draft")!
+          : { ...makeTaskState(tid), status: "completed" as const }),
+        historyLoaded: true,
+        ...scenario.task,
+        actionRefusals: {
+          ...testTaskActionRefusals,
+          stop: scenario.stopRefusal ?? null,
+          archive: scenario.archiveRefusal ?? null,
+        },
+      };
+      state.tasks = new Map([[task.uuid, task]]);
+      if (scenario.child) {
+        const child = {
+          ...makeTaskState(8),
+          parentTid: tid,
+          alive: true,
+          canKill: true,
+        };
+        state.tasks.set(child.uuid, child);
+      }
+      const root = roots.create();
+      roots.render(h(App, {}), root);
+
+      const enabled = (selector: string) => {
+        const button = root.querySelector<HTMLButtonElement>(selector);
+        return button === null ? null : !button.disabled;
+      };
+      const end = enabled(".btn-banner-end");
+      const archive = enabled(".btn-banner-archive");
+      expect(end).toBe(draft ? null : scenario.taskEnd);
+      expect(archive).toBe(
+        draft ? scenario.draftArchive : scenario.taskArchive,
+      );
+      if (scenario.child) {
+        expect(root.querySelector(".btn-banner-stop")).not.toBeNull();
+      }
+
+      await act(() => {
+        for (const key of ["E", "A"]) {
+          document.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key,
+              ctrlKey: true,
+              shiftKey: true,
+              bubbles: true,
+            }),
+          );
+        }
+      });
+      if (scenario.taskEnd === true)
+        expect(state.closeStdin).toHaveBeenCalledExactlyOnceWith(task.uuid);
+      else expect(state.closeStdin).not.toHaveBeenCalled();
+      if (scenario.archiveRefusal === undefined)
+        expect(state.setArchived).toHaveBeenCalledExactlyOnceWith(tid, true);
+      else expect(state.setArchived).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([false, true])(
     "gates the persisted draft Archive action when manage is %s",
     async (manage) => {
@@ -1332,7 +1502,7 @@ describe("server command errors", () => {
         });
         expect(state.setArchived).toHaveBeenCalledExactlyOnceWith(95, true);
       } else {
-        expect(archive).toBeNull();
+        expect(archive).toMatchObject({ disabled: true });
       }
     },
   );
@@ -2585,8 +2755,9 @@ describe("project routes", () => {
     return root;
   }
 
+  const resumeRefusal = "This session is outside your workspace";
   const stoppedTask: TaskSnapshotFixture = {
-    action_refusals: testTaskActionRefusals,
+    action_refusals: { ...testTaskActionRefusals, resume: resumeRefusal },
     tid: 7,
     alive: false,
     resumable: true,
@@ -2681,10 +2852,16 @@ describe("project routes", () => {
       BROWSE_ONLY_REASON,
     );
     expect(composer()).toBeNull();
-    expect(resume()?.disabled).toBe(true);
+    expect(resume()).toMatchObject({ disabled: true, title: resumeRefusal });
 
     await actStep(() => {
-      receive(taskUpdateFixture({ ...stoppedTask, browse_only: false }));
+      receive(
+        taskUpdateFixture({
+          ...stoppedTask,
+          browse_only: false,
+          action_refusals: testTaskActionRefusals,
+        }),
+      );
     });
     await actPoll({
       description: "launchable task snapshot published",
@@ -2706,7 +2883,7 @@ describe("project routes", () => {
       BROWSE_ONLY_REASON,
     );
     expect(composer()).toBeNull();
-    expect(resume()?.disabled).toBe(true);
+    expect(resume()).toMatchObject({ disabled: true, title: resumeRefusal });
     expect(location.pathname).toBe("/task/7");
   });
 
@@ -5097,6 +5274,52 @@ describe("completion-aware task loading", () => {
 describe("Home task shell", () => {
   const roots = ownedRoots();
 
+  it.each([
+    { name: "unloaded history", child: false, archiveRefusal: null },
+    { name: "killable descendant", child: true, archiveRefusal: null },
+    {
+      name: "archive refused",
+      child: false,
+      archiveRefusal: "Archiving is unavailable",
+    },
+  ])(
+    "uses catalog admission for sidebar Alt-click with $name",
+    async ({ child, archiveRefusal }) => {
+      state.realSidebar = true;
+      const task = {
+        ...makeTaskState(7),
+        status: "completed" as const,
+        historyLoaded: false,
+        actionRefusals: { ...testTaskActionRefusals, archive: archiveRefusal },
+      };
+      const descendant = {
+        ...makeTaskState(8),
+        parentTid: 7,
+        alive: true,
+        canKill: true,
+      };
+      state.tasks = new Map([[task.uuid, task]]);
+      if (child) state.tasks.set(descendant.uuid, descendant);
+      const root = roots.create();
+      roots.render(h(App, {}), root);
+      const row = root.querySelector('.sidebar-item[data-tid="7"]')!;
+      const event = new MouseEvent("click", {
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      await act(() => {
+        row.dispatchEvent(event);
+      });
+      expect(event.defaultPrevented).toBe(archiveRefusal === null);
+      if (archiveRefusal === null) {
+        expect(state.setArchived).toHaveBeenCalledExactlyOnceWith(7, true);
+      } else {
+        expect(state.setArchived).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   it("Home ignores task shortcuts after leaving a task", async () => {
     const previousUrl = location.href;
     const previousState: unknown = history.state;
@@ -5106,7 +5329,7 @@ describe("Home task shell", () => {
     history.replaceState(null, "", "/task/7");
     state.realNavigation = true;
     state.hasNewTaskRow = false;
-    const task = { ...makeTaskState(7), alive: true };
+    const task = { ...makeTaskState(7), alive: true, historyLoaded: true };
     state.tasks = new Map([[task.uuid, task]]);
 
     const root = roots.create();

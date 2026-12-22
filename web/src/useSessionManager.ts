@@ -5259,7 +5259,7 @@ export function useTaskManager(
     (tid: number, archived: boolean) => {
       if (
         (catalogSync.checkpoint && !catalogSync.isConfirmed(tid)) ||
-        findByTid(tid)?.paused
+        !admits(findByTid(tid), "archive")
       )
         return;
       connRef.current?.setArchived(tid, archived);

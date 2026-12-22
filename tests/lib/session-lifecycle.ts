@@ -7,15 +7,22 @@ export async function killTask(client: HarnessClient, tid: number) {
   await expect(view.locator(".btn-banner-stop")).toBeEnabled();
   // master fixtures.ts:206
   client.killTask(tid, "task");
-  // master fixtures.ts:207
-  await expect(view.locator(".btn-banner-archive")).toBeVisible();
+  await client.waitFor("session stopped", () => {
+    const task = client.tasks.get(tid);
+    return task?.alive === false && task.inputState === "stopped";
+  });
+  await client.waitForHistory();
 }
 
 export async function endTask(client: HarnessClient, tid: number) {
   const view = await taskView(client, tid);
   await expect(view.locator(".btn-banner-end")).toBeEnabled();
   client.closeStdin(tid);
-  await expect(view.locator(".btn-banner-archive")).toBeVisible();
+  await client.waitFor("session stopped", () => {
+    const task = client.tasks.get(tid);
+    return task?.alive === false && task.inputState === "stopped";
+  });
+  await client.waitForHistory();
 }
 
 export async function fillComposer(

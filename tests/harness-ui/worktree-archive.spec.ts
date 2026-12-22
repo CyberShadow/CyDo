@@ -79,17 +79,13 @@ test("archive and unarchive a spike task's worktree", { tag: "@no-codex" }, asyn
   await expect.poll(() => returnFocusSources.has(spikeTid)).toBe(true);
   await expect(page.locator('.sidebar-item[data-tid="1"].active')).toBeVisible();
 
-  // 5. Navigate to the spike task and wait for the Archive button (task is inactive).
+  // 5. Navigate to the stopped spike task.
   await expect(async () => {
     await page.locator(`.sidebar-item[data-tid="${spikeTid}"]`).click();
     await expect(
       page.locator(`.sidebar-item[data-tid="${spikeTid}"].active`),
     ).toBeVisible();
-    await expect(page.locator(".btn-banner-archive")).toBeVisible();
-    await expect(page.locator(".btn-banner-archive")).toHaveAttribute(
-      "aria-label",
-      "Archive",
-    );
+    await expect(page.locator(".btn-banner-archive")).toBeEnabled();
   }).toPass();
 
   // Verify worktree directory exists before archiving.

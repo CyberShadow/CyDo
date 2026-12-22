@@ -357,7 +357,7 @@ isolatedTest(
           await expect(duplicatePromptText(page)).toHaveCount(2);
 
           await page.getByRole("button", { name: "Import Session" }).click();
-          await expect(page.locator(".btn-banner-resume")).toBeVisible();
+          await expect(page.locator(".btn-banner-resume")).toBeEnabled();
 
           const duplicateValue = await openRawEditorForUserMessage(
             page,
@@ -499,7 +499,7 @@ isolatedTest(
           ).toBeVisible();
 
           await page.getByRole("button", { name: "Import Session" }).click();
-          await expect(page.locator(".btn-banner-resume")).toBeVisible();
+          await expect(page.locator(".btn-banner-resume")).toBeEnabled();
 
           const currentValue = await openRawEditorForUserMessage(
             page,

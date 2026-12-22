@@ -10,8 +10,8 @@ import { uploadDraftImage } from "./draftImages";
 import type { ComponentChildren, ComponentProps } from "preact";
 import { memo } from "preact/compat";
 import {
-  admits,
   attentionTids,
+  admits,
   draftBannerMetadata,
   lineageLookup,
   paneIdentity,
@@ -662,48 +662,38 @@ function AppContent() {
 
   const home = activeWorkspace === null && activeTaskId === null;
 
-  // Ctrl+Shift+A: archive/unarchive active task
   useLayoutEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "A") {
-        const active =
-          activeTid === null ? undefined : store.getByTid(activeTid);
-        if (active && admits(active, "archive") && active.tid !== null) {
-          e.preventDefault();
-          setArchived(active.tid, !active.archived);
-        }
-      }
-    };
-    document.addEventListener("keydown", handler);
-    return () => {
-      document.removeEventListener("keydown", handler);
-    };
-  }, [activeTid, store, setArchived]);
-
-  // Ctrl+Shift+E: end session (close stdin)
-  useLayoutEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "E") {
-        const active =
-          activeTid === null ? undefined : store.getByTid(activeTid);
+      if (
+        !(e.ctrlKey || e.metaKey) ||
+        !e.shiftKey ||
+        (e.key !== "A" && e.key !== "E")
+      )
+        return;
+      if (activeTid === null) return;
+      const task = store.getByTid(activeTid);
+      if (!task) return;
+      if (e.key === "E") {
         if (
-          active &&
-          !active.paused &&
-          !active.ending &&
-          (active.status === "sleeping" ||
-            ((active.alive || active.resourceKind === "copilot_subagent") &&
-              admits(active, "stop")))
-        ) {
-          e.preventDefault();
-          closeStdin(active.uuid);
-        }
+          task.ending ||
+          (!task.alive &&
+            task.status !== "sleeping" &&
+            task.resourceKind === undefined) ||
+          !admits(task, "stop")
+        )
+          return;
+        e.preventDefault();
+        closeStdin(task.uuid);
+      } else if (admits(task, "archive")) {
+        e.preventDefault();
+        setArchived(activeTid, !task.archived);
       }
     };
     document.addEventListener("keydown", handler);
     return () => {
       document.removeEventListener("keydown", handler);
     };
-  }, [activeTid, store, closeStdin]);
+  }, [activeTid, closeStdin, setArchived, store]);
 
   // Alt+Up / Alt+Down: navigate between sidebar sessions (including New Task)
   // Alt+Shift+Up / Alt+Shift+Down: jump to next/prev session with attention
@@ -993,6 +983,7 @@ function AppContent() {
                         getHeicConversion={getHeicConversion}
                         composer={draftComposer}
                         unresolvedProjectMessage={unresolvedProjectMessage}
+                        bar={draftTask}
                         taskDriver={draftTask?.driver}
                         taskError={draftTask?.error}
                         savedTask={draftTask}
@@ -1000,14 +991,12 @@ function AppContent() {
                         savedTypeAllowedAgents={draftType?.allowed_agents}
                         savedTypeRetainedAgents={draftType?.retained_agents}
                         createdByTid={draftTask?.creatorTid}
-                        canKill={draftTask?.canKill}
                         killScope={draftTask?.killScope}
                         onKill={draftTask ? handleDraftKill : undefined}
-                        archived={draftTask?.archived}
-                        archiving={draftTask?.archiving}
-                        paused={draftTask?.paused}
+                        sendRefusal={draftTask?.sendRefusal}
+                        settingsRefusal={draftTask?.settingsRefusal}
                         onSetArchived={
-                          draftTask?.canManage ? handleDraftArchive : undefined
+                          draftTask ? handleDraftArchive : undefined
                         }
                         connectionStatus={connectionStatus}
                         tasksLoading={tasksLoading}

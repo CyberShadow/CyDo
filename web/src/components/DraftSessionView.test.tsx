@@ -1,3 +1,4 @@
+import { taskBarInputs } from "../taskBarSlots";
 import { applyTaskDetails, taskStateFromCatalogRow } from "../taskFrames";
 import { draftBannerMetadata } from "../taskProjections";
 import { agentInfoEntry } from "../testFixtures/controlMessages";
@@ -10,6 +11,7 @@ import type { ConnectionStatus } from "../connection";
 import type { AgentInfoEntry } from "../protocol";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { actStep, ownedRoots } from "../test-support/preactAct";
+import { taskBarFixture } from "../testFixtures/taskBar";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { waitFor } from "../test-support/waitFor";
 import { act } from "preact/test-utils";
@@ -170,7 +172,7 @@ describe("DraftSessionView draft availability", () => {
     createdByTid?: number,
     actions?: Pick<
       Parameters<typeof DraftSessionView>[0],
-      "onSetArchived" | "canKill" | "killScope" | "onKill" | "taskError"
+      "onSetArchived" | "bar" | "killScope" | "onKill" | "taskError"
     >,
     taskDriver?: "codex",
     savedTypeAllowedAgents?: readonly string[],
@@ -631,14 +633,22 @@ describe("DraftSessionView draft availability", () => {
       detailsToggle().click();
     });
 
-  it("shows the draft Archive button only when archiving is available", async () => {
+  it("keeps draft Archive visible and disables it when archiving is unavailable", async () => {
     const archiveButton = () =>
       container.querySelector<HTMLButtonElement>(".btn-banner-archive");
-    mount(settingsDraft());
-    expect(archiveButton()).toBeNull();
+    mount(settingsDraft(), undefined, undefined, undefined, {
+      bar: taskBarFixture({ archiveRefusal: "Archiving is unavailable" }),
+    });
+    expect(archiveButton()).toMatchObject({
+      disabled: true,
+      title: "Archiving is unavailable",
+    });
 
     const onSetArchived = vi.fn();
-    mount(settingsDraft(), undefined, undefined, undefined, { onSetArchived });
+    mount(settingsDraft(), undefined, undefined, undefined, {
+      bar: taskBarFixture(),
+      onSetArchived,
+    });
     expect(archiveButton()?.getAttribute("aria-label")).toBe("Archive");
     await act(() => {
       archiveButton()!.click();
@@ -665,14 +675,17 @@ describe("DraftSessionView draft availability", () => {
 
     mount(view, undefined, undefined, undefined, {
       ...draftBannerMetadata(catalogTask),
+      bar: taskBarInputs(catalogTask),
       onKill,
     });
     expect(kill()).toBeNull();
 
+    const detailedTask = applyTaskDetails(catalogTask, {
+      killScope: "Kill draft process",
+    });
     mount(view, undefined, undefined, undefined, {
-      ...draftBannerMetadata(
-        applyTaskDetails(catalogTask, { killScope: "Kill draft process" }),
-      ),
+      ...draftBannerMetadata(detailedTask),
+      bar: taskBarInputs(detailedTask),
       onKill,
     });
     expect(kill()?.title).toBe("Kill draft process");
@@ -686,7 +699,7 @@ describe("DraftSessionView draft availability", () => {
     }));
     const onKill = vi.fn();
     mount(settingsDraft(), undefined, undefined, undefined, {
-      canKill: true,
+      bar: taskBarFixture({ canKill: true }),
       killScope: "process",
       onKill,
       onSetArchived: vi.fn(),

@@ -14,6 +14,7 @@ export function UndoMenu({
   buttonRef,
   onSelect,
   conversationDisabledReason,
+  fileRevertRefusal,
   onDismiss,
   onRefresh,
 }: {
@@ -21,6 +22,7 @@ export function UndoMenu({
   buttonRef: RefObject<HTMLButtonElement>;
   onSelect: UndoSelection;
   conversationDisabledReason?: string;
+  fileRevertRefusal?: string;
   onDismiss: () => void;
   onRefresh: () => void;
 }) {
@@ -84,6 +86,7 @@ export function UndoMenu({
   const refreshing = pending.kind === "stale" || pending.kind === "requesting";
   const shown = refreshing ? pending.shown : pending;
   const disabled = refreshing || !shown?.scope;
+  const combinedRefusal = conversationDisabledReason ?? fileRevertRefusal;
   return (
     <div
       class="undo-menu"
@@ -140,10 +143,8 @@ export function UndoMenu({
                   type="button"
                   role="menuitem"
                   class="btn undo-menu-item"
-                  disabled={
-                    disabled || conversationDisabledReason !== undefined
-                  }
-                  title={conversationDisabledReason}
+                  disabled={disabled || combinedRefusal !== undefined}
+                  title={combinedRefusal}
                   onClick={() => {
                     onSelect(true, true);
                   }}
@@ -155,7 +156,8 @@ export function UndoMenu({
                     type="button"
                     role="menuitem"
                     class="btn undo-menu-item"
-                    disabled={disabled}
+                    disabled={disabled || fileRevertRefusal !== undefined}
+                    title={fileRevertRefusal}
                     onClick={() => {
                       onSelect(false, true);
                     }}

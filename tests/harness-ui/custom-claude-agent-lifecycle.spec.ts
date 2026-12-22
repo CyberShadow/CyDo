@@ -23,6 +23,7 @@ import { join, dirname, relative, basename } from "path";
 import { writeTestConfig } from "../lib/config";
 
 import {
+  waitForTaskAlive,
   test,
   expect,
   enterSession,
@@ -539,7 +540,7 @@ profiledTest(
 
     // Resume, append a second marker, End again.
     await page.locator(".btn-banner-resume").click();
-    await expect(page.locator(".btn-banner-stop")).toBeVisible();
+    await waitForTaskAlive(page, true);
     await sendMessage(page, `reply with "${marker2}"`);
     await expect(assistantText(page, marker2)).toBeVisible();
     await endSession(page);
@@ -748,7 +749,7 @@ profiledTest(
     ).toHaveCount(0);
 
     await page.locator(".btn-banner-resume").click();
-    await expect(page.locator(".btn-banner-stop")).toBeVisible();
+    await waitForTaskAlive(page, true);
     await sendMessage(page, `reply with "${afterMarker}"`);
     await expect(assistantText(page, afterMarker)).toBeVisible();
     await endSession(page);
@@ -833,7 +834,7 @@ profiledTest(
 
     // The original task remains a normal resumable task, not importable.
     await openTaskByTid(page, tid);
-    await expect(page.locator(".btn-banner-resume")).toBeVisible();
+    await expect(page.locator(".btn-banner-resume")).toBeEnabled();
     await expect(
       page.locator(".btn-resume", { hasText: "Import Session" }),
     ).not.toBeVisible();

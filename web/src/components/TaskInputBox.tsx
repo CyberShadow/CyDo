@@ -4,6 +4,7 @@ import type { DraftSaveTrigger } from "../connection";
 import type { DraftImageUploads } from "../draftImageUploads";
 import type { OrdinaryDraftStore } from "../ordinaryDraftStore";
 import type { DraftImage, HeicConversionStatus } from "../protocol";
+import { interruptControl } from "../taskBarSlots";
 import { composer } from "../taskProjections";
 import { requestNotificationPermissionFromGesture } from "../useNotifications";
 import { useTaskProjection } from "../useTaskStore";
@@ -82,13 +83,9 @@ export function TaskInputBox({
           ? (fill) => canActivateSuggestion(uuid, fill)
           : undefined
       }
-      onInterrupt={
-        onInterrupt && task.canInterrupt
-          ? () => {
-              onInterrupt(task.uuid);
-            }
-          : undefined
-      }
+      sendRefusal={task.sendRefusal}
+      interrupt={onInterrupt ? interruptControl(task) : { shown: false }}
+      onInterrupt={() => onInterrupt?.(task.uuid)}
       isProcessing={task.isProcessing}
       ending={task.ending}
       disabled={disabled}

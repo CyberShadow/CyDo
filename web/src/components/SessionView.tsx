@@ -1,3 +1,4 @@
+import { interruptControl, type TaskBarInputs } from "../taskBarSlots";
 import type {
   KillScope,
   QuestionEventLocationMessage,
@@ -115,7 +116,7 @@ interface SessionViewProps {
   onInterrupt: (uuid: string) => void;
   onKill: (uuid: string, scope: KillScope) => void;
   onCheckConditionWait?: (tid: number) => void;
-  onSetPaused?: (tid: number, paused: boolean) => void;
+  onSetPaused: (tid: number, paused: boolean) => void;
   onCloseStdin: (uuid: string) => void;
   onResume: (uuid: string) => void;
   onPromote?: (tid: number) => void;
@@ -220,7 +221,7 @@ interface SessionViewProps {
     title: string,
     onResult: (success: boolean) => void,
   ) => void;
-  onSetArchived?: (tid: number, archived: boolean) => void;
+  onSetArchived: (tid: number, archived: boolean) => void;
   onEditMessage?: (tid: number, uuid: string, content: string) => void;
   onEditRawEvent?: (tid: number, seq: number, content: string) => void;
   initiallyOpenSettings?: boolean;
@@ -392,12 +393,17 @@ function SessionViewInner({
   );
 
   const { items: pendingOutbox } = usePendingOutbox(tid);
-  const canConfigure = task.canConfigure;
+  const canConfigure =
+    task.detailsLoaded &&
+    task.resourceKind === undefined &&
+    task.status !== "importable";
+  const settingsRefusal = task.overridesRefusal ?? task.configureRefusal;
   const agentBound = task.agentBound;
   const agentIsPool = Boolean(settingsAgent?.pool_members.length);
   const unallocatedPool = agentIsPool && !agentBound;
   const [settingsOpen, setSettingsOpen] = useState(initiallyOpenSettings);
-  const canRequestMcp = task.canRequestMcp;
+  const canRequestMcp =
+    task.hasActionRefusals && task.mcpStatusRefusal === undefined;
   useEffect(() => {
     if (settingsOpen && isActive && canRequestMcp && task.tid !== null)
       void requestMcpStatus?.(task.tid);
@@ -534,7 +540,7 @@ function SessionViewInner({
   }, []);
 
   const handleSetArchived = useCallback(() => {
-    onSetArchived?.(tid, !task.archived);
+    onSetArchived(tid, !task.archived);
   }, [onSetArchived, tid, task.archived]);
 
   const handleSelectFile = useCallback((path: string) => {
@@ -637,7 +643,6 @@ function SessionViewInner({
     (!boundPoolName || Boolean(task.driver));
   const showSettings =
     canConfigure &&
-    task.canEditOverrides &&
     !unallocatedPool &&
     settingsAgent &&
     settings &&
@@ -676,10 +681,11 @@ function SessionViewInner({
       !showSettings &&
       (!agentPolicyReady || recoverAgent || task.driver) &&
       savedSelection ? (
-        <section
+        <fieldset
           class="task-settings-form"
-          role="group"
           aria-label="Task settings"
+          disabled={settingsRefusal !== undefined}
+          title={settingsRefusal}
         >
           <div class="task-panel-section">
             <label class="task-panel-row task-settings-field">
@@ -709,10 +715,11 @@ function SessionViewInner({
               </p>
             )}
           </div>
-        </section>
+        </fieldset>
       ) : undefined,
     [
       canConfigure,
+      settingsRefusal,
       showAgentPicker,
       agentPolicyReady,
       recoverAgent,
@@ -810,6 +817,7 @@ function SessionViewInner({
             settings: showSettings ? (
               <TaskSettingsForm
                 mode="existing"
+                disabledReason={settingsRefusal}
                 alive={task.alive}
                 processing={task.isProcessing}
                 writePending={settings.edit.overrides.pending.length > 0}
@@ -869,6 +877,7 @@ function SessionViewInner({
       settingsOpen,
       orphan,
       showSettings,
+      settingsRefusal,
       showAgentPicker,
       fallbackAgentPicker,
       agentPolicyReady,
@@ -895,6 +904,7 @@ function SessionViewInner({
   const view = (
     <>
       <SystemBanner
+        bar={{ inputs: task, pane: "task" }}
         isActive={isActive}
         tid={task.tid ?? undefined}
         title={task.title}
@@ -921,6 +931,7 @@ function SessionViewInner({
         diskUsage={task.diskUsage}
         diskCleanup={task.diskCleanup}
         canRequestCleanup={task.canRequestCleanup}
+        diskCleanupRefusal={task.diskCleanupRefusal}
         onRequestCleanup={
           diskUsageEligible && !exportMode && requestDiskCleanup
             ? () => {
@@ -931,9 +942,9 @@ function SessionViewInner({
         mcpStatus={task.mcpStatus}
         mcpControls={{
           rowWrites: task.mcpRowWrites,
-          canRefresh: canRequestMcp,
-          canReconnect: task.canReconnectMcp,
-          canToggle: task.canToggleMcp,
+          refreshRefusal: task.mcpStatusRefusal,
+          reconnectRefusal: task.mcpReconnectRefusal,
+          toggleRefusal: task.mcpToggleRefusal,
           refresh: requestMcpStatus && (() => requestMcpStatus(tid)),
           reconnect: mcpReconnect && ((server) => mcpReconnect(tid, server)),
           toggle:
@@ -953,74 +964,30 @@ function SessionViewInner({
         tasksLoading={tasksLoading}
         cost={task.totalCost}
         contextUsage={task.contextUsage}
-        ending={task.ending}
-        endRequested={task.endRequested}
-        alive={task.alive}
-        sleeping={task.status === "sleeping"}
-        canKill={task.detailsLoaded && task.canKill}
         killScope={task.killScope}
-        canPause={
-          task.detailsLoaded &&
-          (task.status === "active" ||
-            task.status === "alive" ||
-            task.status === "waiting" ||
-            task.status === "sleeping")
-        }
-        paused={task.paused}
-        pauseUnavailable={task.pauseUnavailable}
-        onPause={
-          task.detailsLoaded && onSetPaused
-            ? () => {
-                onSetPaused(tid, true);
-              }
-            : undefined
-        }
-        onUnpause={
-          task.detailsLoaded && onSetPaused
-            ? () => {
-                onSetPaused(tid, false);
-              }
-            : undefined
-        }
+        onPause={() => {
+          onSetPaused(tid, true);
+        }}
+        onUnpause={() => {
+          onSetPaused(tid, false);
+        }}
         theme={theme}
         onToggleTheme={onToggleTheme}
         onKill={handleKill}
-        virtualStop={task.virtualStop}
-        onCloseStdin={
-          // The server clears stop capability while paused. Keep End visible
-          // to hold Pause in place. Until the backend reports per-action
-          // unavailability reasons, agents without stop support show a
-          // disabled End only while paused.
-          task.canStop || task.paused || task.status === "sleeping"
-            ? handleCloseStdin
-            : undefined
-        }
+        onCloseStdin={handleCloseStdin}
         titleSavePending={titleSavePending}
         onSetTitle={
-          onSetTaskTitle && !exportMode && task.canManage
+          onSetTaskTitle &&
+          !exportMode &&
+          task.hasActionRefusals &&
+          task.manageRefusal === undefined
             ? handleSetTitle
             : undefined
         }
         taskType={task.taskType}
         onToggleSidebar={onToggleSidebar}
-        archived={task.archived}
-        archiving={task.archiving}
-        onSetArchived={
-          // Show stopped-task actions with the rebuilt transcript at task_history_end.
-          onSetArchived &&
-          task.historyLoaded &&
-          task.canManage &&
-          (task.canArchive || task.archiving)
-            ? handleSetArchived
-            : undefined
-        }
-        resumable={task.resumable}
-        resumeDisabledReason={
-          task.historyLoaded && task.browseOnly ? BROWSE_ONLY_REASON : undefined
-        }
-        onResume={
-          task.historyLoaded && task.canResume ? handleResume : undefined
-        }
+        onSetArchived={handleSetArchived}
+        onResume={handleResume}
         compact={compact}
         onCompact={
           onCompactTask && !exportMode
@@ -1548,19 +1515,40 @@ const TranscriptHost = memo(function TranscriptHost({
         task.endRequested,
       )}
       browseOnlyReason={task.browseOnly ? BROWSE_ONLY_REASON : undefined}
-      onFork={task.canFork ? onFork : undefined}
-      onUndo={task.canUndo ? onUndo : undefined}
+      onFork={
+        !task.historyRefreshing && task.forkRefusal === undefined
+          ? onFork
+          : undefined
+      }
+      onUndo={
+        !task.historyRefreshing && task.undoRefusal === undefined
+          ? onUndo
+          : undefined
+      }
+      fileRevertRefusal={task.fileRevertRefusal}
       // Hide the preview in the switch commit, before dismissal clears it.
-      undoPending={isActive && task.canUndo ? task.undoPending : null}
+      undoPending={
+        isActive && !task.historyRefreshing && task.undoRefusal === undefined
+          ? task.undoPending
+          : null
+      }
       onUndoConfirm={onUndoConfirm}
       onUndoDismiss={onUndoDismiss}
-      onUnsend={task.alive && task.canUnsend ? onUnsend : undefined}
-      onSendNow={task.alive && task.canSendNow ? onSendNow : undefined}
+      onUnsend={
+        !task.historyRefreshing && task.unsendRefusal === undefined
+          ? onUnsend
+          : undefined
+      }
+      onSendNow={
+        !task.historyRefreshing && task.sendNowRefusal === undefined
+          ? onSendNow
+          : undefined
+      }
       pendingSendNow={pendingSendNow}
       onRecall={onRecall}
       taskEnding={task.ending}
       onBackgroundToolCall={
-        task.alive && task.supportsToolCallBackgrounding
+        !task.historyRefreshing && task.backgroundRefusal === undefined
           ? onBackgroundToolCall
           : undefined
       }
@@ -1574,10 +1562,14 @@ const TranscriptHost = memo(function TranscriptHost({
         task.browseOnlyApproveRetry ? task.approveRetryRefusal : undefined
       }
       onEditMessage={
-        task.canEditMessage && !task.alive ? onEditMessage : undefined
+        !task.historyRefreshing && task.editMessageRefusal === undefined
+          ? onEditMessage
+          : undefined
       }
       onEditRawEvent={
-        task.canEditRawEvent && !task.alive ? onEditRawEvent : undefined
+        !task.historyRefreshing && task.editRawEventRefusal === undefined
+          ? onEditRawEvent
+          : undefined
       }
       onViewFile={openFileViewer}
       itemEnrichments={task.itemEnrichments}
@@ -1743,7 +1735,8 @@ const ComposerArea = memo(function ComposerArea({
         <button
           ref={resumeRef}
           class="btn btn-resume"
-          disabled={!importAllowed || !task.canPromote}
+          disabled={!importAllowed || task.promoteRefusal !== undefined}
+          title={task.promoteRefusal}
           onClick={handlePromote}
         >
           Import Session
@@ -1858,13 +1851,11 @@ const ComposerArea = memo(function ComposerArea({
             parentTid: task.parentTid,
             actionRefusals: task.actionRefusals,
           }}
-          onInterrupt={
-            task.canInterrupt && connectionStatus === "connected"
-              ? () => {
-                  onInterrupt(task.uuid);
-                }
-              : undefined
-          }
+          interrupt={interruptControl(task)}
+          disabled={connectionStatus !== "connected"}
+          onInterrupt={() => {
+            onInterrupt(task.uuid);
+          }}
         />
       )}
       {content}
@@ -2075,11 +2066,10 @@ interface DraftSessionViewProps {
   serverDraftImages?: DraftImageList;
   createdByTid?: number;
   taskError?: string;
-  archived?: boolean;
-  archiving?: boolean;
-  paused?: boolean;
+  bar?: TaskBarInputs;
   onSetArchived?: () => void;
-  canKill?: boolean;
+  sendRefusal?: string;
+  settingsRefusal?: string;
   killScope?: string;
   onKill?: (scope: KillScope) => void;
 }
@@ -2108,11 +2098,10 @@ export function DraftSessionView({
   serverDraftImages,
   createdByTid,
   taskError,
-  archived,
-  archiving,
-  paused,
+  bar,
   onSetArchived,
-  canKill,
+  sendRefusal,
+  settingsRefusal,
   killScope,
   onKill,
 }: DraftSessionViewProps) {
@@ -2127,6 +2116,7 @@ export function DraftSessionView({
     draftView.metadataReady &&
     (draftView.remoteTid === null || savedTypeAllowedAgents !== undefined);
   const configurationDisabled =
+    settingsRefusal !== undefined ||
     draftView.disabled ||
     !draftView.metadataReady ||
     (draftView.kind === "resolved" && draftView.selectionLocked);
@@ -2372,11 +2362,12 @@ export function DraftSessionView({
             (error) => error !== entryWriteError && error !== agentWriteError,
           )}
           disabledReason={
-            draftView.disabled
+            settingsRefusal ??
+            (draftView.disabled
               ? "Task settings are unavailable while the draft is locked"
               : !draftView.metadataReady
                 ? "Waiting for task settings to load"
-                : undefined
+                : undefined)
           }
           overridesLocked={settings.settingsLocked || !draftView.metadataReady}
           titleLocked={settings.titleLocked}
@@ -2387,6 +2378,7 @@ export function DraftSessionView({
     }),
     [
       settingsOpen,
+      settingsRefusal,
       settings,
       settingsDefaults,
       settingsPool,
@@ -2404,6 +2396,7 @@ export function DraftSessionView({
     <>
       <SystemBanner
         tid={draftView.remoteTid ?? undefined}
+        bar={bar && { inputs: bar, pane: "draft" }}
         title={
           unresolvedProjectMessage ??
           (hasDraftTitle(title) ? title : "New task")
@@ -2420,11 +2413,7 @@ export function DraftSessionView({
         }
         agentPool={agentIsPool && !agentBound}
         agentDriver={boundPoolName ? undefined : agent?.driver}
-        archived={archived}
-        archiving={archiving}
-        paused={paused}
         onSetArchived={onSetArchived}
-        canKill={canKill}
         killScope={killScope}
         onKill={onKill}
         connectionStatus={connectionStatus}
@@ -2506,6 +2495,7 @@ export function DraftSessionView({
             }
             onSubmit={submit}
             submitDisabled={!draftView.submitReady}
+            sendRefusal={sendRefusal}
             composerResetToken={draftView.composerResetToken}
             imageStore={imageStore}
             tid={draftView.remoteTid ?? undefined}
@@ -2519,6 +2509,7 @@ export function DraftSessionView({
             imageKey={
               draftView.kind === "resolved" ? draftView.editorId : undefined
             }
+            interrupt={{ shown: false }}
             onInterrupt={() => {}}
             isProcessing={false}
             disabled={disabled}

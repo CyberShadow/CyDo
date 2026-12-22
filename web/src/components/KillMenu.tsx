@@ -7,8 +7,7 @@ import {
   useState,
 } from "preact/hooks";
 import type { KillScope } from "../generated/protocol";
-import { killSubtreePreview } from "../killPreview";
-import { useTaskIndex } from "../useTaskStore";
+import type { killSubtreePreview } from "../killPreview";
 import { useActionMenu } from "./useActionMenu";
 
 interface KillControlProps {
@@ -19,22 +18,12 @@ interface KillControlProps {
   killScope?: string;
   onKill: (scope: KillScope) => void;
   icon: ComponentChildren;
-  fallback: ComponentChildren;
+  preview: ReturnType<typeof killSubtreePreview>;
   fallbackFocusRef: RefObject<HTMLButtonElement>;
 }
 
 export function KillControl(props: KillControlProps) {
-  const snapshot = useTaskIndex("kill");
-  const preview = killSubtreePreview(props.tid, snapshot);
-  if (!props.canKill && !preview.total) return <>{props.fallback}</>;
-
-  return (
-    <KillTrigger
-      key={`${props.tid}:${props.active}`}
-      {...props}
-      preview={preview}
-    />
-  );
+  return <KillTrigger key={`${props.tid}:${props.active}`} {...props} />;
 }
 
 function KillTrigger({
@@ -46,7 +35,7 @@ function KillTrigger({
   icon,
   fallbackFocusRef,
   preview,
-}: KillControlProps & { preview: ReturnType<typeof killSubtreePreview> }) {
+}: KillControlProps) {
   const [openFor, setOpenFor] = useState<boolean | null>(null);
   const open = openFor === canKill;
   const buttonRef = useRef<HTMLButtonElement>(null);

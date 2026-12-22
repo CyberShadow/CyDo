@@ -1,4 +1,5 @@
 import { settingsTask } from "./settingsTarget";
+import { refusal, taskBarInputs } from "./taskBarSlots";
 import { historyBusy, stagesHistoryReplay } from "./taskFrames";
 import { historyRefreshing } from "./historyReplayReset";
 import { computeStatusClass } from "./taskStatus";
@@ -172,7 +173,7 @@ export function sidebarRow(task: TaskState) {
     hasPendingQuestion: task.hasPendingQuestion,
     archiving: task.archiving,
     hasOrdinaryDraft: hasOrdinaryDraft(task),
-    canManage: admits(task, "archive"),
+    canArchive: admits(task, "archive"),
   };
 }
 
@@ -226,8 +227,10 @@ export function paneIdentity(task: TaskState) {
 
 export function draftBannerMetadata(task: TaskState) {
   return {
+    ...taskBarInputs(task),
     error: task.error,
-    canManage: admits(task, "manage"),
+    sendRefusal: refusal(task, "send"),
+    settingsRefusal: refusal(task, "overrides") ?? refusal(task, "configure"),
     status: task.status,
     alive: task.alive,
     resourceKind: task.resourceKind,
@@ -240,11 +243,7 @@ export function draftBannerMetadata(task: TaskState) {
     workspace: task.workspace,
     projectPath: task.projectPath,
     serverDraftImages: task.serverDraftImages,
-    canKill: task.detailsLoaded && task.canKill,
     killScope: task.killScope,
-    archived: task.archived,
-    archiving: task.archiving,
-    paused: task.paused,
   };
 }
 
@@ -356,13 +355,6 @@ export function attentionTids(tasks: Iterable<AttentionKey>): Set<number> {
   return tids;
 }
 
-export function refusal(
-  task: TaskState,
-  action: keyof NonNullable<TaskState["actionRefusals"]>,
-): string | undefined {
-  return task.actionRefusals?.[action] ?? undefined;
-}
-
 export function admits(
   task: Pick<TaskState, "actionRefusals"> | undefined,
   action: keyof NonNullable<TaskState["actionRefusals"]>,
@@ -375,7 +367,6 @@ export function admits(
 function canCompose(task: TaskState): boolean {
   return (
     admits(task, "draft") &&
-    (!task.resourceKind || admits(task, "send")) &&
     !task.browseOnly &&
     task.status !== "importable" &&
     (task.alive ||
@@ -405,59 +396,47 @@ export function canTaskActivateSuggestion(
 
 export function sessionChrome(task: TaskState) {
   return {
+    ...taskBarInputs(task),
     canCompose: canCompose(task),
     detailsLoaded: task.detailsLoaded,
     browseOnly: task.browseOnly,
     agentBound: task.agentBound,
     firstSubmissionAccepted: task.firstSubmissionAccepted,
     agentName: task.agentName,
-    alive: task.alive,
-    archived: task.archived,
-    archiving: task.archiving,
-    canKill: task.detailsLoaded && task.canKill,
-    canConfigure: task.detailsLoaded && admits(task, "configure"),
-    canEditOverrides: admits(task, "overrides"),
-    canArchive: admits(task, "archive"),
-    canManage: admits(task, "manage"),
-    canResume: admits(task, "resume"),
-    canStop: admits(task, "stop"),
-    canRequestMcp: admits(task, "mcp_status"),
-    canReconnectMcp: admits(task, "mcp_reconnect"),
-    canToggleMcp: admits(task, "mcp_toggle"),
-    virtualStop:
-      task.resourceKind === "copilot_subagent" && admits(task, "stop"),
+    configureRefusal: refusal(task, "configure"),
+    overridesRefusal: refusal(task, "overrides"),
+    manageRefusal: refusal(task, "manage"),
+    mcpStatusRefusal: refusal(task, "mcp_status"),
+    mcpReconnectRefusal: refusal(task, "mcp_reconnect"),
+    mcpToggleRefusal: refusal(task, "mcp_toggle"),
     hasConditionWait: task.conditionWait !== undefined,
     hasStatusFile: task.statusFile != null,
     createdAt: task.createdAt,
     driver: task.configuredDriver,
-    endRequested: task.endRequested,
-    ending: task.ending,
     entryPoint: task.entryPoint,
     historyLoaded: task.historyLoaded,
     historyBusy: historyBusy(task),
     historyReceived: task.historyReceived,
     historyTotal: task.historyTotal,
-    isProcessing: task.isProcessing,
     killScope: task.killScope,
-    paused: task.paused,
-    pauseUnavailable: refusal(task, "pause"),
     lastActive: task.lastActive,
     overrides: task.overrides,
     liveModel: task.liveModel,
     projectPath: task.projectPath,
     effectiveCwd: task.effectiveCwd,
-    resumable: task.resumable,
     sessionInfo: task.sessionInfo,
     model: task.model,
     diskCleanup: task.diskCleanup,
     diskUsage: task.diskUsage,
     diskUsageEligible: task.firstSubmissionAccepted && !task.resourceKind,
     canRequestCleanup: admits(task, "disk_cleanup"),
+    diskCleanupRefusal: refusal(task, "disk_cleanup"),
     mcpStatus: task.mcpStatus,
     mcpRowWrites: task.mcpRowWrites,
     agent_session_id: task.agent_session_id,
     livePermissionMode: task.livePermissionMode,
     status: task.status,
+    resourceKind: task.resourceKind,
     taskType: task.taskType,
     tid: task.tid,
     title: task.title,
@@ -515,14 +494,14 @@ export function transcriptFrame(task: TaskState) {
     status: task.status,
     historyBusy: historyBusy(task),
     historyRefreshing: refreshing,
-    supportsToolCallBackgrounding:
-      !refreshing && admits(task, "background_tool_call"),
-    canFork: !refreshing && admits(task, "fork"),
-    canUndo: !refreshing && admits(task, "undo"),
-    canEditMessage: !refreshing && admits(task, "edit_message"),
-    canEditRawEvent: !refreshing && admits(task, "edit_raw_event"),
-    canSendNow: !refreshing && admits(task, "send_now"),
-    canUnsend: !refreshing && admits(task, "unsend"),
+    backgroundRefusal: refusal(task, "background_tool_call"),
+    forkRefusal: refusal(task, "fork"),
+    undoRefusal: refusal(task, "undo"),
+    fileRevertRefusal: refusal(task, "file_revert"),
+    editMessageRefusal: refusal(task, "edit_message"),
+    editRawEventRefusal: refusal(task, "edit_raw_event"),
+    unsendRefusal: refusal(task, "unsend"),
+    sendNowRefusal: refusal(task, "send_now"),
     approveRetryRefusal: refusal(task, "approve_retry"),
     browseOnlyApproveRetry:
       task.browseOnly &&
@@ -546,12 +525,14 @@ export function composer(task: TaskState) {
     imageInputUnavailable: task.imageInputUnavailable,
     detailsLoaded: task.detailsLoaded,
     actionRefusals: task.actionRefusals,
+    sendRefusal: refusal(task, "send"),
     suggestionSendAllowed:
       task.publishedReplay?.suggestionSendAllowed ??
       canTaskActivateSuggestion(task),
-    canInterrupt: admits(task, "interrupt"),
+    hasActionRefusals: task.actionRefusals !== undefined,
+    interruptRefusal: refusal(task, "interrupt"),
     canManage: admits(task, "manage"),
-    canPromote: admits(task, "promote"),
+    promoteRefusal: refusal(task, "promote"),
     resourceKind: task.resourceKind,
     parentTid: task.parentTid,
     alive: task.alive,

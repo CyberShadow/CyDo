@@ -61,10 +61,16 @@ async function reload(client: HarnessClient, tid: number, alias: string) {
     .find(
       (frame) =>
         "type" in frame &&
-        (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
+        (frame.type === "task_updated" ||
+          frame.type === "task_catalog_updated") &&
         frame.task.tid === tid,
     );
-  assert.ok(update && "type" in update && (update.type === "task_updated" || update.type === "task_catalog_updated"));
+  assert.ok(
+    update &&
+      "type" in update &&
+      (update.type === "task_updated" ||
+        update.type === "task_catalog_updated"),
+  );
   assert.ok(update.task.action_refusals);
   return update.task.action_refusals;
 }

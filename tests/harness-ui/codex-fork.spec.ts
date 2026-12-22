@@ -14,6 +14,7 @@ import {
 import { basename, dirname, join, relative } from "path";
 import { writeTestConfig } from "../lib/config";
 import {
+  waitForTaskAlive,
   test,
   expect,
   enterSession,
@@ -75,9 +76,7 @@ async function resumeIfNeeded(page: Parameters<typeof sendMessage>[0]) {
  */
 async function endActiveSession(page: Page) {
   await page.locator("[style*='display: contents'] .btn-banner-end").click();
-  await expect(
-    page.locator("[style*='display: contents'] .btn-banner-archive"),
-  ).toBeVisible();
+  await waitForTaskAlive(page, false);
 }
 
 function activeAssistantText(
@@ -310,7 +309,7 @@ test(
     const offlineResponse = "FORK_OFFLINE_USER_RESPONSE";
     const offlineTail = "FORK_OFFLINE_LAST_TURN";
     await sendMessage(page, `Reply exactly with ${turnOne}`);
-    const offlineParentTid = await waitForNewTid(page, userBefore);
+    const offlineParentTid = Number(await waitForNewTid(page, userBefore));
     await expect(activeAssistantText(page, turnOne)).toBeVisible({
       timeout: responseTimeout(agentType),
     });
@@ -328,7 +327,7 @@ test(
     await waitForSuccessfulTurns(offlineParentTid, 3);
     await killSession(page, agentType);
     const offlineSetupHistoryEnd = nextFrame((frame) =>
-      isHistoryEnd(frame, Number(offlineParentTid)),
+      isHistoryEnd(frame, offlineParentTid),
     );
     await page.reload();
     await offlineSetupHistoryEnd;
@@ -338,7 +337,7 @@ test(
     });
     const offlineParentHistory = await activePersistedMessages(page);
     const offlineTids = await snapshotTids(page);
-    const offlineHistoryPath = historyPathForTask(Number(offlineParentTid));
+    const offlineHistoryPath = historyPathForTask(offlineParentTid);
     const offlineRollout = readHistoryFile(offlineHistoryPath);
 
     await forkFromMessage(page, ".user-message", offlineUser);
@@ -346,7 +345,7 @@ test(
     await expect(page).toHaveURL(new RegExp(`/task/${offlineForkTid}$`));
     await expect.poll(() => taskCreatedEvents).toContainEqual({
       tid: Number(offlineForkTid),
-      parent_tid: Number(offlineParentTid),
+      parent_tid: offlineParentTid,
       relation_type: "fork",
     });
     await expect(activeAssistantText(page, turnOne)).toBeVisible({
@@ -365,7 +364,7 @@ test(
     );
 
     await openTaskByTid(page, offlineParentTid);
-    await expect(page.locator(".btn-banner-archive:visible")).toBeVisible();
+    await waitForTaskAlive(page, false, offlineParentTid);
     await expect(activeAssistantText(page, offlineTail)).toBeVisible();
     expect(await activePersistedMessages(page)).toEqual(offlineParentHistory);
     // The dead-source fork resumes the parent, which records its settings.
@@ -380,7 +379,7 @@ test(
       payload: { type: "thread_settings_applied" },
     });
     const offlineFinalHistoryEnd = nextFrame((frame) =>
-      isHistoryEnd(frame, Number(offlineParentTid)),
+      isHistoryEnd(frame, offlineParentTid),
     );
     await page.reload();
     await offlineFinalHistoryEnd;
@@ -441,7 +440,7 @@ test(
     const bootstrap = messageWrapper(page, ".user-message", earlierPrompt);
     await bootstrap.hover();
     await expect(bootstrap.locator(".fork-btn")).toHaveCount(0);
-    await expect(page.locator(".btn-banner-end:visible")).toBeVisible();
+    await waitForTaskAlive(page, true);
     const parentHistory = await activePersistedMessages(page);
 
     const tidsBeforeFork = await snapshotTids(page);
@@ -489,7 +488,7 @@ test(
     await expect(activeAssistantText(page, laterReply)).toBeVisible({
       timeout,
     });
-    await expect(page.locator(".btn-banner-end:visible")).toBeVisible();
+    await waitForTaskAlive(page, true);
     await expect(input).toHaveValue("");
     expect(await activePersistedMessages(page)).toEqual(parentHistory);
   },
@@ -867,7 +866,7 @@ function readFileOrEmpty(path: string): string {
 
 async function openTaskByTid(
   page: Page,
-  tid: string,
+  tid: number | string,
   timeoutMs = 540_000,
 ): Promise<void> {
   const row = page.locator(`.sidebar-item[data-tid="${tid}"]`);

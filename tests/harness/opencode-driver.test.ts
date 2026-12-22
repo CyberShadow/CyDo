@@ -1,3 +1,4 @@
+import { admits } from "../../web/src/taskProjections";
 import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -494,7 +495,7 @@ harnessTest(
     client.resumeTask(owner);
     await client.waitFor(
       "child attaches to the reopened owner",
-      () => client.tasks.get(tid)?.actionRefusals?.send === null,
+      () => admits(client.tasks.get(tid), "send"),
     );
     const read = client.reloadHistory(tid);
     // Observe both outcomes immediately, including rejection before End settles.

@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import {
+  waitForTaskAlive,
   test,
   expect,
   enterSession,
@@ -44,7 +45,7 @@ test(
     await expect(
       page.locator(".user-message:not(.pending)", { hasText: "stall session" }),
     ).toBeVisible();
-    await expect(page.locator(".btn-banner-stop")).toBeVisible();
+    await waitForTaskAlive(page, true);
 
     // Hover over the second user message to reveal the undo button.
     const secondUserMsg = page
@@ -167,10 +168,36 @@ test(
 async function confirmUndoTwice(page: Page, state: "busy" | "stopped") {
   let tid: number;
   const otherPage = await page.context().newPage();
-  const replies: { tab: number; type: string; message?: string }[] = [];
+  const replies: {
+    tab: number;
+    type: string;
+    message?: string;
+    publishedRefusal?: string | null;
+  }[] = [];
+  const publishedRefusals = new Map<number, string | null>();
   const backups: number[] = [];
   const tabs = [page, otherPage];
+  const confirmations: (() => void)[] = [];
   for (const [tab, view] of tabs.entries()) {
+    await view.routeWebSocket(
+      (url) => url.pathname === "/_/ws",
+      (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((payload) => {
+          const frame = JSON.parse(payload.toString());
+          if (frame.type === "undo_task" && frame.tid === tid && !frame.dry_run) {
+            // In-flight admission hides the other tab's Undo menu. Let both
+            // browsers send their confirmations before either reaches CyDo.
+            confirmations.push(() => server.send(payload));
+            if (confirmations.length === tabs.length) {
+              for (const send of confirmations.splice(0)) send();
+            }
+          } else {
+            server.send(payload);
+          }
+        });
+      },
+    );
     view.on("websocket", (ws) => {
       ws.on("framereceived", ({ payload }) => {
         const frame = JSON.parse(payload.toString());
@@ -178,7 +205,15 @@ async function confirmUndoTwice(page: Page, state: "busy" | "stopped") {
           frame.tid === tid &&
           (frame.type === "error" || frame.type === "undo_result")
         ) {
-          replies.push({ tab, type: frame.type, message: frame.message });
+          replies.push({
+            tab,
+            type: frame.type,
+            message: frame.message,
+            publishedRefusal: publishedRefusals.get(tab),
+          });
+        }
+        if ((frame.type === "task_updated" || frame.type === "task_catalog_updated") && frame.task.tid === tid) {
+          publishedRefusals.set(tab, frame.task.action_refusals?.undo ?? null);
         }
         if (
           tab === 1 &&
@@ -202,7 +237,7 @@ async function confirmUndoTwice(page: Page, state: "busy" | "stopped") {
   await expect(
     page.locator(".user-message:not(.pending)", { hasText: "stall session" }),
   ).toBeVisible();
-  await expect(page.locator(".btn-banner-stop")).toBeVisible();
+  await waitForTaskAlive(page, true);
   if (state === "stopped") await killSession(page, "codex");
 
   await otherPage.goto(page.url());
@@ -228,10 +263,15 @@ async function confirmUndoTwice(page: Page, state: "busy" | "stopped") {
     .toEqual(["error", "undo_result"]);
 
   const [refused, completed] = replies;
-  expect(refused.message).toContain("Fork or undo is in progress");
+  // The competing request can arrive before or after the native backup starts.
+  expect([
+    "Fork or undo is in progress",
+    "Native undo is already in progress",
+  ]).toContain(refused.message);
+  expect(refused.message).toBe(refused.publishedRefusal);
   expect(refused.tab).not.toBe(completed.tab);
   await expect(tabs[refused.tab].locator(".command-error-dialog")).toContainText(
-    "Fork or undo is in progress",
+    refused.message!,
   );
   const successfulView = tabs[completed.tab];
   await expect(assistantText(successfulView, "remove-by-undo")).toHaveCount(0);

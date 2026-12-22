@@ -7,6 +7,7 @@ import type {
   TaskMessage,
 } from "../../web/src/protocol";
 import {
+  waitForTaskAlive,
   currentTaskTid,
   enterSession,
   expect,
@@ -50,11 +51,7 @@ async function expectNormalExit(
   taskEvents: () => AgnosticEvent[],
   timeout: number,
 ) {
-  await expect(
-    page.getByRole("button", { name: "Archive", exact: true }),
-  ).toBeVisible({
-    timeout,
-  });
+  await waitForTaskAlive(page, false);
   await expect
     .poll(() => taskEvents().some((event) => event.type === "process/exit"), {
       timeout,

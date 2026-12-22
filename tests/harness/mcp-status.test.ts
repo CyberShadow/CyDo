@@ -40,10 +40,7 @@ type Registration =
   | { command: string; args: string[] }
   | { type: "http"; url: string };
 
-function configure(
-  agentType: AgentType,
-  servers: Record<string, Registration>,
-) {
+function configure(agentType: AgentType, servers: Record<string, Registration>) {
   if (agentType === "codex") {
     const sections = Object.entries(servers).map(([name, registration]) =>
       [
@@ -208,9 +205,7 @@ harnessTest(
         ) &&
         current.servers.some(
           (server) =>
-            server.name === failing &&
-            server.state === "failed" &&
-            server.error,
+            server.name === failing && server.state === "failed" && server.error,
         ) &&
         current.servers.some(
           (server) =>
@@ -287,21 +282,18 @@ harnessTest(
       }
 
       // Claude's OAuth discovery can still be pending at turn start.
-      const server = await client.waitFor(
-        "MCP authentication discovery",
-        async () => {
-          assert.equal(
-            await write(client, tid, { type: "request_mcp_status" }),
-            undefined,
+      const server = await client.waitFor("MCP authentication discovery", async () => {
+        assert.equal(
+          await write(client, tid, { type: "request_mcp_status" }),
+          undefined,
+        );
+        return client.tasks
+          .get(tid)
+          ?.mcpStatus?.servers.find(
+            (server) =>
+              server.name === "mcpauth" && server.state === "needs_auth",
           );
-          return client.tasks
-            .get(tid)
-            ?.mcpStatus?.servers.find(
-              (server) =>
-                server.name === "mcpauth" && server.state === "needs_auth",
-            );
-        },
-      );
+      });
       assert.equal(server.native_status, "needs-auth");
     } finally {
       fixture.kill();
@@ -606,10 +598,34 @@ harnessTest(
       .at(-1);
     assert.ok(lastLiveFrame);
     assert.deepEqual(after, { ...lastLiveFrame.snapshot, live: false });
+    const refusals = await client.waitFor(
+      "MCP actions are refused after End",
+      () => {
+        const current = client.tasks.get(tid)?.actionRefusals;
+        if (current?.mcp_status && current.mcp_reconnect && current.mcp_toggle)
+          return {
+            refresh: current.mcp_status,
+            reconnect: current.mcp_reconnect,
+            toggle: current.mcp_toggle,
+          };
+      },
+    );
     const panel = mcpPanel(await taskView(client, tid, { openInfo: true }));
     await expect(panel.getByText(/^Not live · last checked/)).toHaveCount(1);
-    await expect(panel.locator("button")).toHaveCount(0);
-    assert.ok(await write(client, tid, { type: "request_mcp_status" }));
+    const refresh = panel.locator("button").filter({ hasText: /^Refresh$/ });
+    await expect(refresh).toBeDisabled();
+    await expect(refresh).toHaveAttribute("title", refusals.refresh);
+    const row = panel.locator("li").filter({ hasText: healthy });
+    const reconnect = row.locator("button").filter({ hasText: /^Reconnect$/ });
+    const toggle = row.locator("button").filter({ hasText: /^Disable$/ });
+    await expect(reconnect).toBeDisabled();
+    await expect(reconnect).toHaveAttribute("title", refusals.reconnect);
+    await expect(toggle).toBeDisabled();
+    await expect(toggle).toHaveAttribute("title", refusals.toggle);
+    assert.equal(
+      await write(client, tid, { type: "request_mcp_status" }),
+      refusals.refresh,
+    );
 
     if (agentType === "codex") {
       client.resumeTask(tid);

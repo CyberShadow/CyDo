@@ -1,7 +1,11 @@
-import type { TaskCreatedMessage, TaskCatalogRow } from "../../web/src/protocol";
+import type {
+  TaskCreatedMessage,
+  TaskCatalogRow,
+} from "../../web/src/protocol";
 import { existsSync } from "fs";
 import { taskDirPath } from "../lib/backend";
 import {
+  waitForTaskAlive,
   test,
   expect,
   enterSession,
@@ -11,14 +15,18 @@ import {
   killTask,
 } from "./fixtures";
 
-test("cannot archive parent with alive descendant", async ({
-  page,
-}) => {
-
-  const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid" | "relation_type">> = [];
-  const taskUpdatedEvents: Array<Pick<TaskCatalogRow, "tid" | "alive" | "archived">> = [];
+test("cannot archive parent with alive descendant", async ({ page }) => {
+  const taskCreatedEvents: Array<
+    Pick<TaskCreatedMessage, "tid" | "relation_type">
+  > = [];
+  const taskUpdatedEvents: TaskCatalogRow[] = [];
+  const archiveRequests: number[] = [];
 
   page.on("websocket", (ws) => {
+    ws.on("framesent", (event) => {
+      const data = JSON.parse(event.payload.toString());
+      if (data.type === "set_archived") archiveRequests.push(data.tid);
+    });
     ws.on("framereceived", (event) => {
       try {
         const data = JSON.parse(event.payload.toString());
@@ -27,12 +35,11 @@ test("cannot archive parent with alive descendant", async ({
             tid: data.tid,
             relation_type: data.relation_type,
           });
-        } else if ((data.type === "task_updated" || data.type === "task_catalog_updated")) {
-          taskUpdatedEvents.push({
-            tid: data.task.tid,
-            alive: data.task.alive ?? false,
-            archived: data.task.archived ?? false,
-          });
+        } else if (
+          data.type === "task_updated" ||
+          data.type === "task_catalog_updated"
+        ) {
+          taskUpdatedEvents.push(data.task);
         }
       } catch {
         /* ignore non-JSON frames */
@@ -75,37 +82,31 @@ test("cannot archive parent with alive descendant", async ({
     ).toBeVisible();
   }).toPass();
 
-  // 5. Attempt to archive via keyboard shortcut while the subtree is alive.
-  //    Ctrl+Shift+A calls setArchived regardless of the task's own alive state,
-  //    so this exercises the subtree check in handleSetArchivedMsg.
+  const latestParentUpdate = () =>
+    taskUpdatedEvents.findLast((event) => event.tid === convTid);
+  await expect
+    .poll(() => latestParentUpdate()?.action_refusals?.archive)
+    .toMatch(/^Cannot archive: task \d+ is still running$/);
   await page.keyboard.press("Control+Shift+A");
-  const dialog = page.locator(".command-error-dialog");
-  await expect(dialog).toContainText(/Cannot archive/i);
-  await dialog.getByRole("button", { name: "Dismiss" }).click();
-  await expect(dialog).not.toBeVisible();
+  expect(archiveRequests).not.toContain(convTid);
+  expect(latestParentUpdate()?.archived ?? false).toBe(false);
 
-  // 6. Verify the parent was NOT archived (most recent task_updated for convTid
-  //    should not have archived=true).
-  const convEvents = taskUpdatedEvents.filter((e) => e.tid === convTid);
-  const lastConvEvent = convEvents[convEvents.length - 1];
-  if (lastConvEvent) {
-    expect(lastConvEvent.archived).toBe(false);
-  }
   await page.locator(`.sidebar-item[data-tid="${spikeTid}"]`).click();
   await expect(page).toHaveURL(new RegExp(`/task/${spikeTid}$`));
   const spikePane = taskPane(page, spikeTid);
   await killTask(spikePane);
   await expect(page).toHaveURL(new RegExp(`/task/${convTid}$`));
   await page.locator(`.sidebar-item[data-tid="${spikeTid}"]`).click();
-  await expect(spikePane.locator(".btn-banner-archive")).toBeVisible();
+  await waitForTaskAlive(page, false, spikeTid);
 });
 
 test("archiving parent task archives spike's worktree", async ({
   page,
   agentType,
 }) => {
-
-  const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid" | "relation_type">> = [];
+  const taskCreatedEvents: Array<
+    Pick<TaskCreatedMessage, "tid" | "relation_type">
+  > = [];
   const taskUpdatedEvents: Array<Pick<TaskCatalogRow, "tid" | "alive">> = [];
 
   page.on("websocket", (ws) => {
@@ -117,7 +118,10 @@ test("archiving parent task archives spike's worktree", async ({
             tid: data.tid,
             relation_type: data.relation_type,
           });
-        } else if ((data.type === "task_updated" || data.type === "task_catalog_updated")) {
+        } else if (
+          data.type === "task_updated" ||
+          data.type === "task_catalog_updated"
+        ) {
           taskUpdatedEvents.push({
             tid: data.task.tid,
             alive: data.task.alive ?? false,
@@ -174,19 +178,10 @@ test("archiving parent task archives spike's worktree", async ({
     ).toBeVisible();
   }).toPass();
 
-  // 7. Stop if still alive, then wait for Archive button.
-  const stop = page.locator(".btn-banner-stop:visible");
-  const archive = page.locator(".btn-banner-archive:visible");
-  await stop.or(archive).evaluate((button: HTMLButtonElement) => {
-    if (button.matches(".btn-banner-stop")) button.click();
-  });
-  const killItem = page.getByRole("menuitem", { name: "Kill task", exact: true });
-  await killItem.or(archive).evaluate((button: HTMLButtonElement) => {
-    if (button.getAttribute("role") === "menuitem") button.click();
-  });
-  await expect(archive).toHaveAttribute("aria-label", "Archive",
-    { timeout: responseTimeout(agentType) },
-  );
+  // 7. Stop the parent if it is still alive.
+  if (taskUpdatedEvents.findLast((event) => event.tid === convTid)?.alive)
+    await killTask(taskPane(page, convTid));
+  await waitForTaskAlive(page, false, convTid);
 
   // Verify spike's worktree exists before archiving parent.
   const wtDir = `${taskDirPath(spikeTid)}/worktree`;

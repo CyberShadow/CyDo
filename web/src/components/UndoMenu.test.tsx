@@ -36,6 +36,7 @@ const filePreview = {
 function renderMenu(
   pending: Parameters<typeof UndoMenu>[0]["pending"],
   needed = 60,
+  fileRevertRefusal?: string,
 ) {
   const geometry = { listBottom: 300, rowTop: 200, rowBottom: 222 };
   const scrollIntoView = vi.fn();
@@ -96,6 +97,7 @@ function renderMenu(
             pending={pending}
             buttonRef={buttonRef}
             onSelect={onSelect}
+            fileRevertRefusal={fileRevertRefusal}
             onDismiss={onDismiss}
             onRefresh={onRefresh}
           />
@@ -348,6 +350,22 @@ describe("UndoMenu", () => {
 
     expect(items).toHaveLength(3);
     expect(menu.querySelector(".undo-menu-files")).toBeNull();
+  });
+
+  it("applies a file revert refusal to both choices that restore files", () => {
+    const reason = "This agent does not support reverting files";
+    const { items, onSelect } = renderMenu(filePreview, 60, reason);
+    expect(items).toHaveLength(3);
+    const [conversation, combined, filesOnly] = items;
+    for (const item of [combined!, filesOnly!]) {
+      expect(item.disabled).toBe(true);
+      expect(item.title).toBe(reason);
+      item.click();
+    }
+    expect(conversation!.disabled).toBe(false);
+    expect(conversation!.title).toBe("");
+    conversation!.click();
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(true, false);
   });
 
   it("requires conversation undo when the agent couples file and conversation revert", () => {

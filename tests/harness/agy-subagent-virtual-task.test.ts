@@ -1,3 +1,4 @@
+import { admits } from "../../web/src/taskProjections";
 import assert from "node:assert/strict";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
@@ -160,7 +161,7 @@ harnessTest(
     const childTid = await subagentTid(client, ownerTid);
     await client.waitFor("child running and interruptible", () => {
       const task = client.tasks.get(childTid);
-      return task?.isProcessing && task.actionRefusals?.interrupt === null;
+      return task?.isProcessing && admits(task, "interrupt");
     });
     await expectCommandResult(client, childTid, output);
     assert.equal(client.tasks.get(childTid)?.isProcessing, true);
@@ -168,7 +169,7 @@ harnessTest(
     await client.reloadHistory(childTid);
     await expectCommandResult(client, childTid, output);
     assert.equal(client.tasks.get(childTid)?.isProcessing, true);
-    assert.equal(client.tasks.get(childTid)?.actionRefusals?.interrupt, null);
+    assert(admits(client.tasks.get(childTid), "interrupt"));
 
     client.interrupt(childTid);
     await client.waitForTurnIdle(

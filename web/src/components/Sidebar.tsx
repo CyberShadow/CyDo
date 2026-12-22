@@ -88,14 +88,6 @@ const COL_WIDTH = 20;
 const LINE_X = 8;
 const JUNCTION_Y = ROW_HEIGHT / 2;
 
-export function shouldHandleSidebarAltArchive(
-  altKey: boolean,
-  hasArchiveHandler: boolean,
-  archiving: boolean,
-): boolean {
-  return altKey && hasArchiveHandler && !archiving;
-}
-
 function TreeGuide({ hasLine }: { hasLine: boolean }) {
   return (
     <svg
@@ -323,14 +315,12 @@ const SidebarItem = memo(function SidebarItem({
       onClick={(e: MouseEvent) => {
         if (
           selectId === undefined &&
-          shouldHandleSidebarAltArchive(
-            e.altKey,
-            !!onArchive && !!row?.canManage,
-            archiving,
-          )
+          e.altKey &&
+          onArchive &&
+          row?.canArchive
         ) {
           e.preventDefault();
-          onArchive?.(parseInt(id, 10));
+          onArchive(parseInt(id, 10));
           return;
         }
         if (!isPlainLeftClick(e)) return;

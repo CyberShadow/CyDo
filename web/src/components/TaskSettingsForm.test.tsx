@@ -4,6 +4,7 @@ import { act } from "preact/test-utils";
 import { expect, it, vi } from "vitest";
 import type { ComponentProps } from "preact";
 import { ownedRoots } from "../test-support/preactAct";
+import { structure } from "../test-support/structure";
 import { TaskSettingsForm } from "./TaskSettingsForm";
 
 const roots = ownedRoots();
@@ -430,7 +431,6 @@ it.each([
   ["the gate is enabled", { defaults: taskDefaults(true) }],
   ["overrides are locked", { overridesLocked: true }],
   ["the existing task is live", { mode: "existing", alive: true }],
-  ["the form is disabled", { disabledReason: "Task settings are unavailable" }],
   [
     "a privileged override was refused",
     {
@@ -444,6 +444,73 @@ it.each([
     root.querySelector(".task-settings-prompt")?.textContent,
   ).not.toContain(templateEditingSetting);
 });
+
+it.each(
+  [
+    { gate: false, editor: false },
+    { gate: true, editor: false },
+    { gate: true, editor: true },
+  ].flatMap((selection) =>
+    [false, true].map((customModel) => ({ ...selection, customModel })),
+  ),
+)(
+  "preserves disabled settings structure with gate=$gate, editor=$editor, custom model=$customModel",
+  async ({ gate, editor, customModel }) => {
+    const props = {
+      mode: "existing",
+      alive: false,
+      defaults: gate ? taskDefaults(true) : defaults,
+    } as const;
+    const { root, render, button, select } = mount(props);
+    if (customModel) {
+      await act(() => {
+        const model = select("Model");
+        model.value = "custom";
+        model.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    }
+    if (editor)
+      await act(() => {
+        button("Edit template")!.click();
+      });
+    const fieldset = () => root.querySelector("fieldset")!;
+    const template = () =>
+      root.querySelector<HTMLTextAreaElement>(
+        'textarea[aria-label="Prompt template"]',
+      );
+    const pressed = () => button("Edit template")?.getAttribute("aria-pressed");
+    const expectedPressed = gate ? String(editor) : undefined;
+
+    expect(pressed()).toBe(expectedPressed);
+    expect(Boolean(template())).toBe(editor);
+    expect(Boolean(root.querySelector('[aria-label="Custom model"]'))).toBe(
+      customModel,
+    );
+    const enabledStructure = structure(fieldset());
+
+    render({ ...props, disabledReason: "Task is paused" });
+    expect(fieldset()).toMatchObject({
+      disabled: true,
+      title: "Task is paused",
+    });
+    expect(structure(fieldset())).toEqual(enabledStructure);
+    expect(pressed()).toBe(expectedPressed);
+    if (editor) expect(template()).toMatchObject({ disabled: true });
+    if (!gate) {
+      expect(
+        [...root.querySelectorAll(templateEditingNote)].map(
+          (note) => note.textContent,
+        ),
+      ).toContain(`Editing templates requires ${templateEditingSetting}.`);
+    }
+
+    render(props);
+    expect(fieldset().disabled).toBe(false);
+    expect(structure(fieldset())).toEqual(enabledStructure);
+    expect(pressed()).toBe(expectedPressed);
+    if (editor) expect(template()).toMatchObject({ disabled: false });
+  },
+);
 
 it("keeps preview and resets a stored template while editing is gated", async () => {
   const { button, root, onOverridesChange } = mount({

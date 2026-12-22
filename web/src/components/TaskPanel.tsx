@@ -74,6 +74,7 @@ interface Props {
   diskUsage?: TaskState["diskUsage"];
   diskCleanup?: TaskState["diskCleanup"];
   canRequestCleanup?: boolean;
+  diskCleanupRefusal?: string;
   onRequestCleanup?: () => void;
   mcpStatus?: McpStatusSnapshot | null;
   mcpControls?: McpControls;
@@ -115,6 +116,7 @@ export function TaskPanel({
   diskUsage,
   diskCleanup,
   canRequestCleanup,
+  diskCleanupRefusal,
   onRequestCleanup,
   mcpStatus,
   mcpControls,
@@ -132,7 +134,11 @@ export function TaskPanel({
   onClose,
 }: Props) {
   const initMcp = sessionInfo?.mcp_servers;
-  const showMcp = !!(mcpStatus || initMcp?.length || mcpControls?.canRefresh);
+  const showMcp = !!(
+    mcpStatus ||
+    initMcp?.length ||
+    (mcpControls && mcpControls.refreshRefusal === undefined)
+  );
   const overlayRef = useOverlay();
   const titleInputId = useId();
   const compactStripId = useId();
@@ -386,13 +392,7 @@ export function TaskPanel({
                           type="button"
                           class="task-panel-compact-button"
                           disabled={!canRequestCleanup || diskCleanup?.pending}
-                          title={
-                            canRequestCleanup
-                              ? undefined
-                              : paused
-                                ? "Task is paused"
-                                : "Available when the task can accept a cleanup turn"
-                          }
+                          title={diskCleanupRefusal}
                           onClick={onRequestCleanup}
                         >
                           {diskCleanup?.pending

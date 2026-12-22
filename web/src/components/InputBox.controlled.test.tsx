@@ -157,6 +157,7 @@ describe("controlled InputBox", () => {
             submits.push(images);
           }}
           composerResetToken={composerResetToken}
+          interrupt={{ shown: false }}
           onInterrupt={() => {}}
           isProcessing={false}
           disabled={false}
@@ -590,6 +591,68 @@ describe("controlled InputBox", () => {
     }
   });
 
+  it.each(["ordinary", "controlled"] as const)(
+    "keeps a refused Interrupt visible in the %s composer",
+    async (mode) => {
+      const onInterrupt = vi.fn();
+      const reason = "This task cannot be interrupted";
+      const props = {
+        isProcessing: true,
+        interrupt: { shown: true, enabled: false, reason } as const,
+        onInterrupt,
+      };
+      if (mode === "controlled") mount("Draft", 0, props);
+      else
+        await act(() => {
+          render(
+            <InputBox
+              {...props}
+              heicConversion={{ available: false }}
+              getHeicConversion={() => ({ available: false })}
+              onSend={vi.fn()}
+              disabled={false}
+              sessionId="ordinary"
+              tid={42}
+              ordinaryDraftStore={createOrdinaryDraftStore()}
+              draftImageUploads={createDraftImageUploads(vi.fn())}
+              onSaveDraft={vi.fn()}
+            />,
+            container,
+          );
+        });
+      const button = container.querySelector<HTMLButtonElement>(".btn-stop");
+      expect(button).toMatchObject({ disabled: true, title: reason });
+      await act(() => {
+        button!.click();
+      });
+      expect(onInterrupt).not.toHaveBeenCalled();
+    },
+  );
+
+  it("blocks both Send and Enter when Send is refused", async () => {
+    const reason = "Task is paused";
+    const pressEnter = () =>
+      updateInput(() => {
+        textarea().dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Enter",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+
+    mount("Draft", 0, { submitDisabled: true, sendRefusal: reason });
+    expect(send()).toMatchObject({ disabled: true, title: reason });
+    await pressEnter();
+    expect(submits).toHaveLength(0);
+
+    mount("Draft");
+    expect(send().disabled).toBe(false);
+    await pressEnter();
+    expect(submits).toEqual([[]]);
+  });
+
   it("sends an ordinary image-only message without saving draft text", async () => {
     const imageReader = mockImageReader();
     const onSend = vi.fn();
@@ -609,6 +672,7 @@ describe("controlled InputBox", () => {
           heicConversion={{ available: false }}
           getHeicConversion={() => ({ available: false })}
           onSend={onSend}
+          interrupt={{ shown: false }}
           onInterrupt={() => {}}
           isProcessing={false}
           disabled={false}

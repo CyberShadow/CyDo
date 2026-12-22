@@ -1,3 +1,4 @@
+import type { interruptControl } from "../taskBarSlots";
 import { hasNonblankText, trimEndD } from "../composerModel";
 import { SuggestionChipContext } from "./SuggestionChip";
 import closeIcon from "../icons/close-14.svg?raw";
@@ -39,7 +40,9 @@ interface CommonProps {
   imageInputUnavailable?: string;
   heicConversion: HeicConversionStatus;
   getHeicConversion: () => HeicConversionStatus;
-  onInterrupt?: () => void;
+  onInterrupt: () => void;
+  interrupt: ReturnType<typeof interruptControl>;
+  sendRefusal?: string;
   isProcessing: boolean;
   ending?: boolean;
   disabled: boolean;
@@ -581,6 +584,8 @@ function OrdinaryInputBox({
   suggestionSendAllowed = false,
   canActivateSuggestion,
   onInterrupt,
+  interrupt,
+  sendRefusal,
   isProcessing,
   ending,
   disabled,
@@ -930,14 +935,21 @@ function OrdinaryInputBox({
         heicAvailable={heicConversion.available}
         onFiles={addFiles}
       />
-      {isProcessing && onInterrupt && (
-        <button key="stop" class="btn btn-stop" onClick={onInterrupt}>
+      {interrupt.shown && (
+        <button
+          key="stop"
+          class="btn btn-stop"
+          onClick={onInterrupt}
+          disabled={disabled || !interrupt.enabled}
+          title={interrupt.reason}
+        >
           Interrupt
         </button>
       )}
       <button
         key="send"
         class="btn btn-send"
+        title={sendRefusal}
         onMouseDown={(event) => {
           event.preventDefault();
         }}
@@ -954,6 +966,8 @@ function OrdinaryInputBox({
 
 function ControlledInputBox({
   onInterrupt,
+  interrupt,
+  sendRefusal,
   isProcessing,
   ending,
   disabled,
@@ -1176,14 +1190,21 @@ function ControlledInputBox({
         heicAvailable={heicConversion.available}
         onFiles={addFiles}
       />
-      {isProcessing && onInterrupt && (
-        <button key="stop" class="btn btn-stop" onClick={onInterrupt}>
+      {interrupt.shown && (
+        <button
+          key="stop"
+          class="btn btn-stop"
+          onClick={onInterrupt}
+          disabled={disabled || !interrupt.enabled}
+          title={interrupt.reason}
+        >
           Interrupt
         </button>
       )}
       <button
         key="send"
         class="btn btn-send"
+        title={sendRefusal}
         onMouseDown={(event) => {
           event.preventDefault();
         }}

@@ -1,3 +1,4 @@
+import { admits } from "../../web/src/taskProjections";
 import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -659,7 +660,7 @@ harnessTest(
     client.resumeTask(owner);
     await client.waitFor(
       "rediscovered child accepts direct input",
-      () => client.tasks.get(tid)?.actionRefusals?.send === null,
+      () => admits(client.tasks.get(tid), "send"),
     );
     const followUp = "child reply after restart";
     const followUpPrompt = `reply with "${followUp}"`;
@@ -798,7 +799,7 @@ harnessTest(
       ).toBeVisible();
       await client.waitFor(
         "resumed child route",
-        () => client.tasks.get(child)?.actionRefusals?.send === null,
+        () => admits(client.tasks.get(child), "send"),
       );
       client.subscribeHistory(child);
       await client.waitForHistory();

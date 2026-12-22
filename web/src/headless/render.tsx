@@ -289,6 +289,7 @@ function HeadlessSession({
       onToggleTheme={unexpectedInteraction}
       onToggleSidebar={unexpectedInteraction}
       onSetArchived={unexpectedInteraction}
+      onSetPaused={unexpectedInteraction}
       onAskUserDraftEdit={unexpectedInteraction}
       onAskUserDraftSave={unexpectedInteraction}
       onAskUserResponse={unexpectedInteraction}

@@ -40,7 +40,7 @@ async function resume(page: Page, agentType: string) {
   const button = page.locator(
     "[style*='display: contents'] .btn-banner-resume",
   );
-  await expect(button).toBeVisible({ timeout: responseTimeout(agentType) });
+  await expect(button).toBeEnabled({ timeout: responseTimeout(agentType) });
   await button.click();
 }
 
@@ -327,7 +327,6 @@ test(
     await sendMessage(page, `Reply exactly with ${reply}`);
     await expect(assistantText(page, reply)).toBeVisible();
     await killSession(page, agentType);
-    await expect(page.locator(".btn-banner-resume:visible")).toBeVisible();
     const sourceTid = currentTaskTid(page);
 
     const forkPolicies: boolean[] = [];

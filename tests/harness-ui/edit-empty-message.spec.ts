@@ -1,5 +1,6 @@
 import type { TaskReloadMessage } from "../../web/src/protocol";
 import {
+  waitForTaskAlive,
   test,
   expect,
   enterSession,
@@ -49,7 +50,7 @@ test(
     });
 
     await page.locator(".btn-banner-end").click();
-    await expect(page.locator(".btn-banner-archive")).toBeVisible();
+    await waitForTaskAlive(page, false);
 
     const userMessage = page.locator(".message-wrapper").filter({
       has: page.locator(".message.user-message", { hasText: prompt }),

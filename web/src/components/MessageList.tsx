@@ -124,6 +124,7 @@ interface Props {
   onFork?: (sid: number, anchor: string) => void;
   onUndo?: (tid: number, anchor: string) => void;
   undoPending?: UndoPending | null;
+  fileRevertRefusal?: string;
   onUndoConfirm?: (
     tid: number,
     ...selection: Parameters<UndoSelection>
@@ -933,6 +934,7 @@ const MessageView = memo(
     onFork,
     onUndo,
     undoMenu,
+    fileRevertRefusal,
     onUndoSelect,
     onUndoDismiss,
     onUnsend,
@@ -958,6 +960,7 @@ const MessageView = memo(
     onFork?: (anchor: string) => void;
     onUndo?: (anchor: string) => void;
     undoMenu?: UndoPending;
+    fileRevertRefusal?: string;
     onUndoSelect?: UndoSelection;
     onUndoDismiss?: () => void;
     onUnsend?: (nonce: string) => void;
@@ -1074,8 +1077,8 @@ const MessageView = memo(
             onViewFile={onViewFile}
             taskEnding={taskEnding}
             onBackgroundToolCall={onBackgroundToolCall}
-            onApproveRetry={onApproveRetry}
             approveRetryDisabledReason={approveRetryDisabledReason}
+            onApproveRetry={onApproveRetry}
             sessionId={tid}
             itemEnrichments={itemEnrichments}
           />
@@ -1232,6 +1235,7 @@ const MessageView = memo(
                 buttonRef={undoButtonRef}
                 onSelect={onUndoSelect}
                 conversationDisabledReason={browseOnlyReason}
+                fileRevertRefusal={fileRevertRefusal}
                 onDismiss={onUndoDismiss}
                 onRefresh={() => {
                   onUndo(undoMenu.anchor);
@@ -1319,6 +1323,7 @@ const MessageView = memo(
     prev.onFork === next.onFork &&
     prev.onUndo === next.onUndo &&
     prev.undoMenu === next.undoMenu &&
+    prev.fileRevertRefusal === next.fileRevertRefusal &&
     prev.onUndoSelect === next.onUndoSelect &&
     prev.onUndoDismiss === next.onUndoDismiss &&
     prev.onUnsend === next.onUnsend &&
@@ -1400,6 +1405,7 @@ export function MessageList({
   onFork,
   onUndo,
   undoPending,
+  fileRevertRefusal,
   onUndoConfirm,
   onUndoDismiss,
   onUnsend,
@@ -1689,6 +1695,9 @@ export function MessageList({
                           undoPending.anchor === actionUuid
                             ? undoPending
                             : undefined
+                        }
+                        fileRevertRefusal={
+                          isUndoable ? fileRevertRefusal : undefined
                         }
                         onUndoSelect={handleUndoSelect}
                         onUndoDismiss={handleUndoDismiss}

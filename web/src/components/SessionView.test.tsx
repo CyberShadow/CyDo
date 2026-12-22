@@ -5,6 +5,7 @@ import { canTaskActivateSuggestion } from "../taskProjections";
 
 import { serverEndpoints } from "../serverEndpoints";
 import { createDraftImageUploads } from "../draftImageUploads";
+import { structure } from "../test-support/structure";
 import { BROWSE_ONLY_REASON } from "../browseOnly";
 import { OverlayProvider } from "../overlay";
 import { diskUsageView } from "../testFixtures/diskUsage";
@@ -123,6 +124,8 @@ function session(
         canActivateSuggestion={(_uuid, fill) =>
           canTaskActivateSuggestion(task, fill)
         }
+        onSetPaused={() => {}}
+        onSetArchived={() => {}}
         onInterrupt={() => {}}
         onKill={() => {}}
         onCloseStdin={() => {}}
@@ -235,6 +238,157 @@ it("disables condition wait controls while disconnected", () => {
   ]);
 });
 
+it("keeps task bar action slots in order as the session changes state", () => {
+  const root = roots.create();
+  const live = { alive: true, canKill: true, status: "alive" } as const;
+  const stopped = { status: "completed" } as const;
+  const cases: (Partial<TaskState> & { slots: string[] })[] = [
+    { ...live, slots: ["Pause", "End", "Kill"] },
+    { ...live, isProcessing: true, slots: ["Pause", "End", "Kill"] },
+    { ...live, paused: true, slots: ["Pause", "End", "Kill"] },
+    { ...live, paused: false, slots: ["Pause", "End", "Kill"] },
+    { ...live, ending: true, slots: ["Pause", "End", "Kill"] },
+    { ...stopped, paused: true, slots: ["Pause", "Resume", "Archive"] },
+    { ...stopped, slots: ["Pause", "Resume", "Archive"] },
+    { ...live, slots: ["Pause", "End", "Kill"] },
+    { ...stopped, archived: true, slots: ["Pause", "Resume", "Unarchive"] },
+    { ...stopped, archived: false, slots: ["Pause", "Resume", "Archive"] },
+  ];
+
+  for (const { slots, ...state } of cases) {
+    const resumeRefusal = state.paused ? "Task is paused" : null;
+    roots.render(
+      session(
+        {
+          historyLoaded: true,
+          ...state,
+          actionRefusals: {
+            ...testTaskActionRefusals,
+            pause: state.alive ? null : "Task is not in flight",
+            stop: state.paused
+              ? "Task is paused"
+              : state.ending
+                ? "The session is already ending"
+                : null,
+            resume: resumeRefusal,
+          },
+        },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        { onSetPaused: vi.fn(), onSetArchived: vi.fn() },
+      ),
+      root,
+    );
+    const buttons = Array.from(
+      root.querySelectorAll<HTMLButtonElement>(
+        ".task-bar :is(.btn-banner-pause, .btn-banner-end, .btn-banner-resume, .btn-banner-stop, .btn-banner-archive)",
+      ),
+    );
+    expect(buttons.map((button) => button.getAttribute("aria-label"))).toEqual(
+      slots,
+    );
+    const [pause, sessionAction] = buttons;
+    if (!state.alive && !state.paused)
+      expect(pause).toMatchObject({
+        disabled: true,
+        title: "Task is not in flight",
+      });
+    if (state.ending) {
+      expect(sessionAction).toMatchObject({ disabled: true });
+      expect(sessionAction?.getAttribute("aria-pressed")).toBe("true");
+    }
+    if (!state.alive)
+      expect(sessionAction).toMatchObject({
+        disabled: state.paused === true,
+        title: resumeRefusal ?? "Resume session",
+      });
+  }
+});
+
+it("keeps End disabled with the agent's refusal across pause and unpause", () => {
+  const root = roots.create();
+  const stop = "This agent does not support ending sessions";
+  for (const paused of [false, true, false]) {
+    roots.render(
+      session({
+        alive: true,
+        paused,
+        actionRefusals: { ...testTaskActionRefusals, stop },
+      }),
+      root,
+    );
+    expect(root.querySelector(".btn-banner-end")).toMatchObject({
+      disabled: true,
+      title: stop,
+    });
+  }
+});
+
+it("shows the owning task's pause reason on the virtual task Archive button", () => {
+  const root = roots.create();
+  const archive = "The owning task is paused";
+  roots.render(
+    session(
+      {
+        resourceKind: "codex_thread",
+        historyLoaded: true,
+        actionRefusals: { ...testTaskActionRefusals, archive },
+      },
+      false,
+      undefined,
+      undefined,
+      undefined,
+      { onSetArchived: vi.fn() },
+    ),
+    root,
+  );
+  expect(root.querySelector(".btn-banner-archive")).toMatchObject({
+    disabled: true,
+    title: archive,
+  });
+});
+
+it("shows a refused composer Interrupt only during processing", () => {
+  const root = roots.create();
+  const interrupt = "This agent does not support interrupting";
+  for (const isProcessing of [false, true, false]) {
+    roots.render(
+      session({
+        alive: true,
+        isProcessing,
+        historyLoaded: true,
+        actionRefusals: { ...testTaskActionRefusals, interrupt },
+      }),
+      root,
+    );
+    const button = root.querySelector(".btn-stop");
+    if (isProcessing)
+      expect(button).toMatchObject({ disabled: true, title: interrupt });
+    else expect(button).toBeNull();
+  }
+});
+
+it("keeps Interrupt visible with the session refusal while ending", () => {
+  const root = roots.create();
+  const interrupt = "The session is not running";
+  roots.render(
+    session({
+      alive: true,
+      ending: true,
+      isProcessing: true,
+      historyLoaded: true,
+      actionRefusals: { ...testTaskActionRefusals, interrupt },
+    }),
+    root,
+  );
+  expect(root.querySelector(".btn-stop")).toMatchObject({
+    disabled: true,
+    title: interrupt,
+  });
+});
+
 it("keeps a paused task's draft editable and blocks Send until unpause", async () => {
   const root = roots.create();
   const onSend = vi.fn(() => true);
@@ -288,6 +442,7 @@ it("keeps a paused task's draft editable and blocks Send until unpause", async (
 
   const send = root.querySelector<HTMLButtonElement>(".btn-send")!;
   expect(send.disabled).toBe(true);
+  expect(send.title).toBe("Task is paused");
   const pressEnter = () =>
     act(() => {
       draft.dispatchEvent(
@@ -304,6 +459,8 @@ it("keeps a paused task's draft editable and blocks Send until unpause", async (
 
   display(false);
   expect(end.disabled).toBe(false);
+  expect(end.title).toBe("End session gracefully (Ctrl+Shift+E)");
+  expect(send.title).toBe("");
   expect(send.disabled).toBe(false);
   await pressEnter();
   expect(onSend).toHaveBeenCalledExactlyOnceWith(
@@ -674,6 +831,10 @@ it.each([true, false])(
         resumable: true,
         historyLoaded: true,
         browseOnly,
+        actionRefusals: {
+          ...testTaskActionRefusals,
+          resume: browseOnly ? "This session is outside your workspace" : null,
+        },
       }),
       root,
     );
@@ -682,7 +843,7 @@ it.each([true, false])(
     expect(button?.getAttribute("aria-label")).toBe("Resume");
     expect(button?.disabled).toBe(browseOnly);
     if (browseOnly) {
-      expect(button?.title).toBe(BROWSE_ONLY_REASON);
+      expect(button?.title).toBe("This session is outside your workspace");
       expect(root.querySelector(".input-textarea")).toBeNull();
       expect(root.querySelector(".resume-bar")?.textContent).toContain(
         BROWSE_ONLY_REASON,
@@ -710,6 +871,37 @@ const history: Partial<TaskState> = {
   ]),
   historyOperations: { fork: { first_user: "jsonl" }, undo: {} },
 };
+
+it.each([
+  ["fork", ".fork-btn"],
+  ["undo", ".undo-btn"],
+  ["edit_message", ".edit-btn"],
+] as const)(
+  "hides the per-message %s action when refused",
+  (action, selector) => {
+    const root = roots.create();
+    for (const refused of [false, true]) {
+      roots.render(
+        session({
+          ...history,
+          paused: refused,
+          historyOperations: {
+            fork: { first_user: "jsonl" },
+            undo: { first_user: "jsonl" },
+          },
+          actionRefusals: {
+            ...testTaskActionRefusals,
+            [action]: refused ? "Task is paused" : null,
+          },
+        }),
+        root,
+      );
+      expect(root.querySelectorAll(`#msg-prompt ${selector}`)).toHaveLength(
+        refused ? 0 : 1,
+      );
+    }
+  },
+);
 
 it("disables forking a browse-only task", () => {
   const root = roots.create();
@@ -928,7 +1120,13 @@ describe("Send now", () => {
     },
     {
       reason: "the task has stopped",
-      state: { alive: false },
+      state: {
+        alive: false,
+        actionRefusals: {
+          ...testTaskActionRefusals,
+          send_now: "The owning session is not running",
+        },
+      },
       prompt: "Native queued prompt",
     },
     {
@@ -980,6 +1178,7 @@ describe("Send now", () => {
 const deniedReadId = "denied-read";
 const deniedReadTask: Partial<TaskState> = {
   alive: true,
+  inputState: "ready",
   historyLoaded: true,
   driver: "claude",
   messages: [
@@ -1482,20 +1681,12 @@ it.each([
 );
 
 it.each([
-  { alive: true, background_tool_call: false, count: 0 },
-  {
-    alive: false,
-    background_tool_call: true,
-    count: 0,
-  },
-  {
-    alive: true,
-    background_tool_call: true,
-    count: 1,
-  },
+  { alive: true, refusal: "Backgrounding is unavailable", count: 0 },
+  { alive: false, refusal: "The session is not running", count: 0 },
+  { alive: true, refusal: null, count: 1 },
 ])(
-  "shows $count Background controls with alive=$alive and capability=$background_tool_call",
-  ({ alive, background_tool_call, count }) => {
+  "shows $count Background controls with alive=$alive and refusal=$refusal",
+  ({ alive, refusal, count }) => {
     let task = reduceMessage(
       {
         ...makeTaskState(7),
@@ -1503,9 +1694,7 @@ it.each([
         historyLoaded: true,
         actionRefusals: {
           ...testTaskActionRefusals,
-          background_tool_call: background_tool_call
-            ? null
-            : "Backgrounding is unavailable",
+          background_tool_call: refusal,
         },
       },
       {
@@ -1617,7 +1806,7 @@ it("keeps raw inspection when history mutations are unavailable", () => {
 });
 
 it.each([false, true])(
-  "waits for details before offering Pause or Unpause (paused: %s)",
+  "disables Pause or Unpause until the row carries admission (paused: %s)",
   async (paused) => {
     const root = roots.create();
     const onSetPaused = vi.fn();
@@ -1637,9 +1826,9 @@ it.each([false, true])(
       root.querySelector<HTMLButtonElement>(".btn-banner-pause");
 
     display(catalogTask);
-    expect(pause()).toBeNull();
+    expect(pause()?.disabled).toBe(true);
 
-    display(applyTaskDetails(catalogTask, {}));
+    display({ ...catalogTask, actionRefusals: testTaskActionRefusals });
     expect(pause()?.getAttribute("aria-pressed")).toBe(String(paused));
     await act(() => {
       pause()!.click();
@@ -1668,7 +1857,7 @@ it("waits for details before offering Kill in an ordinary session", () => {
   expect(kill()?.title).toBe("Kill task process");
 });
 
-it("hides the composer and stop actions when the server disables them", () => {
+it("hides the unavailable composer and keeps End disabled with its reason", () => {
   const root = document.createElement("div");
   const state = { historyLoaded: true, alive: true, canKill: true };
   root.innerHTML = renderToString(session(state));
@@ -1690,7 +1879,10 @@ it("hides the composer and stop actions when the server disables them", () => {
   );
   expect(root.querySelector("textarea")).toBeNull();
   expect(root.querySelector(".btn-banner-stop")).toBeNull();
-  expect(root.querySelector(".btn-banner-end")).toBeNull();
+  expect(root.querySelector(".btn-banner-end")).toMatchObject({
+    disabled: true,
+    title: "Ending is unavailable",
+  });
 });
 
 it.each([
@@ -3609,12 +3801,16 @@ describe("existing task details", () => {
   it("shows the same pending cleanup after closing and reopening the panel", async () => {
     const root = roots.create();
     let diskCleanup: TaskState["diskCleanup"] = null;
+    let cleanupRefusal: string | null = null;
     const render = () => {
       roots.render(
         session(
           {
             firstSubmissionAccepted: true,
-            actionRefusals: testTaskActionRefusals,
+            actionRefusals: {
+              ...testTaskActionRefusals,
+              disk_cleanup: cleanupRefusal,
+            },
             diskUsage: {
               requestId: "reading",
               pending: false,
@@ -3659,7 +3855,108 @@ describe("existing task details", () => {
     expect(
       root.querySelector(".task-panel .task-settings-note")?.textContent,
     ).toBe("Task is busy");
+
+    cleanupRefusal = "Task is paused";
+    render();
+    expect(button()).toMatchObject({
+      disabled: true,
+      title: cleanupRefusal,
+      textContent: "Request cleanup",
+    });
   });
+
+  it.each([
+    { name: "live", alive: true, status: "active", editor: false },
+    {
+      name: "sleeping with preview",
+      alive: false,
+      status: "sleeping",
+      editor: false,
+    },
+    {
+      name: "sleeping with template editor",
+      alive: false,
+      status: "sleeping",
+      editor: true,
+    },
+  ] as const)(
+    "preserves the open settings structure while paused on a $name task",
+    async ({ alive, status, editor }) => {
+      const root = roots.create();
+      const settingsSnapshot = {
+        ...settings,
+        defaults: {
+          ...settings.defaults,
+          values: { ...defaults, allow_privileged_overrides: editor },
+        },
+      };
+      const render = (paused: boolean) => {
+        roots.render(
+          session(
+            {
+              alive,
+              status,
+              paused,
+              actionRefusals: {
+                ...testTaskActionRefusals,
+                overrides: paused ? "Task is paused" : null,
+              },
+            },
+            false,
+            undefined,
+            undefined,
+            undefined,
+            {
+              settingsAgent,
+              settings: settingsSnapshot,
+              onExistingOverridesChange: vi.fn(),
+            },
+          ),
+          root,
+        );
+      };
+      const fieldset = () =>
+        root.querySelector<HTMLFieldSetElement>(
+          'fieldset[aria-label="Task settings"]',
+        )!;
+      const edit = () =>
+        [...fieldset().querySelectorAll("button")].find(
+          (button) => button.textContent === "Edit template",
+        )!;
+      const template = () =>
+        fieldset().querySelector<HTMLTextAreaElement>(
+          'textarea[aria-label="Prompt template"]',
+        );
+
+      render(false);
+      await clickDetails(root);
+      if (editor) {
+        await act(() => {
+          edit().click();
+        });
+        expect(template()).toMatchObject({ disabled: false });
+      }
+      const unpausedLayout = structure(fieldset());
+      expect(fieldset().disabled).toBe(false);
+
+      render(true);
+      expect(fieldset()).toMatchObject({
+        disabled: true,
+        title: "Task is paused",
+      });
+      expect(structure(fieldset())).toEqual(unpausedLayout);
+      expect(fieldset().querySelector(".task-settings-form-reason")).toBeNull();
+      if (editor) expect(template()).toMatchObject({ disabled: true });
+
+      render(false);
+      expect(fieldset().disabled).toBe(false);
+      expect(structure(fieldset())).toEqual(unpausedLayout);
+      if (editor) {
+        expect(template()).toMatchObject({ disabled: false });
+        expect(edit().getAttribute("aria-pressed")).toBe("true");
+      }
+    },
+  );
 
   it("requests settings on open and on task updates while open", async () => {
     const root = roots.create();
@@ -3958,7 +4255,7 @@ it.each([
   { send: true, draft: false },
   { send: false, draft: true },
 ])(
-  "omits read-only from the resource notice with send=$send and draft=$draft",
+  "renders the resource composer according to draft admission with send=$send and draft=$draft",
   ({ send, draft }) => {
     const root = document.createElement("div");
     root.innerHTML = renderToString(
@@ -3966,18 +4263,27 @@ it.each([
         alive: true,
         historyLoaded: true,
         parentTid: 1,
-        resourceKind: "codex_thread",
+        resourceKind: draft ? "opencode_session" : "codex_thread",
         actionRefusals: {
           ...testTaskActionRefusals,
-          send: send ? null : "Sending is unavailable",
+          send: send ? null : "The owning task is paused",
           draft: draft ? null : "Draft editing is unavailable",
         },
       }),
     );
 
     const notice = root.querySelector(".resume-bar");
-    expect(notice?.textContent).toContain("Codex child thread");
-    expect(notice?.textContent).not.toContain("read-only");
+    if (draft) {
+      expect(notice).toBeNull();
+      expect(root.querySelector(".input-textarea")).not.toBeNull();
+      expect(root.querySelector(".btn-send")).toMatchObject({
+        disabled: true,
+        title: "The owning task is paused",
+      });
+    } else {
+      expect(notice?.textContent).toContain("Codex child thread");
+      expect(notice?.textContent).not.toContain("read-only");
+    }
   },
 );
 
@@ -4020,25 +4326,34 @@ it("shows the read-only resource notice and links to the whole-session owner", (
   expect(root.querySelector("textarea")).toBeNull();
 });
 
-it.each([false, true])(
-  "sets the read-only subagent Interrupt control from the capability (%s)",
-  (interrupt) => {
+it.each([
+  { processing: false, refusal: null },
+  { processing: true, refusal: null },
+  { processing: true, refusal: "The owning task is paused" },
+])(
+  "shows the read-only subagent Interrupt according to processing and refusal (%j)",
+  ({ processing, refusal }) => {
     const root = document.createElement("div");
     root.innerHTML = renderToString(
       session({
         historyLoaded: true,
+        isProcessing: processing,
         parentTid: 1,
         resourceKind: "claude_subagent",
         actionRefusals: {
           ...testTaskActionRefusals,
           send: "Sending is unavailable",
           draft: "Draft editing is unavailable",
-          interrupt: interrupt ? null : "This task is not running",
+          interrupt: refusal,
         },
       }),
     );
-    const button = root.querySelector(".resume-bar button");
-    expect(button?.textContent).toBe(interrupt ? "Interrupt" : undefined);
+    const button = root.querySelector<HTMLButtonElement>(".resume-bar button");
+    if (processing) {
+      expect(button?.textContent).toBe("Interrupt");
+      expect(button?.disabled).toBe(refusal !== null);
+      expect(button?.getAttribute("title")).toBe(refusal);
+    } else expect(button).toBeNull();
     expect(root.querySelector("textarea")).toBeNull();
   },
 );

@@ -7,11 +7,18 @@ import { act } from "preact/test-utils";
 import { OverlayProvider } from "../overlay";
 import { ownedRoots } from "../test-support/preactAct";
 import { deriveBandStatus, StatusBand } from "./StatusBand";
+import { taskBarFixture } from "../testFixtures/taskBar";
 import { SystemBanner } from "./SystemBanner";
 
 describe("task lifecycle controls", () => {
   const roots = ownedRoots();
-  const renderBanner = (state: {
+  const renderBanner = ({
+    alive,
+    canKill = false,
+    ending = false,
+    endRequested = false,
+    ...handlers
+  }: {
     alive: boolean;
     canKill?: boolean;
     ending?: boolean;
@@ -29,7 +36,19 @@ describe("task lifecycle controls", () => {
             tid={17}
             onKill={vi.fn()}
             onCloseStdin={() => {}}
-            {...state}
+            bar={{
+              pane: "task",
+              inputs: taskBarFixture({
+                alive,
+                canKill,
+                ending,
+                endRequested,
+                stopRefusal: ending
+                  ? "The session is already ending"
+                  : undefined,
+              }),
+            }}
+            {...handlers}
             connectionStatus="connected"
             tasksLoading={false}
             theme="dark"
@@ -44,13 +63,13 @@ describe("task lifecycle controls", () => {
 
   it.each([
     [true, true, false, "Kill", "End"],
-    [true, true, true, "Kill", null],
+    [true, true, true, "Kill", "End"],
     [true, false, false, null, "End"],
-    [true, false, true, null, null],
+    [true, false, true, null, "End"],
     [false, true, false, "Kill", null],
-    [false, true, true, "Kill", null],
+    [false, true, true, "Kill", "End"],
     [false, false, false, null, null],
-    [false, false, true, null, null],
+    [false, false, true, null, "End"],
   ] as const)(
     "shows lifecycle actions for alive=%s, canKill=%s, ending=%s",
     (alive, canKill, ending, killLabel, endLabel) => {
@@ -60,16 +79,15 @@ describe("task lifecycle controls", () => {
       );
       expect(kill?.getAttribute("aria-label") ?? null).toBe(killLabel);
       expect(kill?.disabled).toBe(killLabel === null ? undefined : false);
-      expect(
-        root.querySelector(".btn-banner-end")?.getAttribute("aria-label") ??
-          null,
-      ).toBe(endLabel);
+      const end = root.querySelector<HTMLButtonElement>(".btn-banner-end");
+      expect(end?.getAttribute("aria-label") ?? null).toBe(endLabel);
+      if (endLabel) expect(end?.disabled).toBe(ending);
     },
   );
 
   it.each([
     [true, false, "End now", "Kill"],
-    [true, true, null, "Kill"],
+    [true, true, "End now", "Kill"],
     [false, false, null, "Kill"],
   ] as const)(
     "shows held End controls for alive=%s, ending=%s",
@@ -91,10 +109,12 @@ describe("task lifecycle controls", () => {
       if (endLabel) {
         expect(end?.getAttribute("aria-pressed")).toBe("true");
         expect(end?.title).toBe(
-          "Ending when it finishes — click to end now (Ctrl+Shift+E)",
+          ending
+            ? "The session is already ending"
+            : "Ending when it finishes — click to end now (Ctrl+Shift+E)",
         );
         end?.click();
-        expect(onCloseStdin).toHaveBeenCalledOnce();
+        expect(onCloseStdin).toHaveBeenCalledTimes(ending ? 0 : 1);
       }
     },
   );

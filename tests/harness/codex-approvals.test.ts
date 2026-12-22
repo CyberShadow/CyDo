@@ -1,3 +1,4 @@
+import { admits } from "../../web/src/taskProjections";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -208,7 +209,7 @@ harnessTest(
       const task = client.tasks.get(childTid);
       return (
         task?.needsAttention &&
-        task.actionRefusals?.respond === null &&
+        admits(task, "respond") &&
         task.pendingPermission?.toolUseId === block.itemId
       );
     });
@@ -243,7 +244,7 @@ harnessTest(
     assert.equal((await waitForResult(client, tid)).is_error, false);
     await client.waitForTurnIdle(
       tid,
-      (task) => task.actionRefusals?.send === null
+      (task) => admits(task, "send")
     );
     const [block] = client.toolBlocks(tid, "codex/commandExecution");
     assert.ok(block?.completed);

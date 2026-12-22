@@ -1,5 +1,6 @@
 import { blockedCommand } from "../lib/blocked-command";
 import {
+  waitForTaskAlive,
   test,
   expect,
   enterSession,
@@ -30,7 +31,7 @@ test(
       await expect(
         page.locator(".tool-call", { hasText: "sleep 20" }),
       ).toBeVisible({ timeout: responseTimeout(agentType) });
-      await expect(page.locator(".btn-banner-stop")).toBeVisible();
+      await waitForTaskAlive(page, true);
       await expect(
         page.locator(".tool-result", {
           hasText: "replay-reconciliation-finished",

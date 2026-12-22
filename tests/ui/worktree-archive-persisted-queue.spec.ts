@@ -128,10 +128,7 @@ test(
 
           await expect(async () => {
             await page.goto(`${BACKEND_URL}/task/${spikeTidA}`);
-            await expect(page.locator(".btn-banner-archive:visible")).toHaveAttribute(
-              "aria-label",
-              "Archive",
-            );
+            await expect(page.locator(".btn-banner-archive:visible")).toBeEnabled();
           }).toPass();
 
           await page.locator(".btn-banner-archive:visible").click();

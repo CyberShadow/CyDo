@@ -1,5 +1,7 @@
 /** @vitest-environment jsdom */
 
+import { taskBarFixture } from "../testFixtures/taskBar";
+import type { TaskBarInputs } from "../taskBarSlots";
 import { withTaskLinks } from "../test-support/taskLinks";
 
 import { Modal, OverlayProvider } from "../overlay";
@@ -42,11 +44,39 @@ describe("task bar", () => {
     theme: "dark",
     onToggleTheme: () => {},
   } as const;
-  type BarProps = Partial<Parameters<typeof SystemBanner>[0]>;
-  function Bar(props: BarProps) {
+  type BarProps = Partial<Parameters<typeof SystemBanner>[0]> &
+    Partial<TaskBarInputs>;
+  function Bar({
+    alive,
+    paused,
+    canKill,
+    endRequested,
+    archived,
+    archiving,
+    pauseRefusal,
+    stopRefusal,
+    resumeRefusal,
+    archiveRefusal,
+    ...props
+  }: BarProps) {
     const [open, onOpenChange] = useState(false);
     return h(SystemBanner, {
       ...defaults,
+      bar: {
+        pane: "task",
+        inputs: taskBarFixture({
+          alive: alive ?? false,
+          paused: paused ?? false,
+          canKill: canKill ?? false,
+          endRequested: endRequested ?? false,
+          archived: archived ?? false,
+          archiving: archiving ?? false,
+          pauseRefusal,
+          stopRefusal,
+          resumeRefusal,
+          archiveRefusal,
+        }),
+      },
       panel: props.tid === undefined ? undefined : { open, onOpenChange },
       ...props,
     });
@@ -209,7 +239,6 @@ describe("task bar", () => {
           exportMode: true,
           alive,
           canKill: true,
-          resumable: true,
           onResume: vi.fn(),
           onSetArchived: vi.fn(),
           tasksLoading: true,
@@ -234,8 +263,8 @@ describe("task bar", () => {
 
   it.each([
     [true, true, ["Pause", "End", "Kill"]],
-    [false, true, ["Resume", "Kill"]],
-    [false, false, ["Resume", "Archive"]],
+    [false, true, ["Pause", "Resume", "Kill"]],
+    [false, false, ["Pause", "Resume", "Archive"]],
   ] as const)(
     "shows lifecycle actions for alive=%s and canKill=%s",
     (alive, canKill, actions) => {
@@ -245,9 +274,7 @@ describe("task bar", () => {
           tid: 42,
           alive,
           canKill,
-          canPause: alive,
           onPause: vi.fn(),
-          resumable: true,
           onResume: vi.fn(),
           onSetArchived: vi.fn(),
           onCloseStdin: vi.fn(),
@@ -267,6 +294,20 @@ describe("task bar", () => {
     },
   );
 
+  it.each([
+    { alive: true, actions: [".btn-banner-pause", ".btn-banner-end"] },
+    { alive: false, actions: [".btn-banner-resume", ".btn-banner-archive"] },
+  ])(
+    "enables admitted slots without handlers when alive is $alive",
+    ({ alive, actions }) => {
+      const root = roots.create();
+      roots.render(bar({ tid: 42, alive }), root);
+      for (const action of actions) {
+        expect(root.querySelector(action)).toMatchObject({ disabled: false });
+      }
+    },
+  );
+
   it.each([false, true])(
     "keeps End in the task bar when paused and endRequested=%s",
     (endRequested) => {
@@ -275,7 +316,6 @@ describe("task bar", () => {
         tid: 42,
         alive: true,
         canKill: true,
-        canPause: true,
         endRequested,
         onPause: vi.fn(),
         onUnpause: vi.fn(),
@@ -298,7 +338,10 @@ describe("task bar", () => {
         ["Kill", false],
       ]);
 
-      roots.render(bar({ ...props, paused: true }), root);
+      roots.render(
+        bar({ ...props, paused: true, stopRefusal: "Task is paused" }),
+        root,
+      );
       expect(lifecycleButtons()).toEqual([
         ["Pause", false],
         [endLabel, true],
@@ -330,6 +373,7 @@ describe("task bar", () => {
           alive: false,
           archived,
           paused: true,
+          archiveRefusal: "Task is paused",
           onSetArchived,
         });
 
@@ -346,7 +390,6 @@ describe("task bar", () => {
       const actions = await renderActions({
         alive: true,
         canKill: true,
-        canPause: true,
         onPause,
         onKill: vi.fn(),
       });
@@ -364,9 +407,8 @@ describe("task bar", () => {
       const actions = await renderActions({
         alive: true,
         canKill: true,
-        canPause: true,
         onPause,
-        pauseUnavailable: reason,
+        pauseRefusal: reason,
       });
 
       const pause = button(actions, "Pause");
@@ -393,10 +435,9 @@ describe("task bar", () => {
           tid: 42,
           alive,
           canKill,
-          canPause: alive,
-          pauseUnavailable: "Agent scope unavailable",
+          pauseRefusal: "Agent scope unavailable",
+          resumeRefusal: "Task is paused",
           paused: true,
-          resumable: !alive,
           onPause: vi.fn(),
           onResume,
           onUnpause,
@@ -406,7 +447,13 @@ describe("task bar", () => {
       );
 
       expect(root.querySelector('[role="status"]')).toBeNull();
-      expect(root.querySelector(".btn-banner-resume")).toBeNull();
+      const resume = root.querySelector(".btn-banner-resume");
+      if (alive) expect(resume).toBeNull();
+      else
+        expect(resume).toMatchObject({
+          disabled: true,
+          title: "Task is paused",
+        });
       expect(root.querySelector(".btn-banner-stop") !== null).toBe(canKill);
       const pauses =
         root.querySelectorAll<HTMLButtonElement>(".btn-banner-pause");
@@ -476,7 +523,10 @@ describe("task bar", () => {
   it("shows a pressed Unarchive action on an archived task", async () => {
     const root = roots.create();
     const onSetArchived = vi.fn();
-    roots.render(bar({ alive: false, archived: true, onSetArchived }), root);
+    roots.render(
+      bar({ tid: 42, alive: false, archived: true, onSetArchived }),
+      root,
+    );
 
     const archive = root.querySelector<HTMLButtonElement>(
       ".btn-banner-archive",
@@ -497,7 +547,14 @@ describe("task bar", () => {
       const root = roots.create();
       const onSetArchived = vi.fn();
       roots.render(
-        bar({ alive: false, archived, archiving: true, onSetArchived }),
+        bar({
+          tid: 42,
+          alive: false,
+          archived,
+          archiving: true,
+          archiveRefusal: "Archive or unarchive is in progress",
+          onSetArchived,
+        }),
         root,
       );
 
@@ -506,7 +563,7 @@ describe("task bar", () => {
       )!;
       expect(archive.getAttribute("aria-label")).toBe(label);
       expect(archive.disabled).toBe(true);
-      expect(archive.title).toBe("Archive operation in progress…");
+      expect(archive.title).toBe("Archive or unarchive is in progress");
       await click(archive);
       expect(onSetArchived).not.toHaveBeenCalled();
     },
@@ -673,8 +730,10 @@ describe("task bar", () => {
         ".task-panel-mobile-action",
       )!;
       expect(
-        mobileActions.querySelector("button")?.getAttribute("aria-label"),
-      ).toBe(action);
+        Array.from(mobileActions.querySelectorAll("button"), (button) =>
+          button.getAttribute("aria-label"),
+        ),
+      ).toEqual(["Pause", action]);
     },
   );
 

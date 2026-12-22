@@ -2,6 +2,7 @@ import { readCompleteJsonLines } from "../../web/src/test-support/appendLogs";
 import { blockedCommand } from "../lib/blocked-command";
 import { liveEventPatches } from "../lib/history-wire";
 import {
+  waitForTaskAlive,
   test,
   expect,
   enterSession,
@@ -156,9 +157,7 @@ test(
 
     await killSession(page, agentType);
     await page.locator(".btn-banner-resume").click();
-    await expect(page.locator(".btn-banner-stop")).toBeVisible({
-      timeout: responseTimeout(agentType),
-    });
+    await waitForTaskAlive(page, true);
     await sendMessage(page, 'Please reply with "steering-resumed"');
     await expect(assistantText(page, "steering-resumed")).toBeVisible({
       timeout: responseTimeout(agentType),

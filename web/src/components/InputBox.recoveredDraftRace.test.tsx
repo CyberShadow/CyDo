@@ -98,6 +98,7 @@ function ordinaryInput(
         sent.push(text);
         return true;
       }}
+      interrupt={{ shown: false }}
       onInterrupt={() => {}}
       isProcessing={false}
       disabled={false}

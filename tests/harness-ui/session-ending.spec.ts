@@ -5,6 +5,7 @@ import type { TaskMessage } from "../../web/src/protocol";
 import { readBackendLog } from "../lib/backend";
 import { blockedCommand } from "../lib/blocked-command";
 import {
+  waitForTaskAlive,
   activeStatusBand,
   test,
   expect,
@@ -79,8 +80,8 @@ test("End during a running turn lets it finish", async ({
     await expect(page.locator(".sidebar-item.active .task-type-icon.ending")).toBeVisible();
 
     const archiveObservation = await page.evaluateHandle(() => {
-      const observation: { firstVisible: { toolOutput: boolean; reply: boolean } | null } =
-        { firstVisible: null };
+      const observation: { firstEnabled: { toolOutput: boolean; reply: boolean } | null } =
+        { firstEnabled: null };
       let toolOutput = false;
       let reply = false;
       const observer = new MutationObserver(() => {
@@ -89,12 +90,12 @@ test("End during a running turn lets it finish", async ({
         reply ||= Array.from(document.querySelectorAll('[data-testid="assistant-text"]'))
           .some((node) => node.textContent?.trim() === "Done.");
 
-        const archive = document.querySelector<HTMLElement>(".btn-banner-archive");
+        const archive = document.querySelector<HTMLButtonElement>(".btn-banner-archive");
         const rect = archive?.getBoundingClientRect();
         if (!archive || !rect?.width || !rect.height ||
-            getComputedStyle(archive).visibility === "hidden") return;
+            archive.disabled || getComputedStyle(archive).visibility === "hidden") return;
 
-        observation.firstVisible = { toolOutput, reply };
+        observation.firstEnabled = { toolOutput, reply };
         observer.disconnect();
       });
       observer.observe(document.body, {
@@ -114,13 +115,13 @@ test("End during a running turn lets it finish", async ({
     await exitReload;
     await page.clock.resume();
     await page.waitForFunction(
-      (observation) => observation.firstVisible !== null,
+      (observation) => observation.firstEnabled !== null,
       archiveObservation,
       { timeout },
     );
-    expect(await archiveObservation.evaluate((observation) => observation.firstVisible))
+    expect(await archiveObservation.evaluate((observation) => observation.firstEnabled))
       .toEqual({ toolOutput: true, reply: true });
-    await expect(archive).toBeVisible();
+    await expect(archive).toBeEnabled();
     await expect(page.locator(".tool-result", { hasText: "end-hold-done" })).toBeVisible({ timeout });
     await expect(assistantText(page, /^Done\.$/)).toBeVisible({ timeout });
     await expect(activeStatusBand(page)).toHaveAttribute("data-status", "idle");
@@ -259,7 +260,11 @@ test("Kill stays enabled while Copilot is ending", { tag: "@copilot-only" }, asy
     await page.locator(".btn-banner-end").click();
     await page.getByRole("button", { name: "End now", exact: true }).click();
     await expect(activeStatusBand(page)).toHaveAttribute("data-status", "ending");
-    await expect(page.locator(".btn-banner-end")).not.toBeVisible();
+    const end = page.locator(".btn-banner-end");
+    await expect(end).toBeVisible();
+    await expect(end).toBeDisabled();
+    await expect(end).toHaveAttribute("aria-pressed", "true");
+    await expect(end).toHaveAttribute("title", "The session is already ending");
     const kill = page.locator(".btn-banner-stop");
     await expect(kill).toBeVisible();
     await expect(kill).toBeEnabled();
@@ -267,7 +272,7 @@ test("Kill stays enabled while Copilot is ending", { tag: "@copilot-only" }, asy
     gate.release();
     resumeCopilotChildren(stopped);
   }
-  await expect(page.locator(".btn-banner-archive")).toBeVisible();
+  await waitForTaskAlive(page, false);
 });
 
 // Claude exposes the real agent process exit code for the interrupted task.
@@ -311,7 +316,7 @@ test("Kill ends a session that is slow to exit", { tag: "@claude-only" }, async 
   await expect(archive).not.toBeVisible();
 
   await killTask(page);
-  await expect(archive).toBeVisible();
+  await waitForTaskAlive(page, false);
   await expect.poll(() => exitCodes).toEqual([-9]);
   await expect(
     page.locator(".sidebar-item.active .task-type-icon.failed"),
@@ -431,7 +436,7 @@ workspaces:
           .poll(() => exits.filter((exit) => exit.tid === tid))
           .toEqual([{ tid, code: -9 }]);
         exited = true;
-        await expect(archive).toBeVisible();
+        await expect(archive).toBeEnabled();
       } finally {
         if (!exited) {
           try {

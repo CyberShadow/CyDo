@@ -3,7 +3,7 @@ import type { WsMessage } from "../../web/src/protocol";
 import { expect } from "@playwright/test";
 import type { Locator, Page, TestInfo } from "@playwright/test";
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
-import { test as base, type AgentType } from "../playwright-fixtures";
+import { test as base, waitForObservedTaskAlive, type AgentType } from "../playwright-fixtures";
 import { withBackend, type BackendAuth, type TestBackend } from "../lib/backend";
 import { defaultBackendDbPath, findTaskSession } from "../lib/history";
 
@@ -185,6 +185,14 @@ export async function killTask(
     .click();
 }
 
+export function waitForTaskAlive(
+  page: Page,
+  alive: boolean,
+  tid = currentTaskTid(page),
+) {
+  return waitForObservedTaskAlive(page, tid, alive);
+}
+
 /** Kill once CyDo has persisted the task's native session ID, so the killed
  * task is resumable. Killing a new Copilot task before its first prompt is
  * confirmed can leave it non-resumable. */
@@ -204,21 +212,23 @@ export async function killResumableSession(page: Page) {
   const tid = currentTaskTid(page);
   const pane = taskPane(page, tid);
   await killResumableTask(pane, tid);
-  await expect(pane.locator(".btn-banner-archive")).toBeVisible();
+  await waitForTaskAlive(page, false, tid);
 }
 
 /** Kill the active session and wait for it to become inactive. */
 export async function killSession(page: Page, agentType: AgentType) {
-  const pane = taskPane(page, currentTaskTid(page));
+  const tid = currentTaskTid(page);
+  const pane = taskPane(page, tid);
   await killTask(pane);
-  await expect(pane.locator(".btn-banner-archive")).toBeVisible();
+  await waitForTaskAlive(page, false, tid);
 }
 
-/** Gracefully end the active session (closes stdin) and wait for it to archive. */
+/** Gracefully end the active session and wait for its process to stop. */
 export async function endSession(page: Page) {
-  const pane = taskPane(page, currentTaskTid(page));
+  const tid = currentTaskTid(page);
+  const pane = taskPane(page, tid);
   await pane.locator(".btn-banner-end").click();
-  await expect(pane.locator(".btn-banner-archive")).toBeVisible();
+  await waitForTaskAlive(page, false, tid);
 }
 
 /** Assertion budget for agent responses. Deliberately the shared generous

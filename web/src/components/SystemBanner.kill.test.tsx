@@ -7,12 +7,15 @@ import { OverlayProvider } from "../overlay";
 import { ownedRoots } from "../test-support/preactAct";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { makeTaskState, type TaskState } from "../types";
+import { taskBarFixture } from "../testFixtures/taskBar";
+import type { TaskBarInputs } from "../taskBarSlots";
 import { SystemBanner } from "./SystemBanner";
 
 const roots = ownedRoots();
 const scopeDetail = "SIGKILL the Claude process";
 
 type BannerProps = Parameters<typeof SystemBanner>[0];
+type Scenario = Partial<BannerProps> & Partial<TaskBarInputs>;
 
 function Banner(props: BannerProps) {
   const [open, onOpenChange] = useState(false);
@@ -25,7 +28,7 @@ function child(tid: number, overrides: Partial<TaskState> = {}): TaskState {
 
 function setup(
   children: TaskState[] = [],
-  props: Partial<BannerProps> = {},
+  props: Scenario = {},
   mobile = false,
 ) {
   vi.stubGlobal("matchMedia", () => ({
@@ -35,10 +38,13 @@ function setup(
   }));
   const root = roots.create();
   const onKill = vi.fn();
-  const render = (
-    updates: Partial<BannerProps> = {},
-    descendants = children,
-  ) => {
+  const render = (updates: Scenario = {}, descendants = children) => {
+    const {
+      alive = true,
+      canKill = true,
+      paused = false,
+      ...banner
+    } = { ...props, ...updates };
     roots.render(
       withTaskLinks(
         <OverlayProvider>
@@ -48,12 +54,13 @@ function setup(
             theme="dark"
             onToggleTheme={vi.fn()}
             tid={42}
-            alive
-            canKill
+            bar={{
+              pane: "task",
+              inputs: taskBarFixture({ alive, canKill, paused }),
+            }}
             killScope={scopeDetail}
             onKill={onKill}
-            {...props}
-            {...updates}
+            {...banner}
           />
         </OverlayProvider>,
         { tasks: new Map(descendants.map((task) => [task.uuid, task])) },

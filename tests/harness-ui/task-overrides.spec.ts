@@ -15,6 +15,7 @@ import {
   currentTaskTid,
   killResumableTask,
   killTask,
+  waitForTaskAlive,
 } from "./fixtures";
 
 type CaptureRecord = { model: string; userText: string | null };
@@ -167,7 +168,7 @@ test(
     const bar = page.locator(".task-bar:visible");
     const resume = bar.getByRole("button", { name: "Resume", exact: true });
     await killTask(bar);
-    await expect(resume).toBeVisible();
+    await waitForTaskAlive(page, false);
     await taskDetailsToggle(page).click();
     const panel = detailsPanel(page);
     await panel
@@ -236,9 +237,7 @@ restrictedTest(
     });
     const bar = page.locator(".task-bar:visible");
     await killTask(bar);
-    await expect(
-      bar.getByRole("button", { name: "Resume", exact: true }),
-    ).toBeVisible();
+    await waitForTaskAlive(page, false);
     await taskDetailsToggle(page).click();
     const panel = detailsPanel(page);
     await panel

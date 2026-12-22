@@ -2,6 +2,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import {
+  waitForTaskAlive,
   assistantText,
   chooseUndo,
   currentTaskTid,
@@ -78,7 +79,7 @@ test(
     await expect(laterReply).toHaveCount(0);
     await expect(lastReply).toHaveCount(0);
     await expect.poll(() => events.undoResults).toBe(1);
-    await expect(page.locator(".btn-banner-stop")).toBeVisible();
+    await waitForTaskAlive(page, true);
 
     await openUndoMenu(
       page.locator(".message-wrapper", { has: retainedReply }).last(),
@@ -92,7 +93,7 @@ test(
     await expect(retainedReply).toHaveCount(0);
     await expect(laterReply).toHaveCount(0);
     await expect(lastReply).toHaveCount(0);
-    await expect(page.locator(".btn-banner-stop")).toBeVisible();
+    await waitForTaskAlive(page, true);
 
     // The completed backups fold under the owner. Open the oldest to reveal both.
     await expect.poll(() => events.backups.length).toBe(2);
@@ -138,7 +139,7 @@ test(
     writeFileSync(gate, "");
     await page.locator(".btn-banner-resume").click();
     await expect.poll(() => existsSync(`${gate}.ready`)).toBe(true);
-    await expect(page.locator(".btn-banner-stop")).toBeVisible();
+    await waitForTaskAlive(page, true);
 
     await openUndoMenu(
       page.locator(".message-wrapper", {
@@ -150,7 +151,7 @@ test(
     await expect(lastReply).toHaveCount(0);
     await expect.poll(() => events.undoResults).toBe(1);
     await expect(page.locator(".command-error-dialog")).toHaveCount(0);
-    await expect(page.locator(".btn-banner-stop")).toBeVisible();
+    await waitForTaskAlive(page, true);
 
     await expect.poll(() => events.backups.length).toBe(1);
     await page.locator(`.sidebar-item[data-tid="${events.backups[0]}"]`).click();

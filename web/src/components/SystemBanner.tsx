@@ -2,7 +2,14 @@ import { useModalOpen } from "../overlay";
 import { memo } from "preact/compat";
 import { computeGlobalAttention } from "./Sidebar";
 import { useTaskIndex } from "../useTaskStore";
-import { canKillTask, canResumeTask } from "../taskStatus";
+import { killSubtreePreview } from "../killPreview";
+import {
+  endResumeSlot,
+  killArchiveSlot,
+  pauseSlot,
+  type BarPane,
+  type TaskBarInputs,
+} from "../taskBarSlots";
 import type { ComponentChildren } from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConnectionStatus } from "../connection";
@@ -44,6 +51,7 @@ interface Props {
   diskUsage?: TaskState["diskUsage"];
   diskCleanup?: TaskState["diskCleanup"];
   canRequestCleanup?: boolean;
+  diskCleanupRefusal?: string;
   onRequestCleanup?: () => void;
   mcpStatus?: McpStatusSnapshot | null;
   mcpControls?: McpControls;
@@ -80,33 +88,21 @@ interface Props {
   lastActive?: number;
   connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
-  ending?: boolean;
-  endRequested?: boolean;
-  alive?: boolean;
-  sleeping?: boolean;
-  virtualStop?: boolean;
-  canKill?: boolean;
+  bar?: { inputs: TaskBarInputs; pane: BarPane };
   killScope?: string;
   compact?: CompactOperation;
   onCompact?: (instructions: string) => void;
   theme: Theme;
   onToggleTheme: () => void;
   onKill?: (scope: KillScope) => void;
-  canPause?: boolean;
-  paused?: boolean;
-  pauseUnavailable?: string;
   onPause?: () => void;
   onUnpause?: () => void;
   onCloseStdin?: () => void;
   taskType?: string;
   onToggleSidebar?: () => void;
 
-  archived?: boolean;
-  archiving?: boolean;
   onSetArchived?: () => void;
-  resumable?: boolean;
   onResume?: () => void;
-  resumeDisabledReason?: string;
   exportMode?: boolean;
 }
 
@@ -128,6 +124,7 @@ export const SystemBanner = memo(function SystemBanner({
   diskUsage,
   diskCleanup,
   canRequestCleanup,
+  diskCleanupRefusal,
   onRequestCleanup,
   mcpStatus,
   mcpControls,
@@ -156,33 +153,21 @@ export const SystemBanner = memo(function SystemBanner({
   lastActive,
   connectionStatus,
   tasksLoading,
-  ending,
-  endRequested,
-  alive,
-  sleeping,
-  virtualStop,
-  canKill,
+  bar,
   killScope,
   compact,
   onCompact,
   theme,
   onToggleTheme,
   onKill,
-  canPause,
-  paused,
-  pauseUnavailable,
   onPause,
   onUnpause,
   onCloseStdin,
   taskType,
   onToggleSidebar,
 
-  archived,
-  archiving,
   onSetArchived,
-  resumable,
   onResume,
-  resumeDisabledReason,
   exportMode,
 }: Props) {
   const attention = useTaskIndex("attention");
@@ -265,22 +250,33 @@ export const SystemBanner = memo(function SystemBanner({
         (tid === undefined && connection === "disconnected"
           ? connectionLabel
           : undefined);
-  const showKill = canKillTask({ canKill });
-  const pause = (paused ? onUnpause : canPause && onPause) && (
+  const killIndex = useTaskIndex("kill");
+  const preview =
+    tid === undefined ? undefined : killSubtreePreview(tid, killIndex);
+  const lifecycle = bar && endResumeSlot(bar.inputs, bar.pane);
+  const pauseAction = bar && pauseSlot(bar.inputs, bar.pane);
+  const secondaryAction =
+    bar && killArchiveSlot(bar.inputs, bar.pane, preview?.total ?? 0);
+  const { alive, paused, archived, archiving, endRequested, canKill } =
+    bar?.inputs ?? {};
+
+  const pause = pauseAction && (
     <button
       class="btn-banner-pause"
-      onClick={paused ? onUnpause : onPause}
+      onClick={pauseAction.kind === "unpause" ? onUnpause : onPause}
       aria-label="Pause"
-      aria-pressed={!!paused}
-      disabled={!paused && pauseUnavailable !== undefined}
+      aria-pressed={pauseAction.kind === "unpause"}
+      disabled={!pauseAction.enabled}
       title={
-        paused ? "Paused — click to resume" : (pauseUnavailable ?? "Pause")
+        pauseAction.kind === "unpause"
+          ? "Paused — click to resume"
+          : (pauseAction.reason ?? "Pause")
       }
     >
-      {actionIcon(paused ? continueIcon : pauseIcon)}
+      {actionIcon(pauseAction.kind === "unpause" ? continueIcon : pauseIcon)}
     </button>
   );
-  const archive = !alive && onSetArchived && (
+  const archive = secondaryAction?.kind === "archive" && (
     <button
       class="btn-banner-archive"
       onClick={onSetArchived}
@@ -294,15 +290,12 @@ export const SystemBanner = memo(function SystemBanner({
             : "Archive"
       }
       aria-pressed={!!archived}
-      disabled={paused || archiving}
+      disabled={!secondaryAction.enabled}
       title={
-        paused
-          ? "Task is paused"
-          : archiving
-            ? "Archive operation in progress…"
-            : archived
-              ? "Unarchive task (Ctrl+Shift+A)"
-              : "Archive task (Ctrl+Shift+A)"
+        secondaryAction.reason ??
+        (archived
+          ? "Unarchive task (Ctrl+Shift+A)"
+          : "Archive task (Ctrl+Shift+A)")
       }
     >
       {actionIcon(archiveIcon)}
@@ -310,16 +303,16 @@ export const SystemBanner = memo(function SystemBanner({
   );
   const secondary = (mobile: boolean) =>
     !exportMode &&
-    (tid !== undefined && onKill ? (
+    (tid !== undefined && secondaryAction?.kind === "kill" ? (
       <KillControl
         tid={tid}
         mobile={mobile}
         active={isActive}
-        canKill={showKill}
+        canKill={canKill === true}
+        preview={preview!}
         killScope={killScope}
-        onKill={onKill}
+        onKill={onKill!}
         icon={actionIcon(killIcon)}
-        fallback={archive}
         fallbackFocusRef={panelToggleRef}
       />
     ) : (
@@ -447,37 +440,34 @@ export const SystemBanner = memo(function SystemBanner({
       ) : (
         <>
           {pause && <span class="task-bar-desktop">{pause}</span>}
-          {(alive || sleeping || virtualStop) && !ending && onCloseStdin && (
-            <button
-              class="btn-banner-end"
-              onClick={onCloseStdin}
-              aria-label={endRequested ? "End now" : "End"}
-              aria-pressed={!!endRequested}
-              disabled={paused}
-              title={
-                paused
-                  ? "Task is paused"
-                  : endRequested
+          {lifecycle &&
+            (lifecycle.kind === "end" ? (
+              <button
+                class="btn-banner-end"
+                onClick={onCloseStdin}
+                aria-label={endRequested ? "End now" : "End"}
+                aria-pressed={lifecycle.pressed}
+                disabled={!lifecycle.enabled}
+                title={
+                  lifecycle.reason ??
+                  (endRequested
                     ? "Ending when it finishes — click to end now (Ctrl+Shift+E)"
-                    : "End session gracefully (Ctrl+Shift+E)"
-              }
-            >
-              {actionIcon(endIcon)}
-            </button>
-          )}
-          {!paused &&
-            canResumeTask({ alive: alive === true, resumable }) &&
-            (onResume || resumeDisabledReason !== undefined) && (
+                    : "End session gracefully (Ctrl+Shift+E)")
+                }
+              >
+                {actionIcon(endIcon)}
+              </button>
+            ) : (
               <button
                 class="btn-banner-resume"
                 onClick={onResume}
                 aria-label="Resume"
-                disabled={resumeDisabledReason !== undefined}
-                title={resumeDisabledReason ?? "Resume session"}
+                disabled={!lifecycle.enabled}
+                title={lifecycle.reason ?? "Resume session"}
               >
                 {actionIcon(playIcon)}
               </button>
-            )}
+            ))}
           {desktopSecondary && (
             <div class="task-bar-desktop">{desktopSecondary}</div>
           )}
@@ -535,6 +525,7 @@ export const SystemBanner = memo(function SystemBanner({
           diskUsage={diskUsage}
           diskCleanup={diskCleanup}
           canRequestCleanup={canRequestCleanup}
+          diskCleanupRefusal={diskCleanupRefusal}
           onRequestCleanup={onRequestCleanup}
           mcpStatus={mcpStatus}
           mcpControls={mcpControls}

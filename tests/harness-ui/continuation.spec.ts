@@ -4,6 +4,7 @@ import type { TaskCreatedMessage, TaskCatalogRow, TaskReloadMessage } from "../.
 import { blockedCommand } from "../lib/blocked-command";
 import { assertPiContinuationHistory, lookupTaskSession } from "../lib/history";
 import {
+  waitForTaskAlive,
   test,
   expect,
   enterSession,
@@ -250,13 +251,13 @@ test(
       }
 
       await killResumableTask(page, currentTaskTid(page));
-      await expect(page.locator(".btn-banner-resume")).toBeVisible();
+      await waitForTaskAlive(page, false);
     } finally {
       gate.release();
     }
 
     await page.locator(".btn-banner-resume").click();
-    await expect(page.locator(".btn-banner-stop")).toBeVisible();
+    await waitForTaskAlive(page, true);
 
     const input = page.locator(".input-textarea:visible").first();
     const historyMessage = page.locator(".user-message:not(.pending):visible", {

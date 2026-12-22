@@ -94,6 +94,8 @@ export function ExportApp() {
                   onKill={noop}
                   onCloseStdin={noop}
                   onResume={noop}
+                  onSetPaused={noop}
+                  onSetArchived={noop}
                   outlineOpen={outlineOpen}
                   onToggleOutline={toggleOutline}
                   onCloseOutline={closeOutline}

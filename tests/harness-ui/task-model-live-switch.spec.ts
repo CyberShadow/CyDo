@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "node:path";
 import { writeTestConfig } from "../lib/config";
 import {
+  waitForTaskAlive,
   assistantText,
   enterSession,
   expect,
@@ -297,7 +298,7 @@ test(
     }
     if (pi) {
       await bar.getByRole("button", { name: "End", exact: true }).click();
-      await expect(resume).toBeVisible({ timeout });
+      await waitForTaskAlive(page, false);
       await toggle.click();
       const resetModel = panel.getByRole("button", {
         name: "Reset Model",
@@ -474,7 +475,7 @@ test(
     };
     const end = async () => {
       await bar.getByRole("button", { name: "End", exact: true }).click();
-      await expect(resume).toBeVisible({ timeout });
+      await waitForTaskAlive(page, false);
     };
 
     try {

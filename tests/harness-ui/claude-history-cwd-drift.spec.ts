@@ -15,6 +15,7 @@
  * created — which does not depend on Claude's re-announcement behaviour.
  */
 import {
+  waitForTaskAlive,
   test,
   expect,
   enterSession,
@@ -122,7 +123,7 @@ test(
     symlinkSync(MOVED, WORKSPACE);
 
     await page.locator(".btn-banner-resume").click();
-    await expect(page.locator(".btn-banner-stop")).toBeVisible();
+    await waitForTaskAlive(page, true);
 
     await sendMessage(page, 'reply with "cwd-move-after"');
     await expect(assistantText(page, "cwd-move-after")).toBeVisible({

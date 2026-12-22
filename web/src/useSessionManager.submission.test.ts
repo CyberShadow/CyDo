@@ -8594,9 +8594,7 @@ describe("submission acknowledgement routing", () => {
             snapshot: task.mcpStatus,
             controls: {
               rowWrites: task.mcpRowWrites,
-              canRefresh: false,
-              canReconnect: true,
-              canToggle: true,
+              refreshRefusal: "The owning session is not running",
               reconnect: (server: string) => manager.mcpReconnect(tid, server),
             },
           })
@@ -10331,7 +10329,7 @@ describe("submission acknowledgement routing", () => {
         correlation_id: requireWriteId(
           connection.writeComposer.mock.lastCall![0].correlation_id,
         ),
-        error: "This task does not support set_draft",
+        error: "This agent does not support drafts",
       }),
     );
     expect((await renderManager()).draftView).toMatchObject({
@@ -10342,7 +10340,7 @@ describe("submission acknowledgement routing", () => {
     });
     expect(testState.addToast).toHaveBeenCalledWith(
       "error",
-      "This task does not support set_draft",
+      "This agent does not support drafts",
     );
   });
 

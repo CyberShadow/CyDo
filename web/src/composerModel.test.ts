@@ -284,8 +284,8 @@ describe("composer transitions", () => {
     const pressed = item("send", "prompt");
     view.press(pressed, [seal(1, pressed, "")]);
     view.edit("new typing");
-    view.refuse("paused", [
-      { type: "toast", reason: "paused" },
+    view.refuse("Task is paused", [
+      { type: "toast", reason: "Task is paused" },
       set(1, "prompt\n\nnew typing"),
     ]);
     expect(view.model.local).toBe("prompt\n\nnew typing");
@@ -324,7 +324,9 @@ describe("composer transitions", () => {
     const view = bound();
     view.edit("typed");
     view.flush([set(1, "typed")]);
-    view.refuse("paused", [{ type: "toast", reason: "paused" }]);
+    view.refuse("Task is paused", [
+      { type: "toast", reason: "Task is paused" },
+    ]);
     expect(view.model.local).toBe("typed");
     expect(view.acceptsPress()).toBe(true);
   });

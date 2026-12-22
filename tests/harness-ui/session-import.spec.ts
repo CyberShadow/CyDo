@@ -232,7 +232,7 @@ test("sidebar import preview keeps project scope and can promote the session", {
         const importButton = page.getByRole("button", { name: "Import Session" });
         await importButton.click();
         await expect(importButton).not.toBeVisible();
-        await expect(page.locator(".btn-banner-resume")).toBeVisible();
+        await expect(page.locator(".btn-banner-resume")).toBeEnabled();
         await expect(importGroupNode).not.toBeVisible();
         await expect(importableEntry).toBeVisible();
       },
@@ -325,9 +325,7 @@ test("importable session appears on startup, history loads, Import Session promo
         ).not.toBeVisible();
 
         // The promoted session is now a regular resumable task in the sidebar.
-        await expect(
-          page.locator(".btn-banner-resume"),
-        ).toBeVisible();
+        await expect(page.locator(".btn-banner-resume")).toBeEnabled();
       },
       { baseURL: BACKEND_URL },
     );
@@ -620,7 +618,7 @@ workspaces:
           await expect(importButton).toBeVisible();
           await importButton.click();
           await expect(importButton).not.toBeVisible();
-          await expect(page.locator(".btn-banner-resume")).toBeVisible();
+          await expect(page.locator(".btn-banner-resume")).toBeEnabled();
 
           const sourceTid = currentTaskTid(page);
           const source = page.locator(`.sidebar-item[data-tid="${sourceTid}"]`);
@@ -725,7 +723,7 @@ workspaces:
         await expect(importBtn).toBeVisible();
         await importBtn.click();
         await expect(importBtn).not.toBeVisible();
-        await expect(page.locator(".btn-banner-resume")).toBeVisible();
+        await expect(page.locator(".btn-banner-resume")).toBeEnabled();
       },
       { baseURL: BACKEND_URL },
     );
@@ -1413,9 +1411,6 @@ test(
           holdRegular = true;
           await promote.click();
           await expect(promote).toHaveCount(0);
-          await expect(
-            page.locator(".btn-banner-resume:visible"),
-          ).toBeVisible();
           expect(Number(new URL(page.url()).pathname.split("/").at(-1))).toBe(
             tid,
           );
@@ -1426,6 +1421,7 @@ test(
           await expect(row).toHaveCount(1);
           expect(pushedTids).toEqual([tid]);
           expect(requests).toHaveLength(0);
+          await expect(page.locator(".btn-banner-resume:visible")).toBeEnabled();
         },
         { baseURL: BACKEND_URL },
       );

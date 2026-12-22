@@ -18,9 +18,9 @@ const states = {
 
 export interface McpControls {
   rowWrites: TaskState["mcpRowWrites"];
-  canRefresh: boolean;
-  canReconnect: boolean;
-  canToggle: boolean;
+  refreshRefusal?: string;
+  reconnectRefusal?: string;
+  toggleRefusal?: string;
   refresh?: () => Promise<string | undefined>;
   reconnect?: (server: string) => Promise<string | undefined>;
   toggle?: (server: string, enabled: boolean) => Promise<string | undefined>;
@@ -60,7 +60,7 @@ export function McpServerList({
 
   return (
     <>
-      {(snapshot || showSessionStart || controls?.canRefresh) && (
+      {(snapshot || showSessionStart || controls) && (
         <div class="mcp-server-header">
           {snapshot
             ? snapshot.live
@@ -73,11 +73,12 @@ export function McpServerList({
             : showSessionStart
               ? "From session start"
               : null}
-          {controls?.canRefresh && (
+          {controls && (
             <button
               type="button"
               class="btn btn-background"
-              disabled={refreshing}
+              disabled={refreshing || controls.refreshRefusal !== undefined}
+              title={controls.refreshRefusal}
               onClick={() => void refresh()}
             >
               Refresh
@@ -94,8 +95,17 @@ export function McpServerList({
       <ul class="init-detail-list mcp-server-list">
         {rows.map((server) => {
           const { label, color } = states[server.state];
-          const canAct = !!snapshot?.live && !server.reserved;
+          const staleRefusal = snapshot?.live
+            ? undefined
+            : "Refresh MCP server status first";
           const disabled = server.state === "disabled";
+          const reconnectRefusal =
+            controls?.reconnectRefusal ??
+            staleRefusal ??
+            (disabled
+              ? "Enable this MCP server before reconnecting"
+              : undefined);
+          const toggleRefusal = controls?.toggleRefusal ?? staleRefusal;
           const write = controls?.rowWrites.get(server.name);
           const pending = !!write && write.error === undefined;
           const error = write?.error;
@@ -117,21 +127,23 @@ export function McpServerList({
                 )}
                 {error && <div style={{ color: "var(--error)" }}>{error}</div>}
               </div>
-              {canAct && controls?.canReconnect && !disabled && (
+              {!server.reserved && controls && (
                 <button
                   type="button"
                   class="btn btn-background mcp-server-reconnect"
-                  disabled={pending}
+                  disabled={pending || reconnectRefusal !== undefined}
+                  title={reconnectRefusal}
                   onClick={() => void controls.reconnect?.(server.name)}
                 >
                   Reconnect
                 </button>
               )}
-              {canAct && controls?.canToggle && (
+              {!server.reserved && controls && (
                 <button
                   type="button"
                   class="btn btn-background mcp-server-toggle"
-                  disabled={pending}
+                  disabled={pending || toggleRefusal !== undefined}
+                  title={toggleRefusal}
                   onClick={() => void controls.toggle?.(server.name, disabled)}
                 >
                   {disabled ? "Enable" : "Disable"}
@@ -142,7 +154,8 @@ export function McpServerList({
         })}
       </ul>
       {snapshot?.live &&
-        controls?.canToggle &&
+        controls &&
+        controls.toggleRefusal === undefined &&
         rows.some((row) => !row.reserved) && (
           <p>
             {snapshot.toggle_persistence ??

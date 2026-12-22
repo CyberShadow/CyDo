@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { taskDirPath } from "../lib/backend";
-import { test, expect, enterSession, sendMessage } from "./fixtures";
+import { test, expect, enterSession, sendMessage, waitForTaskAlive } from "./fixtures";
 
 test("subtask auto-ends after satisfying missing-outputs retry", async ({ page }) => {
   let childTid: number | null = null;
@@ -130,12 +130,12 @@ test("a resumed subtask stays open until End runs output enforcement", { tag: "@
 
   await subtaskItem.click();
   await expect(subtaskItem).toHaveClass(/\bactive\b/);
-  await expect(resume).toBeVisible();
+  await expect(resume).toBeEnabled();
   await expect(missingOutputs).toHaveCount(0);
   expect(existsSync(outputPath)).toBe(true);
 
   await resume.click();
-  await expect(end).toBeVisible();
+  await waitForTaskAlive(page, true);
 
   const doneMessages = subtaskMessages.getByText("Done.", { exact: true });
   const doneCountBeforeRemoval = await doneMessages.count();
@@ -151,7 +151,7 @@ test("a resumed subtask stays open until End runs output enforcement", { tag: "@
 
   await end.click();
 
-  await expect(resume).toBeVisible();
+  await waitForTaskAlive(page, false);
   await expect(
     subtaskItem.locator(".task-type-icon.completed, .task-type-icon.resumable"),
   ).toBeVisible();

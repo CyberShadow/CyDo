@@ -69,7 +69,7 @@ describe("task panel disk usage", () => {
   it("disables cleanup with a reason when paused", () => {
     const { button } = panel({
       diskUsage: { ...reading, view: diskUsageView },
-      paused: true,
+      diskCleanupRefusal: "Task is paused",
       canRequestCleanup: false,
     });
     expect(button.disabled).toBe(true);

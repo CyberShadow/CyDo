@@ -42,5 +42,5 @@ test("session stop shows resume button", async ({ page, agentType }) => {
   });
 
   await killSession(page, agentType);
-  await expect(page.locator(".btn-banner-resume")).toBeVisible();
+  await expect(page.locator(".btn-banner-resume")).toBeEnabled();
 });

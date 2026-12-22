@@ -7,11 +7,13 @@ import {
   assistantText,
   responseTimeout,
   currentTaskTid,
+  waitForTaskAlive,
   chooseUndo,
   openUndoMenu,
   type Page,
 } from "./fixtures";
 import { withTestAgentEnvironment } from "../lib/config";
+import type { TasksResumeMessage } from "../../web/src/protocol";
 
 test.use({
   cydoConfig: async ({}, use) => {
@@ -92,42 +94,74 @@ test(
 test(
   "keeps the expanded history window after a WebSocket reconnect",
   { tag: ["@claude-only", "@codex-only"] },
-  async ({ page, agentType }) => {
+  async ({ page, context, agentType }) => {
     let closeSocket: (() => Promise<void>) | undefined;
-    let connections = 0;
+    let openReconnect: (() => void) | undefined;
     const historyStarts: number[] = [];
     const historyResumes: number[] = [];
+    const catalogResumes: TasksResumeMessage[] = [];
+    let holdFrames = false;
+    const heldFrames: (() => void)[] = [];
     let reconnectSocket = false;
     await page.routeWebSocket(
       (url) => url.pathname === "/_/ws",
       (socket) => {
-        const server = socket.connectToServer();
-        connections++;
-        closeSocket = () => socket.close();
-        if (reconnectSocket) {
+        if (!reconnectSocket) {
+          socket.connectToServer();
+          closeSocket = () => socket.close();
+          return;
+        }
+        openReconnect = () => {
+          const server = socket.connectToServer();
           server.onMessage((message) => {
             const frame = JSON.parse(message.toString());
             if (frame.type === "task_history_start")
               historyStarts.push(frame.tid);
             if (frame.type === "task_history_resume")
               historyResumes.push(frame.tid);
+            if (holdFrames) {
+              heldFrames.push(() => socket.send(message));
+              return;
+            }
             socket.send(message);
+            if (frame.type === "tasks_resume") {
+              holdFrames = true;
+              catalogResumes.push(frame);
+            }
           });
-        }
+        };
       },
     );
     const timeout = responseTimeout(agentType);
     await openWindow(page, timeout);
+    const tid = currentTaskTid(page);
+    await waitForTaskAlive(page, true, tid);
     const loadAll = page.getByTestId("history-load-all");
     await loadAll.click();
     await expect(assistantText(page, markers[0])).toBeVisible({ timeout });
     await expect(loadAll).toHaveCount(0);
 
-    const before = connections;
     if (!closeSocket) throw new Error("CyDo WebSocket route was not captured");
     reconnectSocket = true;
     await closeSocket();
-    await expect.poll(() => connections, { timeout }).toBeGreaterThan(before);
+    await expect.poll(() => openReconnect, { timeout }).toBeDefined();
+    const peer = await context.newPage();
+    await enterSession(peer);
+    await replyWith(peer, "created-while-disconnected", timeout);
+    const changedTid = currentTaskTid(peer);
+    await waitForTaskAlive(peer, true, changedTid);
+    openReconnect!();
+    await expect
+      .poll(
+        () =>
+          catalogResumes.flatMap((frame) => frame.tasks.map(({ tid }) => tid)),
+        { timeout },
+      )
+      .toContain(changedTid);
+    await waitForTaskAlive(page, true, changedTid);
+    for (const send of heldFrames) send();
+    holdFrames = false;
+    await peer.close();
     await expect.poll(() => historyResumes.length, { timeout }).toBe(1);
     await expect(loadAll).toHaveCount(0);
     await expect(assistantText(page, markers[0])).toBeVisible({ timeout });

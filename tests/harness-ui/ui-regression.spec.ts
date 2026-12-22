@@ -277,7 +277,7 @@ test(
     if (agentType === "claude") {
       await expect(
         page.locator(".btn-banner-resume:visible").first(),
-      ).toBeVisible();
+      ).toBeEnabled();
     }
 
     const parentItem = page.locator(`.sidebar-item[data-tid="${parentTid}"]`);

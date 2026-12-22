@@ -1,3 +1,4 @@
+import { admits } from "../../web/src/taskProjections";
 import assert from "node:assert/strict";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { readCopilotProxyLog } from "../../web/src/test-support/appendLogs";
@@ -250,8 +251,8 @@ for (const mode of ["sync", "background"]) {
             const task = client.tasks.get(child);
             return (
               task?.isProcessing &&
-              task.actionRefusals?.send === null &&
-              task.actionRefusals.interrupt === null
+              admits(task, "send") &&
+              admits(task, "interrupt")
             );
           },
         );
@@ -345,7 +346,7 @@ harnessTest(
     await client.waitForTurnIdle(
       child,
       (task) =>
-        task.actionRefusals?.stop === null &&
+        admits(task, "stop") &&
         typeof task.actionRefusals?.interrupt === "string",
     );
     await expect(
@@ -367,7 +368,7 @@ harnessTest(
 function waitForChildInput(client: HarnessClient, tid: number) {
   return client.waitForTurnIdle(
     tid,
-    (task) => task.actionRefusals?.send === null,
+    (task) => admits(task, "send"),
   );
 }
 
@@ -504,7 +505,7 @@ harnessTest(
       child = await subagentTask(client, owner);
       await client.waitFor("running child accepts input", () => {
         const task = client.tasks.get(child);
-        return task?.isProcessing && task.actionRefusals?.send === null;
+        return task?.isProcessing && admits(task, "send");
       });
       const cursor = client.frames.length;
       correlation = client.sendMessage(child, prompt);
@@ -717,7 +718,7 @@ for (const mode of ["promoted", "background"]) {
         const child = await subagentTask(client, owner);
         await client.waitFor(
           "running child is interruptible",
-          () => client.tasks.get(child)?.actionRefusals?.interrupt === null,
+          () => admits(client.tasks.get(child), "interrupt"),
         );
         const { itemId } = await client.waitForOne("owner's task call", () =>
           client.toolBlocks(owner, "copilot/task"),
@@ -964,7 +965,7 @@ harnessTest(
       await client.waitFor(
         "running child disables owner history operations",
         () =>
-          client.tasks.get(child)?.actionRefusals?.interrupt === null &&
+          admits(client.tasks.get(child), "interrupt") &&
           client.tasks.get(owner)?.historyOperations?.compact?.ready !== true,
       );
       const reason =
@@ -1008,7 +1009,7 @@ harnessTest(
     );
     await client.waitFor("owner Fork and Undo become available again", () => {
       const actionRefusals = client.tasks.get(owner)?.actionRefusals;
-      return actionRefusals?.fork === null && actionRefusals.undo === null;
+      return actionRefusals !== undefined && actionRefusals.fork == null && actionRefusals.undo == null;
     });
     await expectReply(client, owner, "root-mutation-anchor");
   },
