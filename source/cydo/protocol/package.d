@@ -1605,7 +1605,7 @@ struct ConditionCheck
 	@JSONOptional bool timed_out;
 	@WireSemantics(`Launch failure message; empty when the probe ran.`)
 	@JSONOptional string launch_error;
-	@WireSemantics(`Combined stdout and stderr, cut at wait_until.max_output_bytes and made valid UTF-8.`)
+	@WireSemantics(`The last wait_until.max_output_bytes of combined stdout and stderr, made valid UTF-8.`)
 	string output;
 	@JSONOptional bool truncated;
 }

@@ -144,13 +144,14 @@ final class ConditionWaits
 				onExpired();
 				return;
 			}
-			auto expires = deadlineAt == long.max ? Nullable!MonoTime.init
-				: Nullable!MonoTime(sampled + remaining.msecs);
-			slot.probe = new ConditionProbe(launch.launch, command, timeout,
+			auto expires = sampled + timeout;
+			if (deadlineAt != long.max)
+				expires = min(expires, sampled + remaining.msecs);
+			slot.probe = new ConditionProbe(launch.launch, command, Nullable!MonoTime(expires),
 				cast(size_t) host.currentConfig().wait_until.max_output_bytes, (ProbeResult result) {
 					probes.remove(tid);
 					done(result);
-				}, () => launch.release(), expires);
+				}, () => launch.release());
 		}, (Exception error) {
 			if (probes.get(tid, null) !is slot)
 				return;

@@ -1352,8 +1352,8 @@ workspaces: {}
 ##   Used when WaitUntil omits interval. Default: 5 minutes.
 ## check_timeout: Positive duration in whole seconds. Wall-clock timeout for
 ##   each condition check. Default: 1 minute.
-## max_output_bytes: Positive integer number of bytes kept from combined
-##   stdout and stderr of each check. Default: 16384 (16 KiB).
+## max_output_bytes: Positive integer number of bytes kept from the end of
+##   combined stdout and stderr of each check. Default: 16384 (16 KiB).
 # wait_until:
 #   min_interval: {minutes: 1}
 #   default_interval: {minutes: 5}

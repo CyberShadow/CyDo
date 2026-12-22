@@ -3,7 +3,6 @@ module cydo.workflow.sessions.condition_probe;
 import cydo.foundation.json : isOwnedJson;
 version (unittest) import cydo.runtime.launch.types : testLaunch;
 import core.time : Duration, MonoTime;
-import std.algorithm : min;
 import std.datetime : Clock;
 import std.encoding : sanitize;
 import std.typecons : Nullable;
@@ -39,18 +38,24 @@ ConditionCheckOutcome classify(int exitCode, string signal, bool timedOut, bool 
 
 private string capSanitizedOutput(string raw, size_t maxBytes, bool alreadyTruncated, out bool truncated)
 {
+	// A truncated tail can start inside a character, whose up to 3 remaining
+	// bytes must not be sanitized into a replacement character.
+	if (alreadyTruncated)
+		foreach (i; 0 .. 3)
+			if (raw.length && (raw[0] & 0xC0) == 0x80)
+				raw = raw[1 .. $];
 	auto clean = sanitize(raw);
 	if (clean.length <= maxBytes)
 	{
 		truncated = alreadyTruncated;
 		return clean;
 	}
-	// Walk back from maxBytes to a UTF-8 code-point start byte (not 10xxxxxx).
-	size_t cut = maxBytes;
-	while (cut > 0 && (clean[cut] & 0xC0) == 0x80)
-		--cut;
+	// Cut forward from the last maxBytes to a UTF-8 code-point start byte (not 10xxxxxx).
+	size_t cut = clean.length - maxBytes;
+	while (cut < clean.length && (clean[cut] & 0xC0) == 0x80)
+		++cut;
 	truncated = true;
-	return clean[0 .. cut];
+	return clean[cut .. $];
 }
 
 final class ConditionProbe
@@ -66,30 +71,27 @@ final class ConditionProbe
 	private bool settled;
 
 	/// Spawns the command in the task sandbox as its own process group
-	/// (TerminalProcess(ownProcessGroup: true), stdout+stderr combined, byte cap),
-	/// arms a wall-clock timer that SIGKILLs the group, and fulfils `done` exactly once.
+	/// (TerminalProcess(ownProcessGroup: true), stdout+stderr combined, keeping the
+	/// last maxOutputBytes), arms a timer that SIGKILLs the group at `expires`
+	/// (none when null), and fulfils `done` exactly once.
 	/// `release` runs exactly once on exit, cancel, or launch failure.
 	version (unittest)
 	this(string[] prefix, string command, Duration timeout, size_t maxOutputBytes,
-		void delegate(ProbeResult) done, void delegate() release = null,
-		Nullable!MonoTime deadline = Nullable!MonoTime.init)
-	{
-		this(testLaunch(unscopedWrapper: prefix).launch, command, timeout, maxOutputBytes, done, release, deadline);
-	}
-
-	this(ProcessLaunch launch, string command, Duration timeout, size_t maxOutputBytes,
-		void delegate(ProbeResult) done, void delegate() release = null,
-		Nullable!MonoTime deadline = Nullable!MonoTime.init)
+		void delegate(ProbeResult) done, void delegate() release = null)
 	{
 		assert(timeout > Duration.zero, "ConditionProbe timeout must be positive");
+		this(testLaunch(unscopedWrapper: prefix).launch, command,
+			Nullable!MonoTime(MonoTime.currTime() + timeout), maxOutputBytes, done, release);
+	}
+
+	this(ProcessLaunch launch, string command, Nullable!MonoTime expires, size_t maxOutputBytes,
+		void delegate(ProbeResult) done, void delegate() release = null)
+	{
 		this.done = done;
 		this.release = release;
 		this.maxOutputBytes = maxOutputBytes;
 
-		const started = MonoTime.currTime();
-		const timeoutAt = started + timeout;
-		const expires = deadline.isNull ? timeoutAt : min(timeoutAt, deadline.get);
-		if (expires <= started)
+		if (!expires.isNull && expires.get <= MonoTime.currTime())
 		{
 			completeWithoutProcess(ConditionCheck(outcome: ConditionCheckOutcome.error,
 				finished_at: stdTimeToUnixMillis(Clock.currStdTime), exit_code: -1, timed_out: true));
@@ -100,7 +102,7 @@ final class ConditionProbe
 			auto invocation = SpawnInvocation.forTask(launch, ["/bin/sh", "-c", command],
 				TaskSpawnOptions(reportBwrapChild: false, scoped: false));
 			proc = new TerminalProcess(invocation, maxOutputBytes,
-				ownProcessGroup: true, killGroupOnLeaderExit: true);
+				ownProcessGroup: true, killGroupOnLeaderExit: true, keepOutputTail: true);
 		}
 		catch (Exception e)
 		{
@@ -110,8 +112,11 @@ final class ConditionProbe
 		}
 
 		proc.onExit = &onProcessExit;
-		timer = new TimerTask((Timer, TimerTask) { onTimeout(); });
-		mainTimer.add(timer, expires);
+		if (!expires.isNull)
+		{
+			timer = new TimerTask((Timer, TimerTask) { onTimeout(); });
+			mainTimer.add(timer, expires.get);
+		}
 	}
 
 	private void completeWithoutProcess(ConditionCheck check)
@@ -337,10 +342,10 @@ unittest
 		assert(doneCount == 1);
 		assert(got.check.truncated);
 		assert(got.check.output.length == 10);
-		assert(got.check.output == "0123456789");
+		assert(got.check.output == "abcdefghij");
 	}
 
-	// Split multi-byte UTF-8: cap 7 on "abcdef€zz" must not expand past cap.
+	// Split multi-byte UTF-8: cap 4 on "abcdef€zz" starts inside "€" and must not expand past cap.
 	{
 		ProbeResult got;
 		int doneCount;
@@ -351,7 +356,7 @@ unittest
 			[],
 			`printf 'abcdef\342\202\254zz'`,
 			hangTimeout,
-			7,
+			4,
 			(ProbeResult r) {
 				got = r;
 				++doneCount;
@@ -362,9 +367,31 @@ unittest
 
 		assert(doneCount == 1);
 		assert(got.check.truncated);
-		assert(got.check.output.length <= 7);
+		assert(got.check.output.length <= 4);
 		validate(got.check.output);
-		assert(got.check.output == "abcdef");
+		assert(got.check.output == "zz");
+	}
+
+	// Cap 4 keeps the last 3 bytes of a 4-byte character: they are dropped, not replaced.
+	{
+		ProbeResult got;
+		auto watchdog = setTimeout({ assert(false, "4-byte utf8 split probe timed out"); }, hangTimeout);
+		scope (exit) if (watchdog.isWaiting()) watchdog.cancel();
+
+		new ConditionProbe(
+			[],
+			`printf 'abc\360\237\230\200!'`,
+			hangTimeout,
+			4,
+			(ProbeResult r) {
+				got = r;
+				watchdog.cancel();
+			},
+		);
+		socketManager.loop();
+
+		assert(got.check.truncated);
+		assert(got.check.output == "!", got.check.output);
 	}
 
 	// Malformed 1-byte output with cap 1: U+FFFD (3 bytes) exceeds cap, so output is cut to <= cap and truncated=true.
@@ -394,7 +421,7 @@ unittest
 		assert(got.check.output == "");
 	}
 
-	// Malformed byte after ASCII with cap 2: sanitized "a\uFFFD" (4 bytes) cuts cleanly to "a" (1 byte <= 2).
+	// Malformed byte before ASCII with cap 2: sanitized "\uFFFDa" (4 bytes) cuts cleanly to "a" (1 byte <= 2).
 	{
 		ProbeResult got;
 		int doneCount;
@@ -403,7 +430,7 @@ unittest
 
 		new ConditionProbe(
 			[],
-			`printf 'a\377'`,
+			`printf '\377a'`,
 			hangTimeout,
 			2,
 			(ProbeResult r) {
@@ -420,6 +447,49 @@ unittest
 		validate(got.check.output);
 		assert(got.check.output == "a");
 	}
+}
+
+@("ConditionProbe keeps the last bytes of output read in many chunks")
+unittest
+{
+	ProbeResult got;
+	auto watchdog = setTimeout({ assert(false, "chunked output probe timed out"); }, hangTimeout);
+	scope (exit) if (watchdog.isWaiting()) watchdog.cancel();
+
+	// Far more than twice the cap, written in separate chunks.
+	new ConditionProbe(
+		[],
+		"i=0; while [ $i -lt 40 ]; do i=$((i+1)); printf 'chunk%03d\\n' $i; sleep 0.005; done",
+		hangTimeout,
+		20,
+		(ProbeResult r) {
+			got = r;
+			watchdog.cancel();
+		},
+	);
+	socketManager.loop();
+
+	assert(got.check.truncated);
+	assert(got.check.output == "k038\nchunk039\nchunk040\n"[$ - 20 .. $]);
+}
+
+@("A ConditionProbe without expiry runs until the command exits")
+unittest
+{
+	ProbeResult got;
+	auto watchdog = setTimeout({ assert(false, "unexpiring probe timed out"); }, hangTimeout);
+	scope (exit) if (watchdog.isWaiting()) watchdog.cancel();
+
+	auto launch = testLaunch().launch;
+	auto probe = new ConditionProbe(launch, "sleep 0.1; exit 0", Nullable!MonoTime.init, 1024,
+		(ProbeResult r) {
+			got = r;
+			watchdog.cancel();
+		});
+	assert(probe.timer is null);
+	socketManager.loop();
+
+	assert(got.check.outcome == ConditionCheckOutcome.met && !got.check.timed_out);
 }
 
 @("ConditionProbe timeout SIGKILLs the entire process group with no live survivors")

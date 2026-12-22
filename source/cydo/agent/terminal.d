@@ -31,7 +31,7 @@ version (Windows)
 		}
 
 		this(SpawnInvocation launch, size_t outputByteLimit, bool ownProcessGroup = false,
-			bool killGroupOnLeaderExit = false)
+			bool killGroupOnLeaderExit = false, bool keepOutputTail = false)
 		{
 			throw unsupported();
 		}
@@ -133,6 +133,7 @@ class TerminalProcess
 	private bool truncated_;
 	private ubyte[] outputBuf;
 	private size_t outputByteLimit_;
+	private bool keepOutputTail_;
 
 	version (unittest) private static void delegate(int) launchFaultForTest;
 
@@ -158,9 +159,11 @@ class TerminalProcess
 		}
 	}
 
+	/// `keepOutputTail` keeps the last `outputByteLimit` bytes instead of the first.
 	this(SpawnInvocation launch, size_t outputByteLimit, bool ownProcessGroup = false,
-		bool killGroupOnLeaderExit = false)
+		bool killGroupOnLeaderExit = false, bool keepOutputTail = false)
 	{
+		keepOutputTail_ = keepOutputTail;
 		launchLease = launch.holdLaunch();
 		scope (failure)
 			if (launchLease !is null)
@@ -193,6 +196,16 @@ class TerminalProcess
 		io.parentStdout.close();
 
 		outConn.handleReadData = (Data data) {
+			if (keepOutputTail_)
+			{
+				outputBuf ~= cast(ubyte[]) data.toGC();
+				if (outputBuf.length > outputByteLimit_)
+					truncated_ = true;
+				// Trim in batches so that each byte is copied a bounded number of times.
+				if (outputBuf.length / 2 > outputByteLimit_)
+					outputBuf = outputBuf[$ - outputByteLimit_ .. $].dup;
+				return;
+			}
 			if (truncated_)
 				return;
 			auto bytes = cast(ubyte[]) data.toGC();
@@ -265,7 +278,13 @@ class TerminalProcess
 	}
 
 	/// Buffered output as UTF-8 string.
-	string output() { return outputBuf.length > 0 ? cast(string) outputBuf : ""; }
+	string output()
+	{
+		if (outputBuf.length == 0)
+			return "";
+		return cast(string) (outputBuf.length > outputByteLimit_
+			? outputBuf[$ - outputByteLimit_ .. $] : outputBuf);
+	}
 
 	/// Whether the output byte limit was reached.
 	@property bool truncated() { return truncated_; }
