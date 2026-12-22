@@ -54,7 +54,6 @@ import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot, archiveTaskSnapshot;
 import cydo.workflow.workspace.project_repos : ProjectRepoRegistry;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver, TaskPathResolverHost;
-import cydo.workflow.sessions.disk_usage : measureDiskUsageAsync;
 import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost, WorktreePreparationFailure;
 import cydo.web.client_hub : ClientHub;
 import cydo.runtime.launch.control_directory : controlDirectory, prepareControlDirectory;
@@ -958,8 +957,7 @@ class App
 			hasPendingChildQuestion: &workflowTools.hasPendingChildQuestion,
 			sendPendingChildAnswerReminder: &workflowTools.sendPendingChildAnswerReminder,
 			failPresentedChildQuestions: &workflowTools.failPresentedChildQuestions,
-			evaluateDiskUsage: (tid, baseline) =>
-				measureDiskUsageAsync(taskSessionRunner.diskScanInput(tid, baseline)),
+			sendScheduledDiskCleanup: &workflowTools.sendScheduledDiskCleanup,
 			finalizeCompletedSubTask: &workflowTools.finalizeCompletedSubTask,
 			recordChildTerminal: &workflowTools.recordChildTerminal,
 			failSessionQuestionsOnExit: &workflowTools.failSessionQuestionsOnExit,
@@ -1136,6 +1134,7 @@ class App
 			recoverLastActive();
 			seedCatalog();
 		}, () => resumeInFlightTasks(noResumeTasks));
+		taskSessionRunner.refreshDailyDiskCleanup();
 		transport.startHttpServer(serverEnv.tlsIdentity, serverEnv.tlsKeyOrPassword);
 		auto listenSocket = serverEnv.listenSocket;
 		auto listenAddress = serverEnv.listenAddressOrDefault;
@@ -2133,17 +2132,7 @@ class App
 		taskMutationService.handleEditRawEvent((Data data) => clientHub.reply(ws, data), json);
 	}
 
-	/// Send a user message to a task's agent session.
-	///
-	/// This is the sole entry point for delivering messages to an agent. It
-	/// writes the message to the agent's stdin and flips the task into the
-	/// "processing" state (yellow dot in the UI), which is later cleared when
-	/// the agent emits a `result` event or the process exits.
-	/// Broadcast an unconfirmed user message to subscribed clients and send it to the
-	/// agent.  Every code path that delivers a message must use this method so
-	/// that (a) the UI sees a pending bubble immediately and (b) processing
-	/// state stays consistent.
-	///
+	/// Send a message and publish the unconfirmed UI entry when accepted.
 	/// `broadcastContent` — if non-null, broadcast this to the UI instead of
 	/// `content`.  Use this when the agent receives a rendered prompt template
 	/// but the UI should display the user's original text.
@@ -2204,32 +2193,35 @@ class App
 		assert(binding !is null && binding.session is target,
 			"Message target must be the task's mapped session");
 		const claude = agent.driver == AgentDriver.claude;
-		if (claude)
-		{
-			assert(!td.history.isDriverServed);
-			const lineage = td.history.lineage;
-			historyPipeline.ensureHistoryLoaded(tid);
-			if (source == MessageSource.user && td.history.lineage != lineage)
-				return resolve(SubmissionOutcome(new SubmissionHistoryCancelled(
-					"Submission was cancelled because task history changed")));
-		}
-
-		// --- send to agent ---
-		if (auto refusal = refuseUnacceptedImages(content, target))
-			return resolve(SubmissionOutcome(refusal));
-		auto submissionGeneration = td.history.generation;
+		ulong submissionGeneration;
 		string nativeSubmissionUuid;
-		if (claude && browserOriginated)
+		try
 		{
-			nativeSubmissionUuid = nonce;
-			auto uuids = jsonlTracker.persistedClaudeUserUuids(tid);
-			// A remapped send's correlation is scoped to this process. Claude
-			// persists the native UUID alone, so a restart before ack loses it.
-			while (uuids.containsUser(nativeSubmissionUuid) || td.nativeSubmission(nativeSubmissionUuid).found)
+			if (claude)
+			{
+				assert(!td.history.isDriverServed);
+				const lineage = td.history.lineage;
+				historyPipeline.ensureHistoryLoaded(tid);
+				if (source == MessageSource.user && td.history.lineage != lineage)
+					return resolve(SubmissionOutcome(new SubmissionHistoryCancelled(
+						"Submission was cancelled because task history changed")));
+			}
+			if (auto refusal = refuseUnacceptedImages(content, target))
+				return resolve(SubmissionOutcome(refusal));
+			submissionGeneration = td.history.generation;
+			if (claude && browserOriginated)
+			{
+				nativeSubmissionUuid = nonce;
+				auto uuids = jsonlTracker.persistedClaudeUserUuids(tid);
+				// Avoid reusing a native UUID persisted before an acknowledgement.
+				while (uuids.containsUser(nativeSubmissionUuid) || td.nativeSubmission(nativeSubmissionUuid).found)
+					nativeSubmissionUuid = randomUUID().toString();
+			}
+			else if (claude)
 				nativeSubmissionUuid = randomUUID().toString();
 		}
-		else if (claude)
-			nativeSubmissionUuid = randomUUID().toString();
+		catch (Exception error)
+			return resolve(SubmissionOutcome(error));
 		if (nativeSubmissionUuid.length > 0)
 			td.reserveNativeSubmission(nativeSubmissionUuid, browserOriginated, submissionGeneration, nonce,
 				taskSessionRunner.sleepWakeConfirmation(tid, target));
@@ -2317,6 +2309,8 @@ class App
 		catch (Exception e)
 		{
 			releaseReservation();
+			if (receiptCommitFailure is e)
+				throw e;
 			return resolve(SubmissionOutcome(e));
 		}
 
@@ -3381,6 +3375,8 @@ class App
 
 	private void taskTypesInstalled(string projectPath)
 	{
+		if (taskSessionRunner !is null)
+			taskSessionRunner.refreshDailyDiskCleanup();
 		if (taskList.publisher is null)
 			return;
 		foreach (tid, ref task; tasks)

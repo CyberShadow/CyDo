@@ -77,7 +77,7 @@ task_types:
 ```
 
 Null inherits, so cancel a default with an explicit value such as
-`on_exit: true`. Shipped types set few of these fields, but where they do, a
+`daily: ""`. Shipped types set few of these fields, but where they do, a
 default does not change them: `verify` keeps `memory: true`.
 
 ### Automatic reload

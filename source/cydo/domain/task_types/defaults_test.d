@@ -3,7 +3,7 @@ module cydo.domain.task_types.defaults_test;
 
 version (unittest):
 
-import std.algorithm : canFind;
+import std.algorithm : canFind, sort;
 import std.exception : collectException;
 import std.file : mkdirRecurse, readText, write;
 import std.path : buildPath, dirName;
@@ -66,7 +66,7 @@ task_types:
   off: {enabled: false, disk_cleanup: garbage}
   revived: {}
 END");
-	f.put(f.userPack, "task_type_defaults: {disk_cleanup: {threshold_bytes: 3}, status_file: 'no', memory: true}\n");
+	f.put(f.userPack, "task_type_defaults: {disk_cleanup: {threshold_bytes: 3, daily: '01:00'}, status_file: 'no', memory: true}\n");
 	f.put(f.user, q"END
 task_type_defaults:
   disk_cleanup: {on_exit: false, threshold_bytes: 5}
@@ -90,13 +90,13 @@ END");
 
 	const off = SetInfo!bool(false, true), on = SetInfo!bool(true, true);
 	// User file over user pack, field by field.
-	const inherited = tuple("yes", true, off, DiskCleanupConfig(false, 5));
+	const inherited = tuple("yes", true, off, DiskCleanupConfig(false, "01:00", 5));
 	void checkUserDefaults(string project)
 	{
 		foreach (type; ["blank", "plain", "nothing", "null_field", "null_leaf"])
 			assert(effective(catalog, project, type) == inherited, type);
-		assert(effective(catalog, project, "own") == tuple("no", false, on, DiskCleanupConfig(true, 5)));
-		assert(effective(catalog, project, "tuned") == tuple("yes", true, off, DiskCleanupConfig(false, 50)));
+		assert(effective(catalog, project, "own") == tuple("no", false, on, DiskCleanupConfig(true, "01:00", 5)));
+		assert(effective(catalog, project, "tuned") == tuple("yes", true, off, DiskCleanupConfig(false, "01:00", 50)));
 		foreach (type; ["off", "revived"])
 			assert(catalog.getTaskTypesForProject(project).byName(type) is null, type);
 	}
@@ -104,10 +104,10 @@ END");
 	{
 		// Project over user, field by field.
 		foreach (type; ["blank", "nothing", "revived", "local"])
-			assert(effective(catalog, a, type) == tuple("yes", false, off, DiskCleanupConfig(false, 7)), type);
+			assert(effective(catalog, a, type) == tuple("yes", false, off, DiskCleanupConfig(false, "01:00", 7)), type);
 		// A type value beats any default, whichever layer each comes from.
-		assert(effective(catalog, a, "plain") == tuple("yes", true, off, DiskCleanupConfig(true, 7)));
-		assert(effective(catalog, a, "tuned") == tuple("yes", true, off, DiskCleanupConfig(false, 50)));
+		assert(effective(catalog, a, "plain") == tuple("yes", true, off, DiskCleanupConfig(true, "01:00", 7)));
+		assert(effective(catalog, a, "tuned") == tuple("yes", true, off, DiskCleanupConfig(false, "01:00", 50)));
 	}
 
 	catalog.reloadGlobal();
@@ -184,17 +184,19 @@ unittest
 	check(block("bogus: 1"), file ~ "(2:2): " ~ key ~ ".bogus: " ~ validKeys);
 	check(block("model_class: small"), file ~ "(2:2): " ~ key ~ ".model_class: " ~ validKeys);
 	check(nested("bogus: 1"), file ~ "(3:4): " ~ key ~ ".disk_cleanup.bogus: Key is not a valid member of this "
-		~ "section. There are 2 valid keys: on_exit, threshold_bytes");
+		~ "section. There are 3 valid keys: on_exit, daily, threshold_bytes");
 	check(block("disk_cleanup: false"), file ~ "(2:16): " ~ key
 		~ ".disk_cleanup: Expected to be a mapping (object), but is a scalar");
 	check("# user file\ntask_type_defaults: []\n", file ~ "(1:20): " ~ key
 		~ ": Expected to be a mapping (object), but is a sequence");
 	enum badThreshold = ".disk_cleanup.threshold_bytes: must be positive";
+	enum badDaily = ".disk_cleanup.daily: must be empty or a local time in HH:MM format";
 	foreach (shipped; [base, withDefaults])
 	{
 		check(nested("on_exit: 5"), file ~ "(3:13): " ~ key
 			~ ".disk_cleanup.on_exit: Expected a value tagged !!bool (boolean), but got !!int", shipped);
 		check(nested("on_exit: true\n    threshold_bytes: 0"), file ~ ":5: " ~ key ~ badThreshold, shipped);
+		check(nested("on_exit: true\n    daily: '8:00'"), file ~ ":5: " ~ key ~ badDaily, shipped);
 		check(block("memory: 5"), file ~ "(2:10): " ~ key
 			~ ".memory: Expected a value tagged !!bool (boolean), but got !!int", shipped);
 		check(block("memory: true\n  status_file: maybe"), file ~ ":4: " ~ key
@@ -208,46 +210,79 @@ unittest
 		~ "(5:28): task_types.two.disk_cleanup.on_exit: Expected a value tagged !!bool (boolean), but got !!int");
 	// Type "two" merges with the base's mapping, "four" exists in one layer only.
 	foreach (name; ["two", "four"])
-		check(block("memory: true") ~ "task_types:\n  " ~ name ~ ":\n    disk_cleanup:\n      on_exit: true\n"
-			~ "      threshold_bytes: 0\n", file ~ ":8: task_types." ~ name ~ badThreshold);
+	{
+		auto cleanup = block("memory: true") ~ "task_types:\n  " ~ name ~ ":\n    disk_cleanup:\n      on_exit: true\n      ";
+		check(cleanup ~ "threshold_bytes: 0\n", file ~ ":8: task_types." ~ name ~ badThreshold);
+		check(cleanup ~ "daily: '8:00'\n", file ~ ":8: task_types." ~ name ~ badDaily);
+	}
 
 	// The lower layer holds the bad value, and the higher one also sets disk_cleanup.
 	enum shippedFile = "defs/task-types.yaml";
-	check(nested("on_exit: true"), shippedFile ~ ":7: " ~ key ~ badThreshold,
-		base ~ "task_type_defaults:\n  disk_cleanup:\n    threshold_bytes: 0\n");
-	check(type("disk_cleanup: {on_exit: false}"), shippedFile ~ ":4: task_types.two" ~ badThreshold,
-		"task_types:\n  two:\n    disk_cleanup:\n      threshold_bytes: 0\n");
+	foreach (bad; [tuple("threshold_bytes: 0", badThreshold), tuple("daily: '8:00'", badDaily)])
+	{
+		check(nested("on_exit: true"), shippedFile ~ ":7: " ~ key ~ bad[1],
+			base ~ "task_type_defaults:\n  disk_cleanup:\n    " ~ bad[0] ~ "\n");
+		check(type("disk_cleanup: {on_exit: false}"), shippedFile ~ ":4: task_types.two" ~ bad[1],
+			"task_types:\n  two:\n    disk_cleanup:\n      " ~ bad[0] ~ "\n");
+	}
 	check(type("status_file: maybe"), "task type 'two': status_file must be yes or no, got 'maybe'");
 }
 
 @("A disabled type with bad disk cleanup values still loads")
 unittest
 {
-	foreach (block; ["", "task_type_defaults: {disk_cleanup: {on_exit: false}}\n"])
+	foreach (block; ["", "task_type_defaults: {disk_cleanup: {daily: '03:00'}}\n"])
 	{
 		auto config = composeTaskTypeLayers([TaskTypeLayerSource("a.yaml", block
-			~ "task_types: {off: {enabled: false, disk_cleanup: {threshold_bytes: 0}}, on: {}}\n")]);
+			~ "task_types: {off: {enabled: false, disk_cleanup: {daily: '8:00', threshold_bytes: 0}}, on: {}}\n")]);
 		assert(config.types.byName("off") is null && config.types.byName("on") !is null);
 	}
 }
 
-@("Disk cleanup lookup covers deleted types and projects that never loaded")
+@("Disk cleanup lookup covers deleted types and projects that never loaded, like the schedule")
 unittest
 {
 	auto scratch = TestDir("ttd");
 	auto f = Fixture(scratch.path);
-	f.put(f.shipped, "task_types: {worker: {}, own: {disk_cleanup: {on_exit: true}}}\n");
-	f.put(f.user, "task_type_defaults: {disk_cleanup: {on_exit: false, threshold_bytes: 5}}\n");
+	f.put(f.shipped, "task_types: {worker: {}, own: {disk_cleanup: {on_exit: true, daily: '05:00'}}}\n");
+	f.put(f.user, "task_type_defaults: {disk_cleanup: {on_exit: false, daily: '03:00', threshold_bytes: 5}}\n");
 	f.put(f.project("p"), "task_types: {worker: {bogus: 1}}\n");
 	auto catalog = f.catalog;
 	auto project = f.file("p");
 	assert(!catalog.hasTaskTypes(project) && catalog.loadError(project).length);
+	auto schedules = catalog.loadedDiskCleanupSchedules();
 	foreach (path; ["", project])
 	{
-		assert(catalog.diskCleanupFor(path, "worker") == DiskCleanupConfig(false, 5));
-		assert(catalog.diskCleanupFor(path, "gone") == DiskCleanupConfig(false, 5));
-		assert(catalog.diskCleanupFor(path, "own") == DiskCleanupConfig(true, 5));
+		assert(catalog.diskCleanupFor(path, "worker") == DiskCleanupConfig(false, "03:00", 5));
+		assert(catalog.diskCleanupFor(path, "gone") == DiskCleanupConfig(false, "03:00", 5));
+		assert(catalog.diskCleanupFor(path, "own") == DiskCleanupConfig(true, "05:00", 5));
+		foreach (type; ["worker", "gone", "own"])
+			assert(schedules.time(path, type) == catalog.diskCleanupFor(path, type).daily, type);
 	}
+}
+
+@("A type missing from the catalog uses the default daily time, an emptied one does not")
+unittest
+{
+	auto scratch = TestDir("ttd");
+	auto f = Fixture(scratch.path);
+	f.put(f.shipped, "task_types:\n  plain: {}\n  emptied: {disk_cleanup: {daily: ''}}\n  own: {disk_cleanup: {daily: '05:00'}}\n");
+	f.put(f.user, "task_type_defaults: {disk_cleanup: {daily: '03:00'}}\n");
+	f.put(f.project("p"), "task_type_defaults: {disk_cleanup: {daily: '04:00'}}\n");
+	auto catalog = f.catalog;
+	catalog.reloadGlobal();
+	catalog.reloadProject(f.file("p"));
+	auto schedules = catalog.loadedDiskCleanupSchedules();
+	foreach (test; [tuple("", "03:00"), tuple(f.file("p"), "04:00"), tuple(f.file("unloaded"), "03:00")])
+	{
+		assert(schedules.time(test[0], "plain") == test[1]);
+		assert(schedules.time(test[0], "gone") == test[1]);
+		assert(schedules.time(test[0], "emptied") == "");
+		assert(schedules.time(test[0], "own") == "05:00");
+	}
+	auto times = schedules.times();
+	times.sort();
+	assert(times == ["03:00", "04:00", "05:00"]);
 }
 
 @("Windows reports a WaitUntil default at the block")
@@ -264,12 +299,12 @@ unittest
 {
 	// Every accepted spelling of a default against every accepted spelling of a type value.
 	enum defaults = ["", "~", "{}", "{disk_cleanup: ~}", "{disk_cleanup: {}}",
-		"{disk_cleanup: {on_exit: ~, threshold_bytes: 1}}", "{\"disk_cleanup\": {\"on_exit\": false}}",
+		"{disk_cleanup: {on_exit: ~, daily: '01:00', threshold_bytes: 1}}", "{\"disk_cleanup\": {\"daily\": ''}}",
 		"{status_file: 'yes', memory: false, allow_wait_until: false}", "{allow_wait_until: ~, status_file: ~, memory: ~}",
 		"{<<: {memory: true, disk_cleanup: {on_exit: false}}}"];
-	enum values = ["", "~", "{}", "{disk_cleanup: }", "{disk_cleanup: {}}", "{disk_cleanup: {threshold_bytes: ~}}",
+	enum values = ["", "~", "{}", "{disk_cleanup: }", "{disk_cleanup: {}}", "{disk_cleanup: {daily: ~}}",
 		"{\"disk_cleanup\": {'on_exit': true}}", "{enabled: ~}", "{enabled: false}", "{enabled: false, disk_cleanup: 3}",
-		"{enabled: false, 5: x}", "{enabled: false, disk_cleanup: {5: x}}", "{<<: {disk_cleanup: {on_exit: false}}}",
+		"{enabled: false, 5: x}", "{enabled: false, disk_cleanup: {5: x}}", "{<<: {disk_cleanup: {daily: '02:00'}}}",
 		"{memory: ~, status_file: 'no', allow_wait_until: true}",
 		"{output_type: [report], creatable_tasks: {t: ~}, continuations: ~}", "!!null ''", "!!map {}"];
 	size_t bound;

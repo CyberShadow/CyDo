@@ -414,7 +414,12 @@ unittest
 		"\nThis request does not change your task’s result or instructions. When you are\n" ~
 		"done, end this turn with a one-line note about what you removed or kept, then\n" ~
 		"continue as you were."), manualBody);
-	assert(!minimalBody.endsWith("\n") && !manualBody.endsWith("\n"));
+	auto scheduledVars = diskCleanupVars(minimal, DiskCleanupTrigger.scheduled,
+		"/task", "/tmp/task", "", "/host-tmp/task", Nullable!SharedTmpExclusivity.init);
+	auto scheduledBody = prompts.readPromptFile("gates/disk_cleanup.md", project, scheduledVars);
+	assert(scheduledBody == ("CyDo’s daily disk usage check found files to review.\n" ~ common ~
+		"\nBriefly note what you removed or kept, then continue as you were."), scheduledBody);
+	assert(!minimalBody.endsWith("\n") && !manualBody.endsWith("\n") && !scheduledBody.endsWith("\n"));
 	enum managedWorktreeSentence = "CyDo manages this worktree directory, so leave it in place and clean up only stray files inside it.";
 	assert(!minimalBody.replace("\n", " ").canFind(managedWorktreeSentence), minimalBody);
 	assert(minimalBody.canFind("Task directory /task: 12 bytes"));

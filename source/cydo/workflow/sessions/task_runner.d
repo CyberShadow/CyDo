@@ -72,10 +72,11 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 import cydo.domain.policy.unsandboxed_command : effectiveUnsandboxedCommandExecution,
 	evaluateUnsandboxedCommandExecution, restrictivenessRank;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, appendYieldNote, checkYieldGates,
-	checkDiskCleanupGate, shouldEvaluateDiskCleanup, shouldRetryYieldGate, evaluateOutputGate,
+	checkDiskCleanupGate, diskCleanupVars, diskCleanupWarranted, DiskCleanupTrigger, shouldEvaluateDiskCleanup, shouldRetryYieldGate, evaluateOutputGate,
 	YieldProbeInput, YieldGitProbes;
 import cydo.runtime.storage.disk_usage : DiskScanInput, SharedTmpBaseline, snapshotSharedTmp;
-import cydo.workflow.sessions.disk_usage : DiskEvaluation, DiskUsageHost, buildDiskScanInput;
+import cydo.workflow.sessions.disk_usage : DiskEvaluation, DiskUsageHost, buildDiskScanInput, measureDiskUsageAsync;
+import cydo.workflow.sessions.daily_disk_cleanup : DailyDiskCleanup, DailyDiskCleanupClock;
 import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity, SharedTmpRuns;
 import cydo.domain.tasks.yield_gate : YieldGate;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
@@ -646,6 +647,7 @@ struct TaskSessionRunnerHost
 	void delegate(int tid, AgentSession target, const(BackgroundWork)[] running) sendBackgroundWorkReminder;
 	Promise!YieldGitProbes delegate(YieldProbeInput, YieldGitProbes delegate()) runYieldProbe;
 	Promise!DiskEvaluation delegate(int tid, immutable(SharedTmpBaseline) baseline) evaluateDiskUsage;
+	Promise!SubmissionOutcome delegate(int tid, AgentSession owner, string[string] vars) sendScheduledDiskCleanup;
 	bool delegate(int tid) finalizeCompletedSubTask;
 	bool delegate(int tid) recordChildTerminal;
 	void delegate(int tid, bool plannedContinuation) failSessionQuestionsOnExit;
@@ -969,6 +971,7 @@ class TaskSessionRunner
 		LiveModelState liveModel;
 	}
 	private SessionBinding[int] sessions_;
+	private DailyDiskCleanup dailyDiskCleanup_;
 	private LiveUsageBinding[int] liveUsageBindings_;
 	package(cydo) SharedTmpRuns sharedTmpRuns_;
 	private final class RunHostBinding
@@ -1071,6 +1074,8 @@ class TaskSessionRunner
 		assert(host.permissionSettings !is null, "Task session runner requires permissionSettings");
 		assert(host.resourceTids !is null, "Task session runner requires resourceTids");
 		host_ = host;
+		if (host_.evaluateDiskUsage is null)
+			host_.evaluateDiskUsage = (tid, baseline) => measureDiskUsageAsync(diskScanInput(tid, baseline));
 		if (host_.runYieldProbe is null)
 			host_.runYieldProbe = (YieldProbeInput, YieldGitProbes delegate() job) => threadAsync(job);
 		if (host_.runLaunchProbe is null)
@@ -1282,6 +1287,88 @@ class TaskSessionRunner
 					acceptResult, finishChecks, pass, fail);
 			});
 		}, &probeFailed).except(&failFast).ignoreResult();
+	}
+
+	void refreshDailyDiskCleanup()
+	{
+		auto schedules = host_.taskTypeCatalog.loadedDiskCleanupSchedules();
+		void due(string[] times)
+		{
+			dailyDiskCleanupDue(times, schedules);
+		}
+		if (dailyDiskCleanup_ is null)
+			dailyDiskCleanup_ = new DailyDiskCleanup(DailyDiskCleanupClock.local(), &due);
+		dailyDiskCleanup_.refresh(schedules.times(), &due);
+	}
+
+	private bool dailyDiskCleanupEligible(TaskData* task, AgentSession owner)
+	{
+		return !host_.shuttingDown() && task.firstSubmissionAccepted && !task.archived && !task.archiving && !task.paused
+			&& !task.treeKilled && !task.sessionKilled && !task.turns.endRequested
+			&& !task.hasPendingWait && !task.exitRequested
+			&& (task.parentTid == 0 || host_.isSingletonTask(task))
+			&& (task.status == TaskStatus.alive || task.status == TaskStatus.active || task.status == TaskStatus.waiting)
+			&& canWrite(task.tid, owner);
+	}
+
+	private void dailyDiskCleanupDue(string[] times, TaskTypeCatalog.DiskCleanupSchedules schedules)
+	{
+		foreach (tid; sessions_.keys)
+		{
+			auto task = requireTask(tid, "Mapped task must exist");
+			auto owner = sessionForTask(tid);
+			if (dailyDiskCleanupEligible(task, owner) && times.canFind(schedules.time(task.projectPath, task.taskType)))
+				scanScheduledDiskUsage(tid, owner);
+		}
+	}
+
+	private void scanScheduledDiskUsage(int tid, AgentSession owner)
+	{
+		void scanFailed(Exception error)
+		{
+			if (host_.getTask(tid) !is null && !host_.shuttingDown())
+				host_.appendTaskDiagnostic(tid, "Scheduled disk usage check failed", error.msg);
+		}
+		void sendFailed(Exception error)
+		{
+			if (host_.getTask(tid) !is null && !host_.shuttingDown())
+				host_.appendTaskDiagnostic(tid, "Failed to request scheduled disk cleanup", error.msg);
+		}
+		Promise!DiskEvaluation scan;
+		try
+			scan = host_.evaluateDiskUsage(tid, sharedTmpBaseline(tid));
+		catch (Exception error)
+			return scanFailed(error);
+		scan.then((DiskEvaluation evaluation) {
+			auto task = host_.getTask(tid);
+			if (task is null || !dailyDiskCleanupEligible(task, owner)
+				|| !diskCleanupWarranted(evaluation, diskCleanupConfig(task).threshold_bytes))
+				return resolve();
+			string[string] vars;
+			try
+			{
+				auto paths = diskDisplayPaths(tid);
+				vars = diskCleanupVars(evaluation, DiskCleanupTrigger.scheduled, paths.taskDir,
+					paths.temporaryDir, paths.sharedTmpDir, paths.hostTemporaryDir, liveSharedTmpExclusivity(tid));
+			}
+			catch (Exception error)
+			{
+				sendFailed(error);
+				return resolve();
+			}
+			return host_.sendScheduledDiskCleanup(tid, owner, vars).then((SubmissionOutcome outcome) {
+				if (outcome.rejection !is null)
+					sendFailed(outcome.rejection);
+			});
+		}, (Exception error) {
+			scanFailed(error);
+			return resolve();
+		}).except(&failFast).ignoreResult();
+	}
+
+	version (unittest) package(cydo) void runScheduledDiskCleanupForTest(int tid)
+	{
+		scanScheduledDiskUsage(tid, sessionForTask(tid));
 	}
 
 	struct DiskDisplayPaths
@@ -2934,6 +3021,8 @@ public:
 
 	void shutdownSessions()
 	{
+		if (dailyDiskCleanup_ !is null)
+			dailyDiskCleanup_.stop();
 		NativeHistorySourceOperation[] operationSnapshot;
 		foreach (operation; forkSourceOperations_)
 			operationSnapshot ~= operation;
@@ -9452,6 +9541,290 @@ version (unittest) private final class EndDialogTestAgent : ClaudeCodeAgent
 	}
 }
 
+version (unittest) private final class DailyDiskRunnerFixture
+{
+	import core.time : Duration, minutes;
+	import std.datetime : DateTime, SysTime, UTC;
+
+	TestDir scratch;
+	TaskTable tasks;
+	TaskData* task;
+	TaskSessionRunner runner;
+	YieldGateTestSession session;
+	int scans;
+	string[string][] sent;
+	long usage = 120;
+
+	SysTime now, deadline, nextAlarm;
+	void delegate() alarm;
+
+	this(string taskType = "worker")
+	{
+		enum tid = 1;
+		scratch = TestDir("daily-disk-cleanup");
+		auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path);
+		auto catalog = gitMetadataTaskCatalog(fixture,
+			"task_types: {worker: {disk_cleanup: {on_exit: false, daily: '08:00', threshold_bytes: 100}}, "
+			~ "high: {disk_cleanup: {daily: '08:00', threshold_bytes: 200}}}\n");
+		catalog.reloadGlobal();
+		tasks[tid] = TaskData(tid, "local", "");
+		task = &tasks[tid];
+		task.taskType = taskType;
+		task.agentName = "claude";
+		task.firstSubmissionAccepted = true;
+		task.status = TaskStatus.alive;
+		runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+			unrestrictedLaunchTestSandbox(), "", scratch.path);
+		auto agent = new YieldGateTestAgent;
+		configureControllableSessionHost(runner.host_, agent);
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
+		session = new YieldGateTestSession;
+		runner.mapTestSession(tid, session, agent);
+		runner.sharedTmpBaselines_[tid] = Rebindable!(immutable(SharedTmpBaseline)).init;
+		with (runner.host_)
+		{
+			inspectionSharedTmpPath = resolveSharedTmpPath;
+			ProcessLaunch launch;
+			launch.sandbox.sharedTmpPath = inspectionSharedTmpPath(tid);
+			task.installLaunch(launch);
+			runner.sharedTmpRuns_.start(launch.sandbox.sharedTmpPath, tid, (int) => 0);
+			isSingletonTask = (const TaskData*) => false;
+			pump = (int tid) => false;
+			hasLiveBatchOwner = (int tid) => false;
+			onTaskTurnCompletedAlive = (int tid) {};
+			sendPendingChildAnswerReminder = (int tid, AgentSession owner) => false;
+			evaluateDiskUsage = (int tid, immutable(SharedTmpBaseline) baseline) {
+				assert(tid == task.tid);
+				++scans;
+				DiskEvaluation evaluation;
+				evaluation.usage.taskBytes = usage;
+				evaluation.usage.totalBytes = usage;
+				return resolve(evaluation);
+			};
+			sendScheduledDiskCleanup = (int tid, AgentSession owner, string[string] vars) {
+				assert(tid == task.tid && owner is session);
+				sent ~= vars;
+				return resolve(SubmissionOutcome());
+			};
+		}
+		now = SysTime(DateTime(2026, 1, 2, 7, 59, 0), UTC());
+		deadline = now + 1.minutes;
+		runner.dailyDiskCleanup_ = new DailyDiskCleanup(DailyDiskCleanupClock(
+			() => now, (Duration delay, void delegate() callback) {
+				assert(alarm is null);
+				nextAlarm = now + delay;
+				alarm = callback;
+				return () { alarm = null; };
+			}), null);
+		runner.refreshDailyDiskCleanup();
+		assert(alarm !is null && nextAlarm == deadline);
+	}
+
+	void fireAlarm()
+	{
+		auto fire = alarm;
+		alarm = null;
+		fire();
+		drainNextTicks();
+	}
+
+	void due()
+	{
+		now = nextAlarm;
+		fireAlarm();
+	}
+
+	void finishTurn()
+	{
+		task.recordTurnResult(TurnResult.init);
+		runner.resettleIdle(task.tid);
+		drainNextTicks();
+	}
+}
+
+@("Daily disk cleanup scans an idle task above threshold without using its exit nag")
+unittest
+{
+	auto f = new DailyDiskRunnerFixture;
+	scope (exit) destroy(f);
+	auto nagged = f.task.naggedYieldGates;
+	f.due();
+	assert(f.scans == 1 && f.sent.length == 1);
+	assert(f.sent[0]["trigger"] == "scheduled" && f.sent[0]["total_bytes"] == "120");
+	assert(f.task.naggedYieldGates == nagged);
+
+	f.task.naggedYieldGates.mark(YieldGate.diskCleanup);
+	nagged = f.task.naggedYieldGates;
+	f.due();
+	assert(f.scans == 2 && f.sent.length == 2);
+	assert(f.task.naggedYieldGates == nagged);
+}
+
+@("Daily disk cleanup uses the threshold of each task type")
+unittest
+{
+	foreach (type; ["worker", "high"])
+	{
+		auto f = new DailyDiskRunnerFixture(type);
+		scope (exit) destroy(f);
+		f.due();
+		assert(f.scans == 1 && f.sent.length == (type == "worker" ? 1 : 0));
+	}
+}
+
+@("Schedule replacement or clearing at an elapsed deadline preserves the due check")
+unittest
+{
+	import core.time : minutes;
+	import std.file : write;
+
+	enum Reload { atDeadline, afterDeadline, afterDispatch }
+	foreach (busy; [false, true])
+	foreach (reload; [Reload.atDeadline, Reload.afterDeadline, Reload.afterDispatch])
+	foreach (replacement; ["", "09:00"])
+	{
+		auto f = new DailyDiskRunnerFixture;
+		scope (exit) destroy(f);
+
+		if (busy)
+			f.task.acceptTurn(f.runner.claimTurn(1, TurnPurpose.userWork));
+		// Reload can run on either side of the elapsed timer's callback.
+		f.now = reload == Reload.atDeadline ? f.deadline : f.deadline + 5.minutes;
+		if (reload == Reload.afterDispatch)
+		{
+			f.fireAlarm();
+			assert(f.scans == 1);
+		}
+		auto catalog = f.runner.host_.taskTypeCatalog;
+		write(buildPath(f.scratch.path, "defs", "task-types.yaml"),
+			"task_types: {worker: {disk_cleanup: {on_exit: false, daily: '"
+			~ replacement ~ "', threshold_bytes: 100}}}\n");
+		catalog.reloadGlobal();
+		f.runner.refreshDailyDiskCleanup();
+		drainNextTicks();
+		assert(f.scans == 1 && f.sent.length == 1);
+
+		if (busy)
+			f.finishTurn();
+		assert(f.scans == 1 && f.sent.length == 1);
+
+		if (replacement.length)
+		{
+			assert(f.alarm !is null && f.nextAlarm == f.deadline + 60.minutes);
+			f.due();
+			assert(f.scans == 2 && f.sent.length == 2);
+		}
+		else
+			assert(f.alarm is null);
+		f.runner.dailyDiskCleanup_.stop();
+	}
+}
+
+@("Daily disk cleanup dispatches to busy roots and singletons before their turns finish")
+unittest
+{
+	import cydo.domain.task_types.definition : SingletonDef;
+	import cydo.domain.tasks.audience : singletonOf;
+
+	const singletons = [SingletonDef(name: "worker-service", task_type: "worker")];
+	foreach (singleton; [false, true])
+	{
+		auto f = new DailyDiskRunnerFixture;
+		scope (exit) destroy(f);
+		f.task.parentTid = singleton ? -1 : 0;
+		f.task.entryPoint = singleton ? "worker-service" : null;
+		f.runner.host_.isSingletonTask = (const TaskData* task) => singletonOf(*task, singletons) !is null;
+		assert(f.runner.host_.isSingletonTask(f.task) == singleton);
+		f.task.status = TaskStatus.active;
+		f.task.acceptTurn(f.runner.claimTurn(f.task.tid, TurnPurpose.userWork));
+		f.task.naggedYieldGates.mark(YieldGate.diskCleanup);
+		auto nagged = f.task.naggedYieldGates;
+
+		assert(f.scans == 0 && f.sent.length == 0);
+		f.due();
+		assert(f.scans == 1 && f.sent.length == 1);
+		assert(f.sent[0]["trigger"] == "scheduled");
+		assert(f.task.naggedYieldGates == nagged);
+
+		f.finishTurn();
+		assert(f.scans == 1 && f.sent.length == 1);
+	}
+}
+
+@("Daily disk cleanup skips ordinary subtasks and ineligible task states")
+unittest
+{
+	enum Exclusion { subtask, completed, paused, sleeping, stopped, archived }
+	foreach (excluded; [Exclusion.subtask, Exclusion.completed, Exclusion.paused,
+		Exclusion.sleeping, Exclusion.stopped, Exclusion.archived])
+	{
+		auto f = new DailyDiskRunnerFixture;
+		scope (exit) destroy(f);
+		final switch (excluded)
+		{
+			case Exclusion.subtask: f.task.parentTid = 2; break;
+			case Exclusion.completed: f.task.status = TaskStatus.completed; break;
+			case Exclusion.paused: f.task.paused = true; break;
+			case Exclusion.sleeping: f.task.status = TaskStatus.sleeping; break;
+			case Exclusion.stopped: f.runner.unmapTestSession(f.task.tid); break;
+			case Exclusion.archived: f.task.archived = true; break;
+		}
+		f.due();
+		assert(f.scans == 0 && f.sent.length == 0);
+	}
+}
+
+@("A failed daily disk cleanup reports one diagnostic and does not retry when idle")
+unittest
+{
+	enum Failure { scan, send }
+	foreach (failure; [Failure.scan, Failure.send])
+	{
+		auto f = new DailyDiskRunnerFixture;
+		scope (exit) destroy(f);
+		f.task.acceptTurn(f.runner.claimTurn(f.task.tid, TurnPurpose.userWork));
+		string[] subjects, bodies;
+		auto scan = new Promise!DiskEvaluation;
+		auto send = new Promise!SubmissionOutcome;
+		int sends;
+		auto evaluate = f.runner.host_.evaluateDiskUsage;
+		f.runner.host_.evaluateDiskUsage = (int tid, immutable(SharedTmpBaseline) baseline) {
+			if (failure != Failure.scan)
+				return evaluate(tid, baseline);
+			++f.scans;
+			return scan;
+		};
+		f.runner.host_.sendScheduledDiskCleanup = (int tid, AgentSession owner, string[string] vars) {
+			assert(tid == f.task.tid && owner is f.session);
+			++sends;
+			return send;
+		};
+		f.runner.host_.appendTaskDiagnostic = (int tid, string subject, string body) {
+			assert(tid == f.task.tid);
+			subjects ~= subject;
+			bodies ~= body;
+		};
+
+		f.due();
+		assert(f.scans == 1 && subjects.length == 0);
+		auto error = new Exception("scheduled cleanup failed");
+		if (failure == Failure.scan)
+			scan.reject(error);
+		else
+			send.fulfill(SubmissionOutcome(error));
+		drainNextTicks();
+
+		auto expectedSubject = failure == Failure.scan ? "Scheduled disk usage check failed"
+			: "Failed to request scheduled disk cleanup";
+		auto expectedSends = failure == Failure.scan ? 0 : 1;
+		assert(subjects == [expectedSubject] && bodies == [error.msg]);
+		assert(sends == expectedSends);
+
+		f.finishTurn();
+		assert(f.scans == 1 && sends == expectedSends && subjects == [expectedSubject]);
+	}
+}
+
 @("End and batch exit with exit cleanup disabled still require outputs and skip disk evaluation")
 unittest
 {
@@ -9461,7 +9834,7 @@ unittest
 	foreach (batchExit; [false, true])
 	foreach (hasReport; [false, true])
 	{
-		auto scratch = TestDir("never-disk-cleanup");
+		auto scratch = TestDir("disabled-exit-disk-cleanup");
 		auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path);
 		auto catalog = gitMetadataTaskCatalog(fixture,
 			"task_types: {reporter: {output_type: [report], disk_cleanup: {on_exit: false}}}\n");

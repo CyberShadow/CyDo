@@ -2602,6 +2602,7 @@
             CYDO_TEST_CLAUDE_SDK_INVENTORY = "${self.packages.${system}.claude-sdk-inventory}/inventory.json";
             CYDO_TEST_NIX_BIN = "${nixForUnitTests}/bin/nix";
             CYDO_TEST_NIX_STORE_FIXTURE = "${pkgs.hello}";
+            CYDO_TEST_ZONEINFO = "${pkgs.tzdata}/share/zoneinfo";
 
             buildPhase = ''
               runHook preBuild

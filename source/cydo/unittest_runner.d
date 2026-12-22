@@ -34,6 +34,7 @@ private enum inheritedInputs = [
 	"CYDO_TEST_NIX_BIN",
 	"CYDO_TEST_NIX_STATE_DIR",
 	"CYDO_TEST_NIX_STORE_FIXTURE",
+	"CYDO_TEST_ZONEINFO",
 ];
 
 private UnitTestResult runUnitTests()

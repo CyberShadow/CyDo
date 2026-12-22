@@ -130,6 +130,8 @@ void runDumpContext(TaskTypeConfig config, string[] promptDirs, string typeName,
 	writefln("Tree-read-only: %s", typeName in treeRO ? treeRO[typeName] : false);
 	auto reachesWt = computeReachesWorktree(types);
 	writefln("Reaches worktree: %s", typeName in reachesWt ? reachesWt[typeName] : false);
+	writefln("Disk cleanup:   on_exit=%s, daily=%s, threshold_bytes=%s", def.disk_cleanup.on_exit,
+		def.disk_cleanup.daily.length ? def.disk_cleanup.daily : "—", def.disk_cleanup.threshold_bytes);
 	{
 		auto epNames = entryPoints.filter!(ep => ep.resolvedType == typeName).map!(ep => ep.name).join(", ");
 		writefln("Entry points:   %s", epNames.length > 0 ? epNames : "—");
@@ -236,6 +238,42 @@ unittest
 	auto toolNames = actual.tools.map!(tool => tool.name).array;
 	assert(toolNames == ["Bash", "Task", "SwitchMode", "Handoff",
 		"AskUserQuestion", "Ask", "Answer", "Request", "CreateTask"]);
+}
+
+@("Dump-context prints the disk cleanup values a type inherits")
+unittest
+{
+	import configy.attributes : SetInfo;
+	import cydo.domain.task_types.definition : TaskTypeLayerSource, composeTaskTypeLayers;
+	import cydo.foundation.testing : TestDir;
+	import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig;
+	import std.algorithm : canFind;
+	import std.file : readText;
+	import std.path : buildPath;
+	import std.stdio : File, stdout;
+
+	auto config = composeTaskTypeLayers([TaskTypeLayerSource("a.yaml",
+		"task_type_defaults: {disk_cleanup: {on_exit: false, threshold_bytes: 5}}\n"
+		~ "task_types: {worker: {disk_cleanup: {daily: '03:00'}}, idle: {}}\n")]);
+	CydoConfig runtimeConfig;
+	runtimeConfig.default_agent = "claude";
+	runtimeConfig.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+
+	auto scratch = TestDir("dump-context");
+	string dump(string typeName)
+	{
+		auto path = buildPath(scratch.path, typeName);
+		{
+			auto saved = stdout;
+			stdout = File(path, "w");
+			scope (exit) stdout = saved;
+			runDumpContext(config, null, typeName, runtimeConfig, null, null, null);
+		}
+		return readText(path);
+	}
+
+	assert(dump("worker").canFind("Disk cleanup:   on_exit=false, daily=03:00, threshold_bytes=5\n"));
+	assert(dump("idle").canFind("Disk cleanup:   on_exit=false, daily=—, threshold_bytes=5\n"));
 }
 
 @("Dump-context uses the project's default agent and workspace sandbox policy")

@@ -48,7 +48,16 @@ enum OutputType : string
 struct DiskCleanupConfig
 {
 	@Optional bool on_exit = true;
+	@Optional string daily;
 	@Optional long threshold_bytes = 10_485_760;
+}
+
+private bool validDailyDiskCleanupTime(string time)
+{
+	return time.length == 0 || (time.length == 5 && time[2] == ':'
+		&& time[0] >= '0' && time[0] <= '2' && time[1] >= '0' && time[1] <= '9'
+		&& time[0 .. 2] <= "23" && time[3] >= '0' && time[3] <= '5'
+		&& time[4] >= '0' && time[4] <= '9');
 }
 
 enum WorktreeMode : string
@@ -1127,6 +1136,75 @@ unittest
 	assert(cleanup.on_exit && cleanup.threshold_bytes == 100);
 }
 
+@("Task type layers preserve, override and clear the daily disk cleanup time")
+unittest
+{
+	auto defaults = composeTaskTypeLayers([TaskTypeLayerSource("base.yaml", q"END
+task_types:
+  absent: {}
+  empty: {disk_cleanup: {}}
+  exit_only: {disk_cleanup: {on_exit: false}}
+  daily_only: {disk_cleanup: {daily: '04:30'}}
+END")]);
+	foreach (name; ["absent", "empty"])
+		assert(defaults.types.byName(name).disk_cleanup == DiskCleanupConfig(true, ""), name);
+	assert(defaults.types.byName("exit_only").disk_cleanup == DiskCleanupConfig(false, ""));
+	assert(defaults.types.byName("daily_only").disk_cleanup == DiskCleanupConfig(true, "04:30"));
+
+	static TaskTypeLayerSource layer(string name, string cleanup)
+	{
+		return TaskTypeLayerSource(name, "task_types: {worker: {disk_cleanup: " ~ cleanup ~ "}}\n");
+	}
+
+	static DiskCleanupConfig compose(TaskTypeLayerSource[] layers...)
+	{
+		return composeTaskTypeLayers(layers.dup).types.byName("worker").disk_cleanup;
+	}
+
+	auto base = layer("base.yaml", "{on_exit: false, daily: '00:00', threshold_bytes: 90}");
+	auto time = layer("time.yaml", "{daily: '23:59'}");
+	auto exit = layer("exit.yaml", "{on_exit: true}");
+	auto threshold = layer("threshold.yaml", "{threshold_bytes: 120}");
+	auto clear = layer("clear.yaml", "{daily: ''}");
+
+	assert(compose(base, time) == DiskCleanupConfig(false, "23:59", 90));
+	assert(compose(base, exit) == DiskCleanupConfig(true, "00:00", 90));
+	assert(compose(base, time, exit) == DiskCleanupConfig(true, "23:59", 90));
+	assert(compose(base, exit, time) == DiskCleanupConfig(true, "23:59", 90));
+	assert(compose(base, clear) == DiskCleanupConfig(false, "", 90));
+	assert(compose(base, threshold) == DiskCleanupConfig(false, "00:00", 120));
+	assert(compose(base, threshold, time) == DiskCleanupConfig(false, "23:59", 120));
+	assert(compose(base, exit, clear) == DiskCleanupConfig(true, "", 90));
+}
+
+@("Loading rejects malformed daily disk cleanup times")
+unittest
+{
+	import std.exception : collectException;
+
+	static TaskTypeLayerSource daily(string value)
+	{
+		return TaskTypeLayerSource("base.yaml",
+			"task_types: {worker: {disk_cleanup: {daily: " ~ value ~ "}}}\n");
+	}
+
+	foreach (time; ["''", "'00:00'", "'23:59'"])
+		composeTaskTypeLayers([daily(time)]);
+	foreach (time; ["'8:00'", "'24:00'", "'12:60'", "'12:00:00'", "' 12:00'"])
+	{
+		auto error = collectException!ConfigFileException(composeTaskTypeLayers([daily(time)]));
+		assert(error !is null && error.msg == "base.yaml: invalid: base.yaml:1: task_types.worker.disk_cleanup.daily: "
+			~ "must be empty or a local time in HH:MM format", error is null ? time : error.msg);
+	}
+
+	foreach (value; ["['12:00']", "{time: '12:00'}"])
+	{
+		auto error = collectException!ConfigFileException(composeTaskTypeLayers([daily(value)]));
+		assert(error !is null && error.kind == ConfigErrorKind.invalid, value);
+		assert(error.msg.canFind("disk_cleanup.daily"), error.msg);
+	}
+}
+
 unittest // A later mapping cannot hide a conflicting scalar in an earlier layer.
 {
 	import std.exception : collectException;
@@ -1781,8 +1859,13 @@ private void restoreDisabledNames(E)(E[] entries, Node mapping)
 /// scalar in `owner`, which keeps its mark when its parent mappings merge.
 private void checkDiskCleanup(const DiskCleanupConfig config, lazy Node owner, string path)
 {
-	enforce(config.threshold_bytes > 0, atYamlNode(owner["disk_cleanup"]["threshold_bytes"],
-		path ~ ".disk_cleanup.threshold_bytes: must be positive"));
+	void check(bool valid, string field, string reason)
+	{
+		enforce(valid, atYamlNode(owner["disk_cleanup"][field],
+			path ~ ".disk_cleanup." ~ field ~ ": " ~ reason));
+	}
+	check(config.threshold_bytes > 0, "threshold_bytes", "must be positive");
+	check(validDailyDiskCleanupTime(config.daily), "daily", "must be empty or a local time in HH:MM format");
 }
 
 /// Report bad defaults at the block, before every type inherits them.

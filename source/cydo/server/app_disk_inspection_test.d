@@ -100,6 +100,21 @@ unittest { testSubmissionThroughExit("manual disk cleanup before automatic gate"
 @("manual disk cleanup wakes a completed child and closes after the aside")
 unittest { testSubmissionThroughExit("manual disk cleanup wakes completed child"); }
 
+@("scheduled disk cleanup sends a harness aside and preserves the idle task result")
+unittest { testSubmissionThroughExit("scheduled disk cleanup on idle task"); }
+
+@("scheduled disk cleanup reports a path resolution failure after a successful scan")
+unittest { testSubmissionThroughExit("scheduled disk cleanup with path resolution failure"); }
+
+@("scheduled disk cleanup releases its claim when the driver send throws")
+unittest { testSubmissionThroughExit("scheduled disk cleanup with synchronous send failure"); }
+
+@("scheduled disk cleanup releases its claim when the driver receipt rejects")
+unittest { testSubmissionThroughExit("scheduled disk cleanup with rejected send"); }
+
+@("scheduled disk cleanup fails fast and keeps its claim when receipt commit fails")
+unittest { testSubmissionThroughExit("scheduled disk cleanup with receipt commit failure"); }
+
 @("disk usage returns the measured snapshot only to the requesting socket")
 unittest
 {

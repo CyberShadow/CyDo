@@ -164,7 +164,7 @@ YieldGateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
 		: YieldGateFinding(YieldGate.diskCleanup);
 }
 
-enum DiskCleanupTrigger { pre_yield, manual }
+enum DiskCleanupTrigger { pre_yield, manual, scheduled }
 
 bool diskCleanupWarranted(DiskEvaluation evaluation, long threshold)
 {

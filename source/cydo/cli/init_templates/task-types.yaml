@@ -128,6 +128,7 @@ task_types: {}
 # task_type_defaults:
 #   disk_cleanup:
 #     on_exit: true
+#     daily: ""
 #     threshold_bytes: 10485760
 #   allow_wait_until: false
 #   status_file: "{{ 'yes' if singleton else 'no' }}"
@@ -278,6 +279,8 @@ task_types: {}
 ## Type: Mapping.
 ##   on_exit: Boolean, defaults to true. Set false to disable automatic
 ##     disk checks on eligible exits and End.
+##   daily: Optional quoted HH:MM in the server's local time zone.
+##     Defaults to "". Set an empty string in a later layer to turn it off.
 ##   threshold_bytes: Positive integer number of bytes, defaults to 10485760
 ##     (10 MiB). The signed sum of task-directory and temp bytes triggers
 ##     cleanup at or above the threshold. Any one referenced Nix closure can
@@ -288,10 +291,15 @@ task_types: {}
 ##   the missing-output retry take precedence. CyDo asks at most once per
 ##   task on eligible exits and End. The task panel can request cleanup at
 ##   any size. Set it once for all types under task_type_defaults.
+##   Daily checks run for live top-level tasks and singletons, including
+##   busy ones. Other sub-tasks are excluded. An armed WaitUntil counts as
+##   sleeping. The schedule never wakes stopped tasks. The same threshold
+##   applies. Checks missed while the backend is down are skipped.
 # task_types:
 #   builder:
 #     disk_cleanup:
 #       on_exit: false
+#       daily: "03:00"
 #       threshold_bytes: 20971520
 
 ## allow_native_subagents
@@ -661,6 +669,7 @@ task_types: {}
 #     max_turns: 12
 #     disk_cleanup:
 #       on_exit: true
+#       daily: ""
 #       threshold_bytes: 10485760
 #     agent: "{{ parent_agent_type }}"
 #     allowed_agents: [claude, codex]

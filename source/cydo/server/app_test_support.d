@@ -265,6 +265,7 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 	ContentBlock[][] contents;
 	MessageSource[] sources;
 	size_t sendCalls;
+	Exception sendFailure;
 	bool acceptsImages;
 	private void delegate(TranslatedEvent) outputHandler_;
 	private void delegate(string) nativeSessionStartedHandler_;
@@ -282,6 +283,8 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 		nativeSubmissionUuids ~= nativeSubmissionUuid;
 		contents ~= content.dup;
 		sources ~= source;
+		if (sendFailure !is null)
+			throw sendFailure;
 		auto gate = new Promise!AgentSubmissionReceipt;
 		gates ~= gate;
 		return gate;
@@ -1187,6 +1190,15 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	const manualCleanup = scenario.startsWith("manual disk cleanup");
 	const endedRootCleanup = scenario == "manual disk cleanup wakes ended root";
 	const diskGateAfterManual = scenario == "manual disk cleanup before automatic gate";
+	const scheduledCleanup = scenario.startsWith("scheduled disk cleanup");
+	const scheduledPathFailure = scenario == "scheduled disk cleanup with path resolution failure";
+	const scheduledSendThrow = scenario == "scheduled disk cleanup with synchronous send failure";
+	const scheduledSendReject = scenario == "scheduled disk cleanup with rejected send";
+	const scheduledCommitFailure = scenario == "scheduled disk cleanup with receipt commit failure";
+	const scheduledFailure = scheduledPathFailure || scheduledSendThrow || scheduledSendReject;
+	const scheduledFailureBody = scheduledPathFailure ? "Shared temporary path unavailable" : "Driver send unavailable";
+	bool failScheduledPath;
+	const cleanupAside = manualCleanup || scheduledCleanup;
 	bool senderPurpose = scenario.startsWith("purpose: ");
 	bool gatePurpose = scenario == "purpose: gate retry";
 	bool liveSubtaskSteering = scenario == "live subtask steering";
@@ -1200,7 +1212,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	bool historyCancelledGate = scenario == "held End gate history cancelled after send";
 	bool undoIdleAfterRefusal = scenario == "held End gate refused before undo becomes idle";
 	bool mootGateRefusal = historyCancelledGate || undoIdleAfterRefusal;
-	bool missingOutputs = (!heldEnd && !liveSubtaskSteering && !manualCleanup) || heldEndGate;
+	bool missingOutputs = (!heldEnd && !liveSubtaskSteering && !cleanupAside) || heldEndGate;
 	bool answerReminder = scenario.canFind("answer reminder");
 	bool emptyMailboxAtGrant = scenario == "empty mailbox at grant";
 	bool questionAutoEnd = consumerAutoEnd || scenario == "question during auto-end"
@@ -1229,7 +1241,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	write(buildPath(defs, "gates", "missing_outputs.md"), "{{missing_outputs}}\n");
 	if (endDiskProbe)
 		write(buildPath(defs, "gates", "disk_cleanup.md"), "Clean disk now\n");
-	if (manualCleanup)
+	if (cleanupAside)
 	{
 		import std.file : copy;
 		copy(repositoryTestPath("defs/gates/disk_cleanup.md"), buildPath(defs, "gates", "disk_cleanup.md"));
@@ -1244,7 +1256,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		~ "task_types:\n"
 		~ "  direct_test:\n"
 		~ "    model_class: large\n"
-		~ (endDiskProbe ? "    disk_cleanup: {threshold_bytes: 1}\n" : "")
+		~ ((endDiskProbe || scheduledCleanup) ? "    disk_cleanup: {threshold_bytes: 1}\n" : "")
 		~ (senderPurpose ? "    system_prompt_template: system_prompts/role.md\n" : "")
 		~ "  worker:\n    model_class: large\n"
 		~ (diskGateAfterManual ? "    disk_cleanup: {threshold_bytes: 1}\n" : "")
@@ -1397,7 +1409,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		},
 		sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim,
 			const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string correlationId, void delegate(TaskData*) commit) =>
-			manualCleanup
+			cleanupAside
 				? fixture.app.sendPreparedKnownSystemMessage(tid, target, claim, blocks, meta, correlationId, commit: commit)
 				: fixture.app.sendTaskMessage(tid, target, claim, blocks, null, meta, correlationId, acceptedSubmissionMutation: commit),
 	));
@@ -1452,9 +1464,16 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		},
 		taskDir: (const TaskData* task) => fixture.app.taskPathResolver.taskDir(task),
 		worktreePath: &fixture.app.taskPathResolver.worktreePath,
-		resolveSharedTmpPath: (int tid) => buildPath(root, "shared-tmp"),
+		resolveSharedTmpPath: (int tid) {
+			if (failScheduledPath)
+				throw new Exception(scheduledFailureBody);
+			return buildPath(root, "shared-tmp");
+		},
+		inspectionSharedTmpPath: (int tid) => buildPath(root, "shared-tmp"),
 		evaluateDiskUsage: (tid, baseline) {
 			++diskScans;
+			if (scheduledCleanup)
+				return firstDiskScan;
 			if (endDiskProbe)
 				return diskScans == 1 ? firstDiskScan : secondDiskScan;
 			if (diskGateAfterManual)
@@ -1467,6 +1486,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				? reject!DiskEvaluation(new Exception("Unexpected disk scan after moot End gate refusal"))
 				: resolve(DiskEvaluation.init);
 		},
+		sendScheduledDiskCleanup: &fixture.app.workflowTools.sendScheduledDiskCleanup,
 		markYieldGateNagged: (tid, gate) => fixture.app.workflowTools.markYieldGateNagged(tid, gate),
 		requestYieldGateRetry: (int tid, YieldGateFinding finding) {
 			++yieldWakes;
@@ -1481,7 +1501,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		sendBackgroundWorkReminder: (tid, target, running) => fixture.app.workflowTools.sendBackgroundWorkReminder(tid, target, running),
 		onTaskTurnCompletedAlive: (int tid) {
 			++completedTurns;
-			if (completionScenario || mailboxWithdrawal || manualCleanup)
+			if (completionScenario || mailboxWithdrawal || cleanupAside)
 				fixture.app.workflowTools.onTaskTurnCompletedAlive(tid);
 		},
 		recordChildTerminal: (int tid) => false,
@@ -1767,7 +1787,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			old.emitNativeSessionStarted(nativeId);
 			old.emitNativeSessionPersisted(nativeId);
 		}
-		if (manualCleanup)
+		if (cleanupAside)
 		{
 			auto app = fixture.app;
 			old.outputHandler_(TranslatedEvent(
@@ -1793,34 +1813,90 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 					task.taskType = "worker";
 				}
 			}
-			installDiskInspectionFixture(app);
-			app.diskInspections.setScanForTest((int tid) {
-				assert(tid == createdTid);
-				DiskEvaluation evaluation;
-				if (endedRootCleanup)
-					evaluation.usage.totalBytes = evaluation.usage.temporaryBytes = 5;
-				return resolve(evaluation);
-			});
-
 			const nagged = task.naggedYieldGates;
 			auto request = WsMessage(type: WsRequestType.request_disk_cleanup, tid: createdTid, correlation_id: "manual-disk");
 			const before = fixture.socket.sent.length;
-			app.handleWsMessage(fixture.socket.client, toJson(request));
+			if (scheduledCleanup)
+			{
+				const scansBefore = diskScans;
+				const diagnosticsBefore = launchDiagnostics.length;
+				assert(!task.turns.busy && old.sendCalls == 1);
+				runner.runScheduledDiskCleanupForTest(createdTid);
+				drainNextTicks();
+				assert(diskScans == scansBefore + 1);
+				assert(launchDiagnostics.length == diagnosticsBefore && old.sendCalls == 1);
+				failScheduledPath = scheduledPathFailure;
+				if (scheduledSendThrow)
+					old.sendFailure = new Exception(scheduledFailureBody);
+				DiskEvaluation evaluation;
+				evaluation.usage.totalBytes = evaluation.usage.taskBytes = 120;
+				firstDiskScan.fulfill(evaluation);
+				drainNextTicks();
+				if (scheduledSendReject)
+				{
+					assert(old.gates.length == 2 && task.turns.submissionPending);
+					old.reject(1, scheduledFailureBody);
+					drainNextTicks();
+				}
+				if (scheduledFailure)
+				{
+					assert(launchDiagnostics[diagnosticsBefore .. $] == ["Failed to request scheduled disk cleanup"]);
+					assert(launchDiagnosticBody == scheduledFailureBody);
+					assert(!task.turns.busy && task.status == TaskStatus.alive && task.resultText == "main report");
+					assert(old.sendCalls == (scheduledPathFailure ? 1 : 2));
+					assert(runner.sessionForTask(createdTid) is old && !old.inputClosed);
+					return;
+				}
+				if (scheduledCommitFailure)
+				{
+					const acceptedCount = task.acceptedSubmissionCount;
+					assert(old.gates.length == 2 && task.turns.submissionPending && task.status == TaskStatus.alive);
+					auto failure = new Exception("Could not persist scheduled cleanup activation");
+					app.taskLifecycle.persistStatus = (int tid, string status, string resultText, string failureText) {
+						assert(tid == createdTid && status == "active");
+						throw failure;
+					};
+					old.accept(1, AgentSubmissionReceipt.appServerAccepted);
+					assert(collectException(drainNextTicks()) is failure, "Receipt commit failure must reach failFast");
+					assert(task.status == TaskStatus.active && task.turns.busy && task.turns.submissionPending);
+					assert(!task.turns.turnOpen && task.acceptedSubmissionCount == acceptedCount);
+					assert(launchDiagnostics.length == diagnosticsBefore);
+					return;
+				}
+				assert(launchDiagnostics.length == diagnosticsBefore);
+			}
+			else
+			{
+				installDiskInspectionFixture(app);
+				app.diskInspections.setScanForTest((int tid) {
+					assert(tid == createdTid);
+					DiskEvaluation evaluation;
+					if (endedRootCleanup)
+						evaluation.usage.totalBytes = evaluation.usage.temporaryBytes = 5;
+					return resolve(evaluation);
+				});
+				app.handleWsMessage(fixture.socket.client, toJson(request));
+			}
 			drainNextTicks();
 			auto cleanupSession = latestSession;
 			const index = stopped ? 0 : 1;
 			assert((cleanupSession !is old) == stopped);
 			assert(cleanupSession.sendCalls == index + 1);
-			assert(cleanupSession.contents[index][0].text.canFind("The user asked you"));
+			assert(cleanupSession.contents[index][0].text.canFind(
+				scheduledCleanup ? "daily disk usage check" : "The user asked you"));
+			assert(cleanupSession.sources[index] == MessageSource.harness);
 			if (endedRootCleanup)
 				assert(cleanupSession.contents[index][0].text.canFind(
 					"Temporary directory /tmp/cydo-task-" ~ createdTid.to!string ~ ": 5 bytes"));
 			assert(resumeReplies(fixture.socket.sent[before .. $]).length == 0);
 			cleanupSession.accept(index, AgentSubmissionReceipt.appServerAccepted);
 			drainNextTicks();
-			auto replies = resumeReplies(fixture.socket.sent[before .. $]);
-			assert(replies.length == 1);
-			assertTaskWriteResult(replies[0], request);
+			if (!scheduledCleanup)
+			{
+				auto replies = resumeReplies(fixture.socket.sent[before .. $]);
+				assert(replies.length == 1);
+				assertTaskWriteResult(replies[0], request);
+			}
 			assert(task.turns.resultPurpose == TurnPurpose.aside);
 			cleanupSession.outputHandler_(TranslatedEvent(
 				`{"type":"turn/result","subtype":"success","result":"cleanup reply"}`, null));

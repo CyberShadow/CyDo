@@ -2636,16 +2636,30 @@ public:
 			});
 	}
 
+	Promise!SubmissionOutcome sendScheduledDiskCleanup(int tid, AgentSession owner, string[string] vars)
+	{
+		auto runner = host_.taskSessionRunner();
+		auto claim = runner.claimTurn(tid, TurnPurpose.aside);
+		return sendGateMessage(tid, owner, claim, KnownSystemMessageKind.diskCleanupRequest,
+			"gates/disk_cleanup.md", vars, activateTurn: true).then((SubmissionOutcome outcome) {
+				runner.settleClaim(tid, claim, outcome);
+				return outcome;
+			});
+	}
+
 	private Promise!SubmissionOutcome sendGateMessage(int tid, AgentSession target, TurnClaim claim,
 		KnownSystemMessageKind kind, string templatePath, lazy string[string] vars, bool activateTurn = false)
 	{
-		string body;
+		ContentBlock[] blocks;
+		CydoMeta[] meta;
 		try
-			body = host_.readPromptFile(templatePath, requireTask(tid, "Gate message requires a live task").projectPath, vars);
-		catch (Exception e)
-			return resolve(SubmissionOutcome(e));
-		auto blocks = [ContentBlock("text", wrapKnownSystemMessage(host_.systemKeyword(), kind, body))];
-		auto meta = [host_.buildKnownSystemMessageMeta(kind, null, null, null, 0)];
+		{
+			auto body = host_.readPromptFile(templatePath, requireTask(tid, "Gate message requires a live task").projectPath, vars);
+			blocks = [ContentBlock("text", wrapKnownSystemMessage(host_.systemKeyword(), kind, body))];
+			meta = [host_.buildKnownSystemMessageMeta(kind, null, null, null, 0)];
+		}
+		catch (Exception error)
+			return resolve(SubmissionOutcome(error));
 		if (activateTurn)
 			return host_.sendPreparedKnownSystemMessage(tid, target, claim, blocks, meta, null, null);
 		return host_.sendTaskMessage(tid, target, claim, blocks, null, meta, null, null);

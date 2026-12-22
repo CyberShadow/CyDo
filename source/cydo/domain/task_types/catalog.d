@@ -341,6 +341,53 @@ class TaskTypeCatalog
 		return type is null ? snapshot.defaults.disk_cleanup : type.disk_cleanup;
 	}
 
+	struct DiskCleanupSchedules
+	{
+		private static struct Project
+		{
+			string[string] byType; /// Empty for a type without a daily check.
+			string missingType; /// Applies to a task whose type no longer exists.
+		}
+		private Project[string] byProject;
+
+		/// Agrees with `diskCleanupFor`.
+		string time(string project, string type) const
+		{
+			auto schedules = project in byProject;
+			if (schedules is null)
+				schedules = "" in byProject;
+			return schedules.byType.get(type, schedules.missingType);
+		}
+
+		string[] times() const
+		{
+			bool[string] unique;
+			foreach (ref schedules; byProject)
+				foreach (time; schedules.byType.values ~ schedules.missingType)
+					if (time.length)
+						unique[time] = true;
+			return unique.keys;
+		}
+	}
+
+	DiskCleanupSchedules loadedDiskCleanupSchedules() const
+	{
+		DiskCleanupSchedules result;
+		void collect(string project, ref const TaskTypeSnapshot snapshot)
+		{
+			DiskCleanupSchedules.Project schedules;
+			foreach (ref type; snapshot.types)
+				schedules.byType[type.name] = type.disk_cleanup.daily;
+			schedules.missingType = snapshot.defaults.disk_cleanup.daily;
+			result.byProject[project] = schedules;
+		}
+		collect("", global.snapshot);
+		foreach (path, ref project; projects)
+			if (project.snapshot !is null)
+				collect(path, *project.snapshot);
+		return result;
+	}
+
 	const(TaskTypeDef)[] getTaskTypesForProject(string projectPath)
 	{
 		auto snapshot = ensureProject(projectPath);

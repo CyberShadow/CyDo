@@ -1,5 +1,7 @@
 {% if trigger == "manual" -%}
 The user asked you to review this task’s disk usage.
+{%- elif trigger == "scheduled" -%}
+CyDo’s daily disk usage check found files to review.
 {%- else -%}
 Please review this task’s disk usage.
 {%- endif %}
@@ -79,6 +81,8 @@ and other roots may pin them.
 {% if trigger == "pre_yield" -%}
 Your earlier final message stays your result. End this turn with a one-line
 note about what you did in response to this check.
+{%- elif trigger == "scheduled" -%}
+Briefly note what you removed or kept, then continue as you were.
 {%- else -%}
 This request does not change your task’s result or instructions. When you are
 done, end this turn with a one-line note about what you removed or kept, then

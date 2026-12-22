@@ -1528,10 +1528,13 @@ Promise!SubmissionOutcome submitThroughWake(
 	Promise!SubmissionOutcome delegate(AgentSession target) send)
 {
 	SubmissionOutcome outcome;
-	return wake(tid, (AgentSession target) =>
-			send(target).then((SubmissionOutcome sent) { outcome = sent; }))
+	bool startedSend;
+	return wake(tid, (AgentSession target) {
+			startedSend = true;
+			return send(target).then((SubmissionOutcome sent) { outcome = sent; });
+		})
 		.then(() => outcome, delegate SubmissionOutcome(Exception error) {
-			if (cast(SessionSubmissionCancelled) error || cast(TaskWakeFailed) error)
+			if (!startedSend && (cast(SessionSubmissionCancelled) error || cast(TaskWakeFailed) error))
 				return SubmissionOutcome(error);
 			throw error;
 		});
@@ -2281,7 +2284,7 @@ unittest
 	import ae.net.asockets : socketManager;
 
 	auto write = new Promise!SubmissionOutcome;
-	auto writeError = new Exception("unexpected send failure");
+	auto writeError = new TaskWakeFailed(new Exception("receipt commit failed"));
 	Exception rejected;
 	submitThroughWake((int, TaskWakeWrite grant) => grant(null), 1,
 		(AgentSession) => write).then((SubmissionOutcome) {
