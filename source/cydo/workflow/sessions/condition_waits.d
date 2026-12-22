@@ -1,5 +1,6 @@
 module cydo.workflow.sessions.condition_waits;
 
+version (unittest) import cydo.runtime.launch.types : testLaunch;
 import core.time : Duration, MonoTime, msecs, seconds;
 import std.algorithm : max, min;
 import std.datetime : Clock;
@@ -519,8 +520,7 @@ version (unittest) private final class ConditionWaitFixture
 				++launches;
 				if (pending !is null)
 					return pending;
-				ProcessLaunch launch;
-				return resolve(launch.ownArtifacts());
+				return resolve(testLaunch());
 			},
 			wakeFromConditionWait: (int id, string body) {
 				assert(id == tid && task.status == TaskStatus.sleeping && !task.conditionWait.isNull);
@@ -863,10 +863,8 @@ unittest
 		}
 
 		write(temp, "");
-		ProcessLaunch processLaunch;
-		auto owner = processLaunch.ownArtifacts();
-		processLaunch.artifacts.adopt(temp);
-		auto launch = processLaunch.hold();
+		auto owner = testLaunch(files: [temp]);
+		auto launch = owner.launch.hold();
 		owner.release();
 		assert(exists(temp), cancel);
 		pending.fulfill(launch);
@@ -912,9 +910,7 @@ unittest
 	auto scratch = TestDir("condition-wait-expired-launch");
 	auto temp = buildPath(scratch.path, "launch-temp");
 	write(temp, "");
-	ProcessLaunch processLaunch;
-	auto launch = processLaunch.ownArtifacts();
-	processLaunch.artifacts.adopt(temp);
+	auto launch = testLaunch(files: [temp]);
 
 	f.enter("exit 0", 1);
 	assert(f.waits.checkNow(f.tid) is null);
@@ -956,9 +952,7 @@ unittest
 	auto scratch = TestDir("condition-preflight-late-launch");
 	auto temp = buildPath(scratch.path, "launch-temp");
 	write(temp, "");
-	ProcessLaunch processLaunch;
-	auto launch = processLaunch.ownArtifacts();
-	processLaunch.artifacts.adopt(temp);
+	auto launch = testLaunch(files: [temp]);
 	pending.fulfill(launch);
 	drainNextTicks();
 	assert(slot.probe is null && !exists(temp));

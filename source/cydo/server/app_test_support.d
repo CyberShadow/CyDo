@@ -6,6 +6,7 @@ version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTe
 
 version (unittest):
 
+version (unittest) import cydo.runtime.launch.types : ResolvedSandbox, testLaunch;
 import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline;
 import cydo.protocol : TasksListMessage, TaskDetails, TaskUpdatedMessage, TaskCatalogRow;
 
@@ -233,7 +234,7 @@ version (unittest) package(cydo.server) void withShutdownTestApp(void delegate(A
 
 version (unittest) package(cydo.server) final class TestClaudePromptAgent : ClaudeCodeAgent
 {
-	override string executableName(string[string] env)
+	override string executableName(const string[string] env)
 	{
 		return "/bin/sh";
 	}
@@ -241,7 +242,7 @@ version (unittest) package(cydo.server) final class TestClaudePromptAgent : Clau
 
 version (unittest) package(cydo.server) final class TestCopilotPromptAgent : CopilotAgent
 {
-	override string executableName(string[string] env)
+	override string executableName(const string[string] env)
 	{
 		return "/bin/sh";
 	}
@@ -249,7 +250,7 @@ version (unittest) package(cydo.server) final class TestCopilotPromptAgent : Cop
 
 version (unittest) package(cydo.server) final class TestCodexPromptAgent : CodexAgent
 {
-	override string executableName(string[string] env)
+	override string executableName(const string[string] env)
 	{
 		return "/bin/sh";
 	}
@@ -708,9 +709,11 @@ version (unittest) private final class PreparedSubmissionExitRunner : TaskSessio
 		if (checkWorkspace_ !is null)
 			checkWorkspace_(tid);
 		TaskSessionLaunch launch;
-		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;
-		launch.processLaunch.sandbox.isolate_filesystem = isolateFilesystem_;
-		launch.processLaunch.nativeHistoryProfile = NativeHistoryProfile(taskAgent.require().driver, sharedTmpPath_);
+		ResolvedSandbox sandbox;
+		sandbox.sharedTmpPath = sharedTmpPath_;
+		sandbox.isolate_filesystem = isolateFilesystem_;
+		launch.processLaunch = testLaunch(sandbox: sandbox,
+			profile: NativeHistoryProfile(taskAgent.require().driver, sharedTmpPath_)).launch;
 		host_.getTask(tid).installLaunch(launch.processLaunch);
 		return launch;
 	}
@@ -4647,7 +4650,7 @@ version (unittest) package(cydo.server) final class FailingLaunchAgent : CodexAg
 {
 	enum failure = "Injected session creation failure";
 
-	override string executableName(string[string] env)
+	override string executableName(const string[string] env)
 	{
 		return "/bin/sh";
 	}
@@ -5865,9 +5868,7 @@ version (unittest) package(cydo.server) void assertUnavailableLiveBrowserSend(Ga
 	task.status = TaskStatus.active;
 	assert(task.agentSessionId.length == 0);
 	{
-		auto updatedLaunch = task.copyLaunch();
-		updatedLaunch.nativeHistoryProfile.root = task.projectPath;
-		task.installLaunch(updatedLaunch);
+		task.installLaunch(testLaunch(profile: NativeHistoryProfile(AgentDriver.claude, task.projectPath)).launch);
 	}
 	enum nonce = "00000000-0000-4000-8000-000000000077";
 	auto request = testSealDraft(app, fixture.tid, "blocked", nonce);

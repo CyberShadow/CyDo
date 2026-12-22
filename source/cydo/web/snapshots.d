@@ -1,5 +1,7 @@
 module cydo.web.snapshots;
 
+version (unittest) import cydo.runtime.launch.types : NativeHistoryProfile, testLaunch;
+version (unittest) import cydo.runtime.config : AgentDriver;
 import std.algorithm : find, max, sort;
 import std.conv : to;
 import std.exception : enforce;
@@ -139,9 +141,7 @@ unittest
 	assert(draft.input_state == "stopped");
 
 	{
-		auto updatedLaunch = task.copyLaunch();
-		updatedLaunch.nativeHistoryProfile.root = "/task-profile";
-		task.installLaunch(updatedLaunch);
+		task.installLaunch(testLaunch(profile: NativeHistoryProfile(AgentDriver.claude, "/task-profile")).launch);
 	}
 	auto launching = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none, sessionInput: Nullable!InputState(InputState.starting));
 	assert(buildCatalogRow(task, 0, false, task.projectPath, false).agent_bound && !buildCatalogRow(task, 0, true, task.projectPath, false).resumable);
@@ -152,11 +152,7 @@ unittest
 	auto stoppedWithProfile = buildCatalogRow(task, 0, false, task.projectPath, false);
 	assert(stoppedWithProfile.agent_bound && !stoppedWithProfile.resumable);
 
-	{
-		auto updatedLaunch = task.copyLaunch();
-		updatedLaunch.nativeHistoryProfile.root = null;
-		task.installLaunch(updatedLaunch);
-	}
+	task.releaseLaunch();
 	task.agentSessionId = "native-session";
 	task.firstSubmissionAccepted = true;
 	auto running = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none, sessionInput: Nullable!InputState(InputState.ready));

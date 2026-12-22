@@ -1,6 +1,9 @@
 module cydo.workflow.sessions.task_runner;
 
 import std.traits : FieldNameTuple;
+version (unittest) import cydo.foundation.platform.process : ProcessSpec;
+version (unittest) import cydo.runtime.launch.sandbox_renderer : commandPrefixForTest;
+version (unittest) import cydo.runtime.launch.types : LaunchIsolation, LinuxLaunchRecipe, testLaunch, testLaunchVariant;
 import cydo.workflow.workspace.project_repos : ProjectRepoResolution, probeProjectRepo;
 
 import cydo.domain.tasks.model : HistoryLeaseKind, OwnHistoryLease, TaskTable, TurnLedger;
@@ -1600,6 +1603,7 @@ class TaskSessionRunner
 			};
 			resettleIdle(tid);
 		}
+		assert(task.launch !is null, "End gates run for a task with a live launch");
 		auto sharedTmpPath = task.launch.sandbox.sharedTmpPath;
 		runYieldGates(task, task.launch.sandbox.isolate_filesystem, sharedTmpBaseline(tid), &acceptResult,
 			{
@@ -1764,6 +1768,7 @@ class TaskSessionRunner
 	DiskDisplayPaths diskDisplayPaths(int tid)
 	{
 		auto task = requireTask(tid, "Disk display paths require an existing task");
+		assert(task.launch !is null, "Disk display paths are read for a task with a live launch");
 		return diskDisplayPaths(task, task.launch.sandbox.isolate_filesystem);
 	}
 
@@ -2717,7 +2722,7 @@ class TaskSessionRunner
 	{
 		prepareHistoryIndexForTest(agent, profile);
 		TaskSessionLaunch launch;
-		launch.processLaunch.nativeHistoryProfile = profile;
+		launch.processLaunch = testLaunch(profile: profile).launch;
 		launch.sessionConfig = sessionConfig;
 		auto sharedTmpRun = sharedTmpRuns_.start(launch.processLaunch.sandbox.sharedTmpPath, tid, (int) => 0);
 		scope (failure) sharedTmpRuns_.finish(sharedTmpRun);
@@ -3023,8 +3028,7 @@ class TaskSessionRunner
 		if (auto binding = tid in sessions_)
 		{
 			auto launch = requireLiveHistoryLaunch(tid, source);
-			auto sandbox = launch.preProfileSandbox;
-			sandbox.env = sandbox.env.dup;
+			auto sandbox = launch.copyPreProfileSandbox();
 			return NativeHistorySource(Nullable!HistorySourceLaunch(HistorySourceLaunch(ResolvedNativeHistoryContext(
 				sourceAgent, sandbox, launch.nativeHistoryRule, source.profile),
 				binding.sessionConfig, launch.workDir, launch.requestedExecutable)));
@@ -3361,9 +3365,9 @@ class TaskSessionRunner
 		enforce(access.profile == (*binding).profile
 			&& access.sessionId == (*binding).sessionId,
 			"Live history access does not match its live binding");
-		enforce(td.launch.nativeHistoryProfile == (*binding).profile,
+		enforce(td.launch !is null && td.launch.nativeHistoryProfile == (*binding).profile,
 			"Live history launch does not match its binding profile");
-		return td.copyLaunch();
+		return td.launch;
 	}
 
 private:
@@ -3468,9 +3472,9 @@ public:
 				obtaining = false;
 				auto td = host_.getTask(owner);
 				enforce(td !is null, "Task not found");
-				if (td.launch.nativeHistoryProfile.root.length)
+				if (td.launch !is null)
 				{
-					auto lease = td.copyLaunch().hold();
+					auto lease = td.launch.hold();
 					sharedLeases ~= lease;
 					return new DriverHistoryLaunch(owner, DriverHistoryLockPolicy.wait,
 						lease.launch, sessions_[owner].sessionConfig);
@@ -4014,8 +4018,7 @@ public:
 	{
 		enforce(sessionBinding(tid) is null, "History operation launch requires an unmapped task");
 		auto td = requireTask(tid, "History operation requires an existing task");
-		enforce(td.launch.nativeHistoryProfile.root.length == 0,
-			"Operation launch requires TaskData.launch to have been cleared");
+		enforce(td.launch is null, "Operation launch requires TaskData.launch to have been cleared");
 		if (destination.launch.source.history.agent.driver == AgentDriver.codex)
 		{
 			auto catalog = host_.taskTypeCatalog;
@@ -4039,14 +4042,14 @@ public:
 			auto prefix = prefixTempDir;
 			auto td = requireTask(tid, "Task not found");
 			enforce(td.status != TaskStatus.importable, "The task is importable");
-			if (td.launch.nativeHistoryProfile.root.length)
-				return resolve(td.copyLaunch().hold());
+			if (td.launch !is null)
+				return resolve(td.launch.hold());
 
 			return probeLaunchGitMetadata(tid).then((LaunchGitProbes probes) {
 				auto current = host_.getTask(tid);
 				enforce(current !is null, "Task not found");
-				if (current.launch.nativeHistoryProfile.root.length)
-					return current.copyLaunch().hold();
+				if (current.launch !is null)
+					return current.launch.hold();
 				auto launch = buildTaskSessionLaunch(tid, host_.taskAgent(current), inheritedTaskTypeDef(current),
 					&probes.grant, LaunchOwnership.operation, prefixTempDir: prefix);
 				return launch.lease;
@@ -4091,7 +4094,7 @@ public:
 		auto td = requireTask(tid,
 			"Task must exist before preparing session launch");
 		if (ownership == LaunchOwnership.operation)
-			enforce(td.launch.nativeHistoryProfile.root.length == 0,
+			enforce(td.launch is null,
 				"Operation launch requires TaskData.launch to have been cleared");
 
 		UnsandboxedCommandExecution verdict;
@@ -4628,7 +4631,7 @@ public:
 		Agent agent, NativeHistoryProfile profile, string resumeId)
 	{
 		prepareHistoryIndexForTest(agent, profile);
-		auto launch = TaskSessionLaunch(ProcessLaunch(nativeHistoryProfile: profile), SessionConfig.init);
+		auto launch = TaskSessionLaunch(testLaunch(profile: profile).launch, SessionConfig.init);
 		auto sharedTmpRun = sharedTmpRuns_.start(launch.processLaunch.sandbox.sharedTmpPath, tid, (int) => 0);
 		scope (failure) sharedTmpRuns_.finish(sharedTmpRun);
 		installTaskSession(tid, StartedTaskSession(session, agent, launch, resumeId, sharedTmpRun: sharedTmpRun,
@@ -5236,6 +5239,7 @@ public:
 			MemoryKillNotice notice;
 			if (memoryInterrupted)
 			{
+				assert(current.launch !is null, "A memory-killed session has a live launch");
 				auto scopeConfig = current.launch.sandbox.agentScope;
 				auto max = scopeConfig.get.memory.max;
 				notice = MemoryKillNotice(memoryKill.get, max.isNull ? null : max.get.toDisplay(),
@@ -6626,7 +6630,7 @@ unittest
 
 version (unittest) package(cydo) final class LinkedWorktreeSandboxTestAgent : ClaudeCodeAgent
 {
-	override string executableName(string[string] env)
+	override string executableName(const string[string] env)
 	{
 		return "/bin/true";
 	}
@@ -7143,8 +7147,8 @@ unittest
 			auto second = runner.prepareTaskSessionLaunch(2, agent, typeDef);
 			scope (exit) tasks[2].releaseLaunch();
 
-			assert(first.processLaunch.cmdPrefix[0] == systemdRun);
-			assert(second.processLaunch.cmdPrefix[0] == systemdRun);
+			assert(commandPrefixForTest(first.processLaunch)[0] == systemdRun);
+			assert(commandPrefixForTest(second.processLaunch)[0] == systemdRun);
 			assert(first.sessionConfig.workspace == second.sessionConfig.workspace);
 			assert(first.processLaunch.sandbox.sharedTmpPath
 				== second.processLaunch.sandbox.sharedTmpPath);
@@ -7175,7 +7179,7 @@ unittest
 				.byName("operation");
 			auto launch = runner.prepareOperationSessionLaunch(1,
 				new LinkedWorktreeSandboxTestAgent(), typeDef);
-			assert(tasks[1].launch.nativeHistoryProfile.root.length == 0);
+			assert(tasks[1].launch is null);
 			assert(launch.processLaunch.nativeHistoryProfile.root.length > 0);
 			launch.lease.release();
 		});
@@ -7183,7 +7187,7 @@ unittest
 
 version (unittest) private final class SandboxedCommandTestAgent : ClaudeCodeAgent
 {
-	override string executableName(string[string] env)
+	override string executableName(const string[string] env)
 	{
 		return "/bin/sh";
 	}
@@ -7244,22 +7248,14 @@ unittest
 
 	withSandboxedCommandTestRunner(gitEnv, "live",
 		(TaskSessionRunner runner, TaskData* td, GitMetadataLaunchFixture fixture) {
-			{
-				auto updatedLaunch = td.copyLaunch();
-				updatedLaunch.nativeHistoryProfile.root = buildPath(fixture.root, "live-profile");
-				td.installLaunch(updatedLaunch.ownArtifacts());
-			}
+			// Only the wrapper sets MARK. The scope fails, so only an unscoped
+			// wrapped spawn reports it.
+			td.installLaunch(testLaunch(
+				profile: NativeHistoryProfile(AgentDriver.claude, buildPath(fixture.root, "live-profile")),
+				recipe: LinuxLaunchRecipe(scopeArgs: ["false", "--"], bwrapArgs: ["/bin/sh", "-c",
+					`while [ "$1" != -- ]; do shift; done; shift; MARK=live exec "$@"`, "wrapper"]),
+				isolation: LaunchIsolation.bubblewrap));
 			scope (exit) td.releaseLaunch();
-			{
-				auto updatedLaunch = td.copyLaunch();
-				updatedLaunch.cmdPrefix = ["false", "--"];
-				td.installLaunch(updatedLaunch);
-			}
-			{
-				auto updatedLaunch = td.copyLaunch();
-				updatedLaunch.sandboxPrefix = ["env", "MARK=live"];
-				td.installLaunch(updatedLaunch);
-			}
 			assert(td.overrides == TaskOverrides.init);
 			runner.host_.runLaunchProbe = (LaunchGitProbes delegate()) {
 				assert(false, "A live launch must bypass Git probing");
@@ -7335,7 +7331,7 @@ unittest
 			runner.host_.worktreePath = (const TaskData*) => fixture.linkedCheckout;
 			auto inlineLaunch = runner.prepareOperationSessionLaunch(td.tid,
 				runner.host_.taskAgent(td), runner.inheritedTaskTypeDef(td));
-			auto inlineArgs = inlineLaunch.processLaunch.sandboxPrefix;
+			auto inlineArgs = commandPrefixForTest(inlineLaunch.processLaunch, false);
 			inlineLaunch.lease.release();
 
 			auto pending = new Promise!LaunchGitProbes;
@@ -7375,7 +7371,7 @@ unittest
 				"The operation launch left temporary files");
 			assert(dirEntries(runtime, "cydo-gitconfig-*", SpanMode.shallow).empty,
 				"The operation launch left a Git config overlay");
-			assert(td.launch.nativeHistoryProfile.root.length == 0);
+			assert(td.launch is null);
 		},
 		(int) => new SandboxedCommandTestAgent(), true);
 }
@@ -7444,7 +7440,7 @@ unittest
 {
 	static final class PassiveHistoryTestAgent : CopilotAgent
 	{
-		override string executableName(string[string] env) { return "/bin/true"; }
+		override string executableName(const string[string] env) { return "/bin/true"; }
 
 		override Promise!DriverHistory loadHistory(string sessionId,
 			const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
@@ -7497,7 +7493,7 @@ version (unittest) private final class ColdImportPreviewTestAgent : CodexAgent
 {
 	DriverHistoryLaunch launch;
 
-	override string executableName(string[string] env) { return "/bin/true"; }
+	override string executableName(const string[string] env) { return "/bin/true"; }
 
 	override Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
@@ -7556,7 +7552,7 @@ unittest
 			assert(agent.launch.sessionConfig.workspace == "local");
 			assert(agent.launch.sessionConfig.workDir == fixture.linkedCheckout);
 			assert(agent.launch.processLaunch.sandbox.env["CODEX_HOME"] == workspaceProfile);
-			assert(task.launch.nativeHistoryProfile.root.length == 0);
+			assert(task.launch is null);
 		});
 }
 
@@ -7782,7 +7778,7 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 			assert(stillMapped);
 			assert(runner.sessionForTask(1) is null);
 			assert(!exists(configPath));
-			assert(tasks[1].launch.artifacts is null);
+			assert(tasks[1].launch is null);
 
 			assert(lifecycle.count("open") == 1, lifecycle.to!string);
 			assert(lifecycle.length >= 3 && lifecycle[$-3 .. $] == ["fail", "close", "close"],
@@ -8457,6 +8453,8 @@ unittest
 		task.firstSubmissionAccepted = true;
 		task.status = TaskStatus.alive;
 		task.naggedYieldGates.mark(YieldGate.outputs);
+		// End gates run for a task with a live session, which holds a launch.
+		task.installLaunch(testLaunch().launch);
 		bool removed;
 		auto pending = new Promise!YieldGitProbes;
 		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
@@ -8866,7 +8864,7 @@ unittest
 				"task_types:\n"
 				~ "  writable:\n"
 				~ "    model_class: large\n");
-			SandboxPaths prepare(string checkout, SandboxConfig workspaceSandbox)
+			const(SandboxPaths) prepare(string checkout, SandboxConfig workspaceSandbox)
 			{
 				TaskTable tasks;
 				tasks[1] = TaskData(1, "local", checkout);
@@ -9157,12 +9155,12 @@ unittest
 			auto launch = runner.prepareTaskSessionLaunch(1,
 				new LinkedWorktreeSandboxTestAgent(), typeDef);
 			scope (exit) tasks[1].releaseLaunch();
-			assert(launch.processLaunch.cmdPrefix.canFind([
+			assert(commandPrefixForTest(launch.processLaunch).canFind([
 				"--ro-bind", physicalTaskRoot, physicalTaskRoot]));
-			assert(launch.processLaunch.cmdPrefix.canFind([
+			assert(commandPrefixForTest(launch.processLaunch).canFind([
 				"--bind", physicalTaskDir, physicalTaskDir]));
-			assert(!launch.processLaunch.cmdPrefix.canFind(logicalTaskRoot));
-			assert(!launch.processLaunch.cmdPrefix.canFind(logicalTaskDir));
+			assert(!commandPrefixForTest(launch.processLaunch).canFind(logicalTaskRoot));
+			assert(!commandPrefixForTest(launch.processLaunch).canFind(logicalTaskDir));
 		});
 }
 
@@ -9255,7 +9253,7 @@ version (unittest) private void assertDefaultTaskDirectoryLaunch(bool migrated)
 
 			if (migrated)
 			{
-				auto cmd = launch.processLaunch.cmdPrefix;
+				auto cmd = commandPrefixForTest(launch.processLaunch);
 				auto physicalTaskDir = buildPath(physicalTasksRoot, "1");
 				assert(cmd.canFind(["--ro-bind", physicalTasksRoot, physicalTasksRoot]));
 				assert(cmd.canFind(["--bind", physicalTaskDir, physicalTaskDir]));
@@ -10109,8 +10107,9 @@ version (unittest) private final class DailyDiskRunnerFixture
 		with (runner.host_)
 		{
 			inspectionSharedTmpPath = resolveSharedTmpPath;
-			ProcessLaunch launch;
-			launch.sandbox.sharedTmpPath = inspectionSharedTmpPath(tid);
+			ResolvedSandbox sandbox;
+			sandbox.sharedTmpPath = inspectionSharedTmpPath(tid);
+			auto launch = testLaunch(sandbox: sandbox).launch;
 			task.installLaunch(launch);
 			runner.sharedTmpRuns_.start(launch.sandbox.sharedTmpPath, tid, (int) => 0);
 			isSingletonTask = (const TaskData*) => false;
@@ -10812,9 +10811,11 @@ version (unittest) final class FollowUpExitRunner : TaskSessionRunner
 		const(TaskTypeDef)* typeDef, GitMetadataSource gitMetadata)
 	{
 		TaskSessionLaunch launch;
-		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;
 		auto agent = taskAgent.require();
-		launch.processLaunch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, fixtureRoot_);
+		ResolvedSandbox sandbox;
+		sandbox.sharedTmpPath = sharedTmpPath_;
+		launch.processLaunch = testLaunch(sandbox: sandbox,
+			profile: NativeHistoryProfile(agent.driver, fixtureRoot_)).launch;
 		prepareHistoryIndexForTest(agent, launch.processLaunch.nativeHistoryProfile);
 		return launch;
 	}
@@ -11023,7 +11024,7 @@ version (unittest) package(cydo) final class DeferredExitTestAgent : ClaudeCodeA
 	int createCalls;
 	void delegate(DeferredExitTestSession) configureSession;
 
-	override string executableName(string[string] env) { return "/bin/true"; }
+	override string executableName(const string[string] env) { return "/bin/true"; }
 
 	override AgentSession createSession(int tid, string resumeSessionId,
 		ProcessLaunch launch, SessionConfig config)
@@ -11227,7 +11228,7 @@ version (unittest) private final class ClaudeLaunchHandoffTestAgent : ClaudeCode
 	string appendedRows;
 	string[] wrapper;
 
-	override string executableName(string[string] env) { return "/bin/true"; }
+	override string executableName(const string[string] env) { return "/bin/true"; }
 
 	override string historyPath(string id, const ref NativeHistoryProfile profile,
 		HistoryTarget target = HistoryTarget.init)
@@ -11422,7 +11423,7 @@ version (unittest) package(cydo) final class UnattachedExitTestCodexAgent : Code
 	void delegate(int) confirmedExit;
 	int launchCount;
 
-	override string executableName(string[string] env) { return "/bin/true"; }
+	override string executableName(const string[string] env) { return "/bin/true"; }
 
 	override AgentSession createSession(int tid, string resumeSessionId,
 		ProcessLaunch launch, SessionConfig config)
@@ -11694,7 +11695,7 @@ unittest
 			assert(operation.processLaunch.nativeHistoryProfile.root.length > 0);
 			assert(operation.processLaunch.workDir == fixture.linkedCheckout);
 			assert(!operation.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
-			assert(tasks[1].launch.nativeHistoryProfile.root.length == 0);
+			assert(tasks[1].launch is null);
 			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.no);
 			operation.lease.release();
 
@@ -12862,9 +12863,9 @@ version (unittest) package(cydo) final class MemoryExitFixture
 		{
 			AgentScope memoryScope;
 			memoryScope.memory.max = MemorySize.fromString("1G");
-			auto launch = task.copyLaunch();
-			launch.sandbox.agentScope = memoryScope;
-			task.installLaunch(launch);
+			auto scopedSandbox = task.launch.sandboxCopyForTest;
+			scopedSandbox.agentScope = memoryScope;
+			task.installLaunch(testLaunchVariant(task.launch, null, null, &scopedSandbox));
 			session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 		}
 		session.exit(-9);
@@ -13442,7 +13443,7 @@ unittest
 				["/bin/sh", "-c", "printf ok"]));
 			assert(refusal !is null && refusal.state == TaskAgentState.unallocatedPool
 				&& refusal.msg.canFind("Task 1 names pool pool"));
-			assert(task.agentName == "pool" && task.launch.nativeHistoryProfile.root.length == 0);
+			assert(task.agentName == "pool" && task.launch is null);
 		},
 		(int) => new SandboxedCommandTestAgent());
 }
@@ -13599,9 +13600,8 @@ version (unittest) private void readChildHistoryUsing(ChildHistoryServer source)
 		case ChildHistoryServer.pooled:
 			readerConnection = new TestCodexConnection;
 			auto pooled = makeTestAppServerProcess(readerConnection);
-			ProcessLaunch launch;
-			launch.nativeHistoryProfile = profile;
-			launch.executablePath = "/bin/codex";
+			auto launch = testLaunch(profile: profile,
+				executable: "/bin/codex").launch;
 			SessionConfig config;
 			config.workspace = "workspace";
 			__traits(getMember, agent, "serverPool")[agent.serverPoolKeyForTest(config.workspace, launch)] = pooled;
@@ -14287,7 +14287,7 @@ version (unittest) private final class LaunchProbeFixture
 
 version (unittest) private class HistoryProbeCodexAgent : CodexAgent
 {
-	override string executableName(string[string] env) { return "/bin/true"; }
+	override string executableName(const string[string] env) { return "/bin/true"; }
 }
 
 version (unittest) private final class HeldHistoryProbeAgent : HistoryProbeCodexAgent
@@ -14394,9 +14394,7 @@ unittest
 
 		auto liveTemp = buildPath(git.root, "live-history-temp");
 		write(liveTemp, "");
-		auto launch = ProcessLaunch(nativeHistoryProfile: profile);
-		auto liveLease = launch.ownArtifacts();
-		launch.artifacts.adopt(liveTemp);
+		auto liveLease = testLaunch(profile: profile, files: [liveTemp]);
 		task.installLaunch(liveLease);
 		auto session = new DeferredExitTestSession;
 		auto config = SessionConfig(workspace: "local", model: "live-model");
@@ -14471,11 +14469,10 @@ unittest
 		assert(fixture.job !is null);
 		auto liveTemp = buildPath(git.root, "live-temp");
 		write(liveTemp, "");
-		auto launch = fixture.task.copyLaunch();
-		launch.nativeHistoryProfile.root = buildPath(git.root, "live-profile");
-		launch.sandboxPrefix = ["env", "MARK=live"];
-		auto liveLease = launch.ownArtifacts();
-		launch.artifacts.adopt(liveTemp);
+		auto liveLease = testLaunch(
+			profile: NativeHistoryProfile(AgentDriver.claude, buildPath(git.root, "live-profile")),
+			unscopedWrapper: ["env", "MARK=live"], files: [liveTemp],
+			recipe: LinuxLaunchRecipe(scopeArgs: ["false", "--"]));
 		fixture.task.installLaunch(liveLease);
 
 		fixture.release();
@@ -14502,10 +14499,9 @@ unittest
 				return fixture.runner.runInTaskSandbox(fixture.task.tid, ["/bin/sh", "-c", ":"]);
 			}
 			auto command = probePending ? run() : null;
-			auto launch = fixture.task.copyLaunch();
-			launch.nativeHistoryProfile.root = buildPath(git.root, "live-profile");
-			auto taskLease = launch.ownArtifacts();
-			launch.artifacts.adopt(liveTemp);
+			auto taskLease = testLaunch(
+				profile: NativeHistoryProfile(AgentDriver.claude, buildPath(git.root, "live-profile")),
+				files: [liveTemp]);
 			fixture.task.installLaunch(taskLease);
 			if (probePending)
 				fixture.release();
@@ -15056,9 +15052,9 @@ unittest
 	import cydo.runtime.launch.types : AgentScope;
 	AgentScope scopeConfig;
 	scopeConfig.memory.max = MemorySize.fromString("1G");
-	auto launch = task.copyLaunch();
-	launch.sandbox.agentScope = scopeConfig;
-	task.installLaunch(launch);
+	auto scopedSandbox = task.launch.sandboxCopyForTest;
+	scopedSandbox.agentScope = scopeConfig;
+	task.installLaunch(testLaunchVariant(task.launch, null, null, &scopedSandbox));
 	session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 
 	session.exit(-9);
@@ -15188,9 +15184,9 @@ unittest
 	runner.host_.snapshotTaskIds = () => [1];
 	AgentScope scopeConfig;
 	scopeConfig.memory.max = MemorySize.fromString("1G");
-	auto launch = task.copyLaunch();
-	launch.sandbox.agentScope = scopeConfig;
-	task.installLaunch(launch);
+	auto scopedSandbox = task.launch.sandboxCopyForTest;
+	scopedSandbox.agentScope = scopeConfig;
+	task.installLaunch(testLaunchVariant(task.launch, null, null, &scopedSandbox));
 	auto session = fixture.agent.sessions[0];
 	session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 
@@ -15518,7 +15514,7 @@ version (unittest) package(cydo) final class SleepingExitFixture
 		waits = new ConditionWaits(ConditionWaitsHost(
 			getTask: id => task, snapshotTaskIds: () => [1], currentConfig: () => &config,
 			persistence: &database, applyTransition: &lifecycle.applyTransition,
-			catalogChanged: (int) {}, acquireOperationLaunch: (int id) { ProcessLaunch launch; return resolve(launch.ownArtifacts()); },
+			catalogChanged: (int) {}, acquireOperationLaunch: (int id) { return resolve(testLaunch()); },
 			wakeFromConditionWait: &runner.wakeFromConditionWait,
 			renderWakeMessage: (id, vars) {
 				if (renderFails)

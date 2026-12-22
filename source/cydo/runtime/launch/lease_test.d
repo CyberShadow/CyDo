@@ -8,7 +8,14 @@ import std.file : exists, write;
 import std.path : buildPath;
 
 import cydo.foundation.testing : TestDir;
-import cydo.runtime.launch.types : LaunchLease, ProcessLaunch;
+import cydo.foundation.platform.process : ProcessSpec;
+import cydo.runtime.launch.types : LaunchIsolation, LaunchLease, NativeHistoryProfile,
+	NativeHistoryRule, ProcessLaunch, ResolvedSandbox, testLaunch;
+
+// The control for the outside-package asserts in cydo.agent.null_launch_test.
+static assert(__traits(compiles, new ProcessLaunch(ResolvedSandbox.init, ResolvedSandbox.init,
+	NativeHistoryRule.init, NativeHistoryProfile.init, ProcessSpec.init, LaunchIsolation.init,
+	"", "", "")));
 
 @("Launch files survive until the last of three leases is released in every order")
 unittest
@@ -18,8 +25,8 @@ unittest
 	{
 		auto scratch = TestDir("launch-lease");
 		auto paths = [buildPath(scratch.path, "first"), buildPath(scratch.path, "second")];
-		ProcessLaunch launch;
-		auto owner = launch.ownArtifacts();
+		auto owner = testLaunch();
+		auto launch = owner.launch;
 		LaunchLease[3] leases = [owner, launch.hold(), launch.hold()];
 		foreach (path; paths)
 		{
@@ -39,9 +46,8 @@ unittest
 @("Releasing a launch lease twice asserts while another lease is active")
 unittest
 {
-	ProcessLaunch launch;
-	auto owner = launch.ownArtifacts();
-	auto other = launch.hold();
+	auto owner = testLaunch();
+	auto other = owner.launch.hold();
 
 	owner.release();
 	assertThrown!AssertError(owner.release());
@@ -51,8 +57,8 @@ unittest
 @("Holding a launch after its last lease is released asserts")
 unittest
 {
-	ProcessLaunch launch;
-	auto owner = launch.ownArtifacts();
+	auto owner = testLaunch();
+	auto launch = owner.launch;
 	owner.release();
 
 	assertThrown!AssertError(launch.hold());

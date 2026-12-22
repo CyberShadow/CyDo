@@ -5,6 +5,7 @@ import cydo.foundation.observed : Observed;
 import cydo.runtime.launch.types : LaunchLease, MemoryKill, ProcessLaunch;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
+version (unittest) import cydo.runtime.launch.types : testLaunch;
 
 import std.conv : to;
 import std.exception : enforce;
@@ -447,13 +448,7 @@ class AppServerProcess : NativeRunHost
 	{
 		this.launch = launch;
 		this.poolKey = poolKey;
-		version (unittest)
-		{
-			if (processLaunch.artifacts !is null)
-				launchLease = processLaunch.hold();
-		}
-		else
-			launchLease = processLaunch.hold();
+		launchLease = processLaunch.hold();
 		state_.bind(&notifyPublishedStateChanged);
 		process.bind(&notifyPublishedStateChanged);
 	}
@@ -470,7 +465,7 @@ class AppServerProcess : NativeRunHost
 
 	version (unittest) this(SpawnInvocation launch)
 	{
-		this(launch, null, ProcessLaunch.init);
+		this(launch, null, testLaunch().launch);
 	}
 
 	package SpawnInvocation modelCatalogLaunch()
@@ -1089,8 +1084,7 @@ class AppServerProcess : NativeRunHost
 
 	private void fanout(int status)
 	{
-		if (launchLease !is null)
-			launchLease.release();
+		launchLease.release();
 		auto held = startupEnding_.settle();
 		if (!held.isNull)
 			announceEnding(held.get.cause, held.get.reason);

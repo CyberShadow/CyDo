@@ -1,6 +1,7 @@
 module cydo.workflow.sessions.condition_probe;
 
 import cydo.foundation.json : isOwnedJson;
+version (unittest) import cydo.runtime.launch.types : testLaunch;
 import core.time : Duration, MonoTime;
 import std.algorithm : min;
 import std.datetime : Clock;
@@ -73,9 +74,7 @@ final class ConditionProbe
 		void delegate(ProbeResult) done, void delegate() release = null,
 		Nullable!MonoTime deadline = Nullable!MonoTime.init)
 	{
-		ProcessLaunch launch;
-		launch.testUnscopedCommand = prefix;
-		this(launch, command, timeout, maxOutputBytes, done, release, deadline);
+		this(testLaunch(unscopedWrapper: prefix).launch, command, timeout, maxOutputBytes, done, release, deadline);
 	}
 
 	this(ProcessLaunch launch, string command, Duration timeout, size_t maxOutputBytes,
@@ -286,7 +285,7 @@ unittest
 		scope (exit) if (watchdog.isWaiting()) watchdog.cancel();
 
 		new ConditionProbe(
-			null,
+			[],
 			"printf '%s' '" ~ c.text ~ "'; exit " ~ c.code.to!string,
 			hangTimeout,
 			1024,
@@ -323,7 +322,7 @@ unittest
 		scope (exit) if (watchdog.isWaiting()) watchdog.cancel();
 
 		new ConditionProbe(
-			null,
+			[],
 			"printf '0123456789abcdefghij'",
 			hangTimeout,
 			10,
@@ -349,7 +348,7 @@ unittest
 		scope (exit) if (watchdog.isWaiting()) watchdog.cancel();
 
 		new ConditionProbe(
-			null,
+			[],
 			`printf 'abcdef\342\202\254zz'`,
 			hangTimeout,
 			7,
@@ -376,7 +375,7 @@ unittest
 		scope (exit) if (watchdog.isWaiting()) watchdog.cancel();
 
 		new ConditionProbe(
-			null,
+			[],
 			`printf '\377'`,
 			hangTimeout,
 			1,
@@ -403,7 +402,7 @@ unittest
 		scope (exit) if (watchdog.isWaiting()) watchdog.cancel();
 
 		new ConditionProbe(
-			null,
+			[],
 			`printf 'a\377'`,
 			hangTimeout,
 			2,
@@ -463,7 +462,7 @@ unittest
 	scope (exit) if (readiness.isWaiting()) readiness.cancel();
 
 	probe = new ConditionProbe(
-		null,
+		[],
 		"sleep 1000 & child=$!; printf '%s %s\\n' \"$$\" \"$child\" > '" ~ readyFile
 			~ ".tmp' && mv '" ~ readyFile ~ ".tmp' '" ~ readyFile ~ "'; sleep 1000",
 		1.seconds,
@@ -530,7 +529,7 @@ unittest
 
 	// Redirect the descendant's output so survival checking does not depend on pipe EOF.
 	probe = new ConditionProbe(
-		null,
+		[],
 		"sleep 1000 >/dev/null 2>&1 & child=$!; printf '%s %s\\n' \"$$\" \"$child\" > '" ~ readyFile
 			~ ".tmp' && mv '" ~ readyFile ~ ".tmp' '" ~ readyFile ~ "'; sleep 1000",
 		hangTimeout,
@@ -611,7 +610,7 @@ unittest
 	auto scratch = TestDir("probe-exited-before-timeout");
 	auto ready = buildPath(scratch.path, "pid");
 	Nullable!ConditionCheck check;
-	auto probe = new ConditionProbe(null,
+	auto probe = new ConditionProbe([],
 		"printf '%s' \"$$\" > '" ~ ready ~ ".tmp' && mv '" ~ ready ~ ".tmp' '" ~ ready ~ "'",
 		hangTimeout, 1024, (ProbeResult result) { check = result.check; });
 	scope (failure) probe.cancel();

@@ -1,5 +1,9 @@
 module cydo.agent.drivers.opencode.session;
 
+version (unittest) import cydo.runtime.launch.types : LaunchIsolation, LinuxLaunchRecipe,
+	NativeHistoryProfile, testLaunch;
+version (unittest) import cydo.runtime.config : AgentDriver;
+version (unittest) import cydo.foundation.platform.process : ProcessSpec;
 import ae.net.asockets : onNextTick, socketManager;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract;
@@ -89,7 +93,7 @@ unittest
 	assert(permissionMode("allow") == "allow");
 }
 
-private SpawnInvocation command(ref ProcessLaunch launch, string[] arguments,
+private SpawnInvocation command(ProcessLaunch launch, string[] arguments,
 	EnvironmentEntry[] driverEnv = null)
 {
 	auto exe = launch.executablePath.length ? launch.executablePath : launch.requestedExecutable;
@@ -2516,18 +2520,16 @@ private void assertOpencodeLeaseEnvironment(bool isolated, bool bubblewrap = fal
 SH");
 	setAttributes(executable, octal!700);
 
-	ProcessLaunch launch;
-	launch.executablePath = executable;
-	launch.core.cwd = scratch.path;
-	launch.core.replaceEnvironment = isolated;
-	launch.core.env = [
+	LinuxLaunchRecipe recipe;
+	if (bubblewrap)
+		recipe.bwrapArgs = [resolveSpawnExecutable("bwrap"), "--dev-bind", "/", "/"];
+	auto launch = testLaunch(executable: executable,
+		spec: ProcessSpec(cwd: scratch.path, replaceEnvironment: isolated, env: [
 		"OPENCODE_PASSWORD": stalePassword,
 		"OPENCODE_CONFIG_CONTENT": "{}",
 		"OPENCODE_DISABLE_AUTOUPDATE": "0",
-	];
-	launch.prepared = isolated;
-	if (bubblewrap)
-		launch.recipe.bwrapArgs = [resolveSpawnExecutable("bwrap"), "--dev-bind", "/", "/"];
+	]), recipe: recipe, isolation: !isolated ? LaunchIsolation.windowsNative
+		: bubblewrap ? LaunchIsolation.bubblewrap : LaunchIsolation.disabledByConfig).launch;
 
 	string previousPassword;
 	foreach (instruction; ["first lease = session instructions", "second lease = session instructions"])
@@ -2686,9 +2688,8 @@ SH");
 				}
 			});
 		};
-		ProcessLaunch launch;
-		launch.executablePath = executable;
-		launch.core.cwd = scratch.path;
+		auto launch = testLaunch(executable: executable,
+			spec: ProcessSpec(cwd: scratch.path)).launch;
 		server.start(launch, OpenCodeConfig.init, null);
 		session.process.onStateChanged = &session.announceState;
 
@@ -3076,15 +3077,15 @@ unittest
 }
 
 version (Posix) version (unittest)
-private ProcessLaunch loopbackHistoryLaunch(string directory, string url)
+private ProcessLaunch loopbackHistoryLaunch(string directory, string url,
+	NativeHistoryProfile profile = NativeHistoryProfile.init)
 {
 	import cydo.foundation.platform.process : resolveSpawnExecutable;
 	import std.conv : octal;
 	import std.file : setAttributes, write;
 
-	ProcessLaunch launch;
-	launch.core.cwd = directory;
-	launch.executablePath = buildPath(directory, "reader");
+	auto launch = testLaunch(profile: profile, executable: buildPath(directory, "reader"),
+		spec: ProcessSpec(cwd: directory)).launch;
 	write(launch.executablePath, "#!" ~ resolveSpawnExecutable("sh") ~ "\n"
 		~ "printf '%s\\n' '" ~ toJson(["url": url]) ~ "'\n"
 		~ "while IFS= read -r line; do :; done\n");
@@ -3181,8 +3182,7 @@ unittest
 	});
 	scope (exit) fixture.stop();
 
-	auto launch = loopbackHistoryLaunch(dir.path, fixture.baseUrl);
-	launch.nativeHistoryProfile = profile;
+	auto launch = loopbackHistoryLaunch(dir.path, fixture.baseUrl, profile);
 
 	owner = new OpencodeSession;
 	scope (exit) owner.server_.close();
@@ -4340,8 +4340,7 @@ unittest
 	auto hold = new SessionOutput.Barrier;
 	session.output_.hold(hold);
 
-	ProcessLaunch ownerLaunch;
-	ownerLaunch.nativeHistoryProfile = profile;
+	auto ownerLaunch = testLaunch(profile: profile).launch;
 	borrowed.fulfill(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.failIfBusy, ownerLaunch, SessionConfig.init));
 	drainNextTicks();
 	assert(launchRequests == 1 && !settled);
@@ -4357,8 +4356,7 @@ unittest
 	assert(route is null && launchRequests == 2 && !settled,
 		"Child history must request another launch after the owner exits");
 
-	auto launch = loopbackHistoryLaunch(dir.path, fixture.baseUrl);
-	launch.nativeHistoryProfile = profile;
+	auto launch = loopbackHistoryLaunch(dir.path, fixture.baseUrl, profile);
 	replacement.fulfill(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.failIfBusy, launch, SessionConfig.init));
 	socketManager.loop();
 	guard.assertNotFired();

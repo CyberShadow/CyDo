@@ -52,7 +52,6 @@ private final class Fixture
 	{
 		app = makeResourceTestApp(path);
 		acp = new AgyLifecycleFixture(path);
-		acp.launch.nativeHistoryProfile.driver = AgentDriver.agy;
 		auto profile = acp.launch.nativeHistoryProfile;
 		tid = app.persistence.createTask("local", path, "agy");
 		app.tasks[tid] = TaskData(tid, "local", path);

@@ -45,6 +45,8 @@ import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
 	NativeProfileSupportRequirement, NativeProfileSupportScope, ProcessLaunch, ResolvedSandbox;
+version (unittest) import cydo.runtime.launch.types : LaunchIsolation, testLaunch, testLaunchVariant;
+version (unittest) import cydo.foundation.platform.process : ProcessSpec;
 import cydo.runtime.launch.sandbox : cydoBinaryDir, cydoBinaryPath,
 	effectiveEnvValue, executableMountPaths, resolveExecutablePath;
 import cydo.foundation.text.ecmascript : trimEcmaScript;
@@ -161,7 +163,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		return null;
 	}
 
-	string executableName(string[string] env)
+	string executableName(const string[string] env)
 	{
 		return effectiveEnvValue(env, "CYDO_CLAUDE_BIN", "claude");
 	}
@@ -173,6 +175,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
+		assert(launch !is null);
 		import std.file : remove;
 
 		auto mcpConfig = generateMcpConfig(tid, launch.nativeHistoryProfile,
@@ -1973,6 +1976,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 
 	Promise!RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch)
 	{
+		assert(launch !is null);
 		enforce(launch.nativeHistoryProfile.driver == driver,
 			"Claude rewind launch does not carry a Claude history profile");
 		enforce(launch.nativeHistoryProfile.root.length > 0,
@@ -2095,8 +2099,9 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	@("Claude one-shot preserves the complete wrapped argv")
 	unittest
 	{
-		ProcessLaunch launch;
-		launch.testWrapper = ["env", "-C", "/tmp/task with spaces"];
+		auto lease = testLaunch(wrapper: ["env", "-C", "/tmp/task with spaces"]);
+		scope (exit) lease.release();
+		auto launch = lease.launch;
 		assert(buildOneShotArgs("/bin/claude", "two words", "opus", "xhigh", launch) == [
 			"env", "-C", "/tmp/task with spaces",
 			"/bin/claude", "-p", "two words", "--output-format", "text", "--max-turns", "1",
@@ -2110,9 +2115,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	{
 		import std.algorithm : canFind, countUntil;
 
-		ProcessLaunch launch; // .init: no cmdPrefix
-
-		auto args = buildOneShotArgs("claude", "hi", "", "", launch);
+		auto args = oneShotArgv("claude", "hi", "", "");
 		assert(args[0] == "claude");
 
 		string valueFor(string flag)
@@ -2132,20 +2135,21 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		assert(!args.canFind("--model"));
 
 		// a resolved model is passed through as `--model <x>`
-		auto withModel = buildOneShotArgs("claude", "hi", "opus", "", launch);
+		auto withModel = oneShotArgv("claude", "hi", "opus", "");
 		auto i = withModel.countUntil("--model");
 		assert(i >= 0 && withModel[i + 1] == "opus");
 
 		// an empty effort omits --effort entirely
-		assert(!buildOneShotArgs("claude", "hi", "opus", "", launch).canFind("--effort"));
+		assert(!oneShotArgv("claude", "hi", "opus", "").canFind("--effort"));
 
 		// a resolved effort is passed through as `--effort <x>`
-		auto withEffort = buildOneShotArgs("claude", "hi", "opus", "xhigh", launch);
+		auto withEffort = oneShotArgv("claude", "hi", "opus", "xhigh");
 		auto j = withEffort.countUntil("--effort");
 		assert(j >= 0 && withEffort[j + 1] == "xhigh");
 
-		launch.testWrapper = ["sandbox", "--"];
-		auto sandboxArgs = buildOneShotArgs("claude", "hi", "", "", launch);
+		auto lease = testLaunch(wrapper: ["sandbox", "--"]);
+		scope (exit) lease.release();
+		auto sandboxArgs = buildOneShotArgs("claude", "hi", "", "", lease.launch);
 		foreach (argv; [args, sandboxArgs])
 		{
 			assert(argv.canFind("--safe-mode"));
@@ -2158,6 +2162,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	Promise!string completeOneShot(string prompt, string modelClass,
 		ProcessLaunch launch, string workspace)
 	{
+		assert(launch !is null);
 		import std.string : strip;
 		import ae.utils.promise : Promise;
 
@@ -3015,13 +3020,11 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		void delegate(string sessionId, string cwd) historyPathRegistrar = null,
 		string memoryScopeSlice = null)
 	{
-		ProcessLaunch launch;
-		launch.wrapperPrefix = wrapperPrefix;
-		this(executablePath, resumeSessionId, launch, mcpConfigPath, config,
+		this(executablePath, resumeSessionId, testLaunch(wrapper: wrapperPrefix).launch, mcpConfigPath, config,
 			historyPathRegistrar, memoryScopeSlice);
 	}
 
-	this(string executablePath, string resumeSessionId, ref ProcessLaunch launch,
+	this(string executablePath, string resumeSessionId, ProcessLaunch launch,
 		string mcpConfigPath, SessionConfig config,
 		void delegate(string sessionId, string cwd) historyPathRegistrar, string memoryScopeSlice)
 	{
@@ -3102,9 +3105,9 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			reportLineHandlerError(source, e);
 		};
 
-		import cydo.foundation.platform.process : nativeProcessEnvironment, processEnvironmentKey;
-		auto childEnv = nativeProcessEnvironment(launch.core);
-		childModelEnv_ = launch.core.replaceEnvironment
+		import cydo.foundation.platform.process : processEnvironmentKey;
+		auto childEnv = launch.childEnvironment;
+		childModelEnv_ = launch.replacesEnvironment
 			? childEnv.get(processEnvironmentKey(childEnv, "ANTHROPIC_MODEL"), null)
 			: effectiveEnvValue(childEnv, "ANTHROPIC_MODEL");
 		registerPreToolUseHook(config.model);
@@ -8447,15 +8450,10 @@ SH");
 	setAttributes(executable, octal!700);
 
 	auto agent = new ClaudeCodeAgent;
-	ProcessLaunch launch;
-	launch.executablePath = executable;
-	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, scratch.path);
-	import cydo.runtime.launch.sandbox_renderer : prepareCommandLaunch;
-
-	auto lease = prepareCommandLaunch(launch.sandbox, launch.workDir);
+	auto lease = testLaunch(profile: NativeHistoryProfile(agent.driver, scratch.path),
+		executable: executable, isolation: LaunchIsolation.disabledByConfig);
 	scope (exit) lease.release();
-	launch.core = lease.launch.core;
-	launch.prepared = true;
+	auto launch = lease.launch;
 	RewindResult result;
 	agent.rewindFiles("test-session", "test-message", launch).then((RewindResult rewound) {
 		result = rewound;
@@ -8490,24 +8488,23 @@ unittest
 		`printf '%s|%s|%s\n' "$PWD" "$CLAUDE_CONFIG_DIR" "${AMBIENT-unset}"` ~ "\n");
 	setAttributes(executable, octal!700);
 
-	ProcessLaunch launch;
-	launch.executablePath = executable;
 	auto config = scratch.sub("claude config");
-	launch.core.env = ["CLAUDE_CONFIG_DIR": config, "PATH": "/bin"];
-	launch.core.cwd = scratch.sub("workspace");
-	launch.core.replaceEnvironment = true;
+	auto lease = testLaunch(spec: ProcessSpec(env: ["CLAUDE_CONFIG_DIR": config, "PATH": "/bin"],
+		cwd: scratch.sub("workspace"), replaceEnvironment: true), executable: executable);
+	scope (exit) lease.release();
+	auto launch = lease.launch;
 
 	auto agent = new ClaudeCodeAgent;
 	string output;
 	Exception failure;
-	agent.completeOneShot("test prompt", "", launch, launch.core.cwd).then(
+	agent.completeOneShot("test prompt", "", launch, launch.coreForTest.cwd).then(
 		(string result) { output = result; },
 		(Exception error) { failure = error; }).ignoreResult();
 	socketManager.loop();
 
 	if (failure !is null)
 		throw failure;
-	auto expected = launch.core.cwd ~ "|" ~ config ~ "|unset";
+	auto expected = launch.coreForTest.cwd ~ "|" ~ config ~ "|unset";
 	assert(output == expected, format("Expected one-shot output %s, observed %s", expected, output));
 }
 
@@ -8540,16 +8537,13 @@ SCRIPT");
 
 	withRaisedTestOpenFileLimit((ulong inherited, ulong raised) {
 		withAgentProcessRegistryForTest({
-			ProcessLaunch launch;
-			launch.executablePath = executable;
-			launch.testWrapper = ["/bin/sh", "-c", q"SCRIPT
+			auto taskLease = testLaunch(executable: executable, wrapper: ["/bin/sh", "-c", q"SCRIPT
 test "$1" = --ro-bind && test -f "$2" || exit 3
 ulimit -n > "$3" || exit 4
 shift 3
 exec "$@"
-SCRIPT", "wrapper", "--ro-bind", source, limit];
-			auto taskLease = launch.ownArtifacts();
-			launch.artifacts.adopt(source);
+SCRIPT", "wrapper", "--ro-bind", source, limit], files: [source]);
+			auto launch = taskLease.launch;
 			auto guard = HangGuard("Claude title exit", {
 				gate.release();
 				killAllAgentProcesses();
@@ -8602,12 +8596,12 @@ SH");
 
 	auto agent = new ClaudeCodeAgent;
 	auto config = scratch.sub("claude config");
-	ProcessLaunch launch;
-	launch.executablePath = executable;
-	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, config);
-	launch.core.env = ["CLAUDE_CONFIG_DIR": config, "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING": "1"];
-	launch.core.cwd = scratch.sub("workspace");
-	launch.core.replaceEnvironment = true;
+	auto lease = testLaunch(profile: NativeHistoryProfile(agent.driver, config),
+		spec: ProcessSpec(env: ["CLAUDE_CONFIG_DIR": config,
+			"CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING": "1"],
+			cwd: scratch.sub("workspace"), replaceEnvironment: true), executable: executable);
+	scope (exit) lease.release();
+	auto launch = lease.launch;
 
 	RewindResult result;
 	agent.rewindFiles("test-session", "test-message", launch).then((RewindResult rewound) {
@@ -8615,7 +8609,7 @@ SH");
 	}, (Exception error) { assert(false, error.msg); }).ignoreResult();
 	socketManager.loop();
 	assert(result.success, result.output);
-	auto expected = launch.core.cwd ~ "|" ~ config ~ "|1|unset\n";
+	auto expected = launch.coreForTest.cwd ~ "|" ~ config ~ "|1|unset\n";
 	assert(result.output == expected,
 		format("Expected rewind output %sObserved: %s", expected, result.output));
 }
@@ -8636,9 +8630,8 @@ unittest
 	setAttributes(executable, octal!700);
 
 	auto agent = new ClaudeCodeAgent;
-	ProcessLaunch launch;
-	launch.executablePath = executable;
-	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, dir.path);
+	auto launch = testLaunch(executable: executable,
+		profile: NativeHistoryProfile(agent.driver, dir.path)).launch;
 	bool fulfilled;
 	agent.rewindFiles("test-session", "test-message", launch).then((RewindResult result) {
 		assert(!result.success && result.output == output, result.output);
@@ -8717,21 +8710,20 @@ SH");
 	setAttributes(executable, octal!700);
 
 	auto agent = new ClaudeCodeAgent;
-	ProcessLaunch launch;
-	launch.prepared = true;
-	launch.executablePath = executable;
-	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, scratch.path);
-	launch.sandbox.isolate_filesystem = true;
-	launch.sandbox.bwrapCandidates = [wrapper];
-	launch.sandbox.runtimeBase = RuntimeDirBase(scratch.path, "runtime");
-	launch.sandbox.accountDir = scratch.sub("accounts");
-	import cydo.runtime.launch.sandbox_renderer : prepareLinuxRecipe;
+	ResolvedSandbox sandbox;
+	sandbox.env["HOME"] = scratch.path;
+	sandbox.env["CLAUDE_CONFIG_DIR"] = scratch.path;
+	sandbox.isolate_filesystem = true;
+	sandbox.bwrapCandidates = [wrapper];
+	sandbox.runtimeBase = RuntimeDirBase(scratch.path, "runtime");
+	sandbox.accountDir = scratch.sub("accounts");
+	import cydo.runtime.launch.sandbox_renderer : prepareCommandLaunch;
 
-	auto lease = launch.ownArtifacts();
+	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
+	auto lease = prepareCommandLaunch(sandbox,
+		failSpawn ? buildPath(scratch.path, "missing-workspace") : "");
+	auto launch = testLaunchVariant(lease.launch, null, executable, null, &profile);
 	launch.artifacts.adopt(borrowed);
-	launch.recipe = prepareLinuxRecipe(launch.sandbox, launch.artifacts);
-	if (failSpawn)
-		launch.core.cwd = buildPath(scratch.path, "missing-workspace");
 
 	bool fulfilled;
 	RewindResult result;
@@ -8759,7 +8751,8 @@ SH");
 		assert(result.success == (exitStatus == 0)
 			&& result.output == wrapperOutput ~ "stdout\nstderr", result.output);
 	}
-	assert(exists(borrowed) && exists(launch.recipe.gitOverlay));
+	auto overlay = launch.recipeForTest.gitOverlay;
+	assert(exists(borrowed) && exists(overlay));
 	lease.release();
 	assert(!exists(borrowed));
 	foreach (entry; dirEntries(buildPath(scratch.path, "runtime"), "cydo-gitconfig-*", SpanMode.shallow))
@@ -15827,10 +15820,10 @@ printf '%s' "${ANTHROPIC_MODEL-}" > "$dir/env-model"
 while IFS= read -r line; do printf '%s\n' "$line"; done > "$dir/stdin"
 SH");
 		setAttributes(executable, octal!700);
-		ProcessLaunch launch;
-		launch.core.replaceEnvironment = isolate;
+		auto spec = ProcessSpec(replaceEnvironment: isolate);
 		if (!isolate || envModel.length)
-			launch.core.env = ["ANTHROPIC_MODEL": envModel];
+			spec.env = ["ANTHROPIC_MODEL": envModel];
+		auto launch = testLaunch(spec: spec).launch;
 		session = new ClaudeCodeSession(executable, resume, launch, null,
 			SessionConfig(model: model, effort: "high"), null, null);
 		session.onOpenedModel = (ModelSpec pair, NativeModelRefusal nativeRefusal) {

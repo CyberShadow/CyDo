@@ -2136,7 +2136,6 @@ unittest
 		auto scratch = TestDir("agy-app-route");
 		auto f = new AgyLifecycleFixture(scratch.path, exitOnRetire: false);
 		scope (exit) f.assertWritesComplete();
-		f.launch.nativeHistoryProfile.driver = AgentDriver.agy;
 		auto profile = f.launch.nativeHistoryProfile;
 		restoreAgyDepthFixture(profile.root);
 		auto app = makeResourceTestApp(scratch.path);
@@ -2351,7 +2350,6 @@ unittest
 		auto scratch = TestDir("agy-app-native-run");
 		auto f = new AgyLifecycleFixture(scratch.path);
 		scope (exit) f.assertWritesComplete();
-		f.launch.nativeHistoryProfile.driver = AgentDriver.agy;
 		auto profile = f.launch.nativeHistoryProfile;
 		restoreAgyDepthFixture(profile.root);
 		auto app = makeResourceTestApp(scratch.path);
@@ -2471,7 +2469,6 @@ unittest
 	auto scratch = TestDir("agy-route-catalog");
 	auto f = new AgyLifecycleFixture(scratch.path);
 	scope (exit) f.assertWritesComplete();
-	f.launch.nativeHistoryProfile.driver = AgentDriver.agy;
 	auto profile = f.launch.nativeHistoryProfile;
 	restoreAgyDepthFixture(profile.root);
 	auto app = makeResourceTestApp(scratch.path);

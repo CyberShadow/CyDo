@@ -5,6 +5,7 @@ version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTe
 version (unittest):
 
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
+version (unittest) import cydo.runtime.launch.types : LinuxLaunchRecipe, testLaunch, testLaunchVariant;
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
@@ -203,16 +204,15 @@ unittest // Live-file lookup reads through the task's existing launch.
 	app.tasks[tid] = TaskData(tid, "local", tmp);
 	auto task = &app.tasks[tid];
 	{
-		auto updatedLaunch = task.copyLaunch();
-		updatedLaunch.nativeHistoryProfile.root = buildPath(tmp, "live-profile");
-		task.installLaunch(updatedLaunch.ownArtifacts());
+		// A scoped spawn would miss the wrapper below and fail here.
+		task.installLaunch(testLaunch(profile: NativeHistoryProfile(AgentDriver.claude, buildPath(tmp, "live-profile")),
+			recipe: LinuxLaunchRecipe(scopeArgs: ["false", "--"])));
 	}
 	scope (exit) task.releaseLaunch();
 	// Skip the inner launcher and the runner executable before forwarding CLI arguments.
 	{
-		auto updatedLaunch = task.copyLaunch();
-		updatedLaunch.sandboxPrefix = ["/bin/sh", "-c", `cli="$1"; while [ "$1" != -- ]; do shift; done; shift 2; exec "$cli" "$@"`, "cydo", cli];
-		task.installLaunch(updatedLaunch);
+		task.installLaunch(testLaunchVariant(task.launch, null, unscopedWrapper:
+			["/bin/sh", "-c", `cli="$1"; while [ "$1" != -- ]; do shift; done; shift 2; exec "$cli" "$@"`, "cydo", cli]));
 	}
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
 		tryGetTask: (int id, out ArchiveTaskSnapshot snapshot) {
@@ -271,9 +271,8 @@ unittest // Live-file lookup reads through the task's existing launch.
 	void injectSandboxOutput(string output)
 	{
 		{
-			auto updatedLaunch = task.copyLaunch();
-			updatedLaunch.sandboxPrefix = ["/bin/sh", "-c", `printf '%s' "$1"`, "cydo", output];
-			task.installLaunch(updatedLaunch);
+			task.installLaunch(testLaunchVariant(task.launch, null, unscopedWrapper:
+				["/bin/sh", "-c", `printf '%s' "$1"`, "cydo", output]));
 		}
 	}
 	injectSandboxOutput("file\ncontrol");
@@ -374,9 +373,9 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 	app.tasks[tid] = TaskData(tid, "local", fixture.repo);
 	auto task = &app.tasks[tid];
 	{
-		auto updatedLaunch = task.copyLaunch();
-		updatedLaunch.nativeHistoryProfile.root = buildPath(fixture.root, "profile");
-		task.installLaunch(updatedLaunch.ownArtifacts());
+		// A scoped spawn would miss the wrapper below and fail here.
+		task.installLaunch(testLaunch(profile: NativeHistoryProfile(AgentDriver.claude, buildPath(fixture.root, "profile")),
+			recipe: LinuxLaunchRecipe(scopeArgs: ["false", "--"])));
 	}
 	scope (exit) task.releaseLaunch();
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
@@ -400,11 +399,10 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 	void useGitPath(string path)
 	{
 		// Skip the runner's executable and invoke the freshly built test binary.
-		auto updatedLaunch = task.copyLaunch();
-		updatedLaunch.sandboxPrefix = ["/bin/sh", "-c",
+		task.installLaunch(testLaunchVariant(task.launch, null, unscopedWrapper:
+			["/bin/sh", "-c",
 			`export PATH="$2" GIT_DIR="$3" GIT_CONFIG_PARAMETERS="$4" HOME="$5"; cli="$1"; shift 5; while [ "$1" != -- ]; do shift; done; shift 2; exec "$cli" "$@"`,
-			"cydo", cli, path, buildPath(other.repo, ".git"), "'core.fsmonitor'='" ~ helper ~ "'", fixture.root];
-		task.installLaunch(updatedLaunch);
+			"cydo", cli, path, buildPath(other.repo, ".git"), "'core.fsmonitor'='" ~ helper ~ "'", fixture.root]));
 	}
 
 	SandboxReadResult lookup(bool file)

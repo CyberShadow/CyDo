@@ -5,6 +5,7 @@ version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTe
 
 version (unittest):
 
+version (unittest) import cydo.runtime.launch.types : testLaunch;
 import cydo.foundation.platform.process : ProcessSpec;
 import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
 
@@ -2909,6 +2910,8 @@ unittest
 		void mapSession(AgentSession mapped)
 		{
 			runner.binding.session = mapped;
+			// A mapped session holds the launch it was started with.
+			app.tasks[tid].installLaunch(testLaunch(profile: runner.binding.profile).launch);
 			runner.mapTestSession(tid, mapped, runner.binding.agent, runner.binding.profile);
 		}
 		mapSession(session);
@@ -3012,6 +3015,7 @@ unittest
 		{
 			runner.binding.session = null;
 			runner.unmapTestSession(tid);
+			app.tasks[tid].releaseLaunch();
 		}
 		void stopMapping()
 		{
@@ -4053,8 +4057,8 @@ exit 0
 	auto guard = HangGuard("Antigravity ACP reap before ending", &releasePipes);
 	scope (exit) guard.cancel();
 	auto profile = NativeHistoryProfile(AgentDriver.agy, project.path);
-	auto session = agent.createSession(tid, "", ProcessLaunch(
-		nativeHistoryProfile: profile, core: ProcessSpec(cwd: project.path), executablePath: peer));
+	auto session = agent.createSession(tid, "", testLaunch(
+		profile: profile, spec: ProcessSpec(cwd: project.path), executable: peer).launch);
 
 	TaskSessionRunnerHost host = TaskSessionRunnerHost(
 		getTask: (int id) => id in app.tasks,

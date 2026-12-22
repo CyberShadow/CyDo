@@ -30,7 +30,8 @@ public import cydo.runtime.launch.invocation : SpawnInvocation, TaskSpawnOptions
 	invocationArgv, invocationIdentity, withArgv;
 import cydo.runtime.launch.invocation : SetupPhase, advanceSetupPhase, lowerInvocation;
 version (unittest) import cydo.runtime.launch.invocation : setupFaultForTest;
-import cydo.runtime.launch.types : LaunchLease, MemoryKill, ProcessLaunch;
+import cydo.runtime.launch.types : LaunchLease, MemoryKill;
+version (unittest) import cydo.runtime.launch.types : testLaunch;
 version (linux) import cydo.runtime.launch.scope_holder : ScopeHolder;
 
 version (Posix) import ae.net.asockets : FileConnection;
@@ -58,17 +59,18 @@ unittest
 	import cydo.runtime.launch.sandbox_renderer : prepareCommandLaunch;
 	import cydo.runtime.launch.types : ResolvedSandbox;
 
-	ProcessLaunch launch;
-	launch.core = ProcessSpec(env: ["K": "V"], cwd: "/tmp", replaceEnvironment: true,
+	auto core = ProcessSpec(env: ["K": "V"], cwd: "/tmp", replaceEnvironment: true,
 		baselineEnv: [EnvironmentEntry("HOME", "/tmp")],
 		driverEnv: [EnvironmentEntry("EXTRA", "after")]);
+	auto directLease = testLaunch(spec: core);
+	scope (exit) directLease.release();
 	auto argv = ["/bin/true"];
-	auto invocation = SpawnInvocation.forTask(launch, argv);
+	auto invocation = SpawnInvocation.forTask(directLease.launch, argv);
 	assert(!invocation.isWrappedForTest);
 	auto spec = invocation.coreForTest;
-	assert(spec.argv == argv && spec.env == launch.core.env && spec.cwd == launch.core.cwd);
-	assert(spec.replaceEnvironment == launch.core.replaceEnvironment
-		&& spec.baselineEnv == launch.core.baselineEnv && spec.driverEnv == launch.core.driverEnv);
+	assert(spec.argv == argv && spec.env == core.env && spec.cwd == core.cwd);
+	assert(spec.replaceEnvironment == core.replaceEnvironment
+		&& spec.baselineEnv == core.baselineEnv && spec.driverEnv == core.driverEnv);
 
 	ResolvedSandbox sandbox;
 	auto preparedLease = prepareCommandLaunch(sandbox, "/tmp");
@@ -96,23 +98,23 @@ unittest
 	import cydo.runtime.launch.types : ResolvedSandbox;
 
 	auto argv = ["/bin/true"];
-	ProcessLaunch launch;
-	launch.core.env = ["K": "V"];
-	launch.core.cwd = "/tmp";
+	auto core = ProcessSpec(env: ["K": "V"], cwd: "/tmp");
 	string directIdentity()
 	{
-		auto invocation = SpawnInvocation.forTask(launch, argv);
+		auto lease = testLaunch(spec: core);
+		scope (exit) lease.release();
+		auto invocation = SpawnInvocation.forTask(lease.launch, argv);
 		return invocationIdentity(invocation);
 	}
 	auto original = directIdentity();
 	assert(directIdentity() == original);
-	launch.core.env = ["K": "other"];
+	core.env = ["K": "other"];
 	assert(directIdentity() != original);
-	launch.core.env = ["K": "V"];
-	launch.core.cwd = "/";
+	core.env = ["K": "V"];
+	core.cwd = "/";
 	assert(directIdentity() != original);
-	launch.core.cwd = "/tmp";
-	launch.core.replaceEnvironment = true;
+	core.cwd = "/tmp";
+	core.replaceEnvironment = true;
 	assert(directIdentity() != original);
 
 	ResolvedSandbox firstSandbox, secondSandbox;
@@ -745,42 +747,45 @@ class AgentProcess
 	/// instead; drivers set it to surface the fault on the affected task.
 	void delegate(string source, Exception e) onLineHandlerError;
 
-	/// Spawn a child process with the given arguments and optional environment/workdir.
+	version (unittest)
+	{
+		this(string[] args, string[string] env = null, string workDir = null, bool noStdin = false,
+			FramingMode mode = FramingMode.ndjson, string logName = null,
+			bool rawStderr = false,
+			ProcessPurpose purpose = ProcessPurpose.agent, bool traceMessages = true)
+		{
+			this(ProcessSpec(args, env, workDir), noStdin, mode, logName, rawStderr, purpose, traceMessages);
+		}
+
+		this(ProcessSpec launch, bool noStdin = false, FramingMode mode = FramingMode.ndjson,
+			string logName = null, bool rawStderr = false, ProcessPurpose purpose = ProcessPurpose.agent,
+			bool traceMessages = true)
+		{
+			configureStdio(launch, noStdin);
+			SetupPhase phase;
+			int execStatusFd = -1, bwrapInfoFd = -1;
+			auto label = logName;
+			try
+			{
+				label = setupLabel(launch.argv, logName);
+				advanceSetupPhase(phase, SetupPhase.preparing);
+				initialize(launch, Config.none, noStdin, mode, logName,
+					rawStderr, purpose, traceMessages, label, phase, execStatusFd, bwrapInfoFd);
+			}
+			catch (Exception e)
+			{
+				logSetupFailure(label, purpose, phase, e);
+				throw e;
+			}
+		}
+	}
+
+	/// Spawn the process of a launch.
 	/// If noStdin is true, stdin is redirected from /dev/null (no Duplex needed).
 	/// logName labels the process in lifecycle logs and enables message tracing.
 	/// Set traceMessages to false to keep a labelled process's stdout and stdin
 	/// out of the trace when it carries bulk non-protocol output.
 	/// Closing input preserves stdout and stderr. rawStderr bypasses line buffering.
-	this(string[] args, string[string] env = null, string workDir = null, bool noStdin = false,
-		FramingMode mode = FramingMode.ndjson, string logName = null,
-		bool rawStderr = false,
-		ProcessPurpose purpose = ProcessPurpose.agent, bool traceMessages = true)
-	{
-		this(ProcessSpec(args, env, workDir), noStdin, mode, logName, rawStderr, purpose, traceMessages);
-	}
-
-	this(ProcessSpec launch, bool noStdin = false, FramingMode mode = FramingMode.ndjson,
-		string logName = null, bool rawStderr = false, ProcessPurpose purpose = ProcessPurpose.agent,
-		bool traceMessages = true)
-	{
-		configureStdio(launch, noStdin);
-		SetupPhase phase;
-		int execStatusFd = -1, bwrapInfoFd = -1;
-		auto label = logName;
-		try
-		{
-			label = setupLabel(launch.argv, logName);
-			advanceSetupPhase(phase, SetupPhase.preparing);
-			initialize(launch, Config.none, noStdin, mode, logName,
-				rawStderr, purpose, traceMessages, label, phase, execStatusFd, bwrapInfoFd);
-		}
-		catch (Exception e)
-		{
-			logSetupFailure(label, purpose, phase, e);
-			throw e;
-		}
-	}
-
 	this(SpawnInvocation launch, bool noStdin = false, FramingMode mode = FramingMode.ndjson,
 		string logName = null, bool rawStderr = false, ProcessPurpose purpose = ProcessPurpose.agent,
 		bool traceMessages = true)
@@ -823,6 +828,7 @@ class AgentProcess
 		tracef("agent process setup failed detail: %s", error.toString());
 	}
 
+	version (unittest)
 	private static void configureStdio(ref ProcessSpec launch, bool noStdin)
 	{
 		launch.stdin = noStdin ? ProcessStream.discard : ProcessStream.pipe;

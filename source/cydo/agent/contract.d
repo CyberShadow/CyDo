@@ -227,7 +227,7 @@ interface Agent
 
 	/// Resolve the executable name/path to launch for this agent using the
 	/// effective sandbox environment (including config-provided overrides).
-	string executableName(string[string] env);
+	string executableName(const string[string] env);
 	string unavailableReason(const ref ResolvedSandbox sandbox);
 
 	/// Create a new session (or resume an existing one).

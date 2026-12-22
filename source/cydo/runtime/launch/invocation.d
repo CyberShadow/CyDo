@@ -4,8 +4,8 @@ import cydo.foundation.json : isOwnedJson;
 import std.traits : FieldNameTuple;
 import cydo.foundation.platform.process : ProcessSpec, ProcessStream, EnvironmentEntry;
 import cydo.runtime.launch.sandbox_renderer : ProcessResourceLimits, renderWrapper,
-	resolvedProcessSpec, usesLinuxWrapper;
-import cydo.runtime.launch.types : LaunchLease, LinuxLaunchRecipe, ProcessLaunch;
+	resolvedProcessSpec;
+import cydo.runtime.launch.types : LaunchIsolation, LaunchLease, LinuxLaunchRecipe, ProcessLaunch;
 import std.process : Config;
 import std.typecons : Nullable;
 version (linux) import cydo.foundation.platform.process : closeProcessFd, createReportPipe,
@@ -64,16 +64,20 @@ final class SpawnInvocation
 		this.core = core;
 	}
 
-	static SpawnInvocation forTask(ref ProcessLaunch launch, string[] argv,
+	static SpawnInvocation forTask(ProcessLaunch launch, string[] argv,
 		TaskSpawnOptions options = TaskSpawnOptions.init)
 	{
+		assert(launch !is null, "A task process needs a launch");
 		auto core = resolvedProcessSpec(launch, argv);
 		core.driverEnv = options.driverEnvDefaults ~ core.driverEnv ~ options.driverEnv;
 		if (options.mergeStderr)
 			core.stderr = ProcessStream.otherOutput;
 		auto invocation = new SpawnInvocation(core);
-		version (linux)
-			if (usesLinuxWrapper(launch))
+		final switch (launch.isolation)
+		{
+		case LaunchIsolation.bubblewrap:
+		case LaunchIsolation.disabledByConfig:
+			version (linux)
 			{
 				invocation.wrapped = true;
 				invocation.processLaunch = launch;
@@ -81,12 +85,13 @@ final class SpawnInvocation
 				if (!options.scoped)
 					recipe.scopeArgs = null;
 				invocation.recipe = recipe;
+				version (unittest)
+					invocation.wrapper = options.scoped ? launch.wrapperOverride
+						: launch.unscopedWrapperOverride;
 				invocation.memoryScopeSlice = options.memoryScopeSlice;
 				invocation.requireNonInitParent = options.requireNonInitParent;
 				if (options.reportBwrapChild && recipe.bwrapArgs.length)
 					invocation.bwrapIndex = recipe.scopeArgs.length;
-				version (unittest)
-					invocation.wrapper = options.scoped ? launch.testWrapper : launch.testUnscopedCommand;
 				if (options.useChildEnvForLauncher)
 				{
 					invocation.launcherEnv = core.env.dup;
@@ -96,6 +101,10 @@ final class SpawnInvocation
 				if (options.useChildCwdForLauncher)
 					invocation.launcherCwd = core.cwd;
 			}
+			break;
+		case LaunchIsolation.windowsNative:
+			break;
+		}
 		return invocation;
 	}
 
@@ -162,7 +171,7 @@ final class SpawnInvocation
 
 	package(cydo) LaunchLease holdLaunch()
 	{
-		return processLaunch.artifacts is null ? null : processLaunch.hold();
+		return processLaunch is null ? null : processLaunch.hold();
 	}
 }
 

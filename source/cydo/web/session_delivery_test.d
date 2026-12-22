@@ -1427,7 +1427,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		assert(!task.processQueue.alivePending && !task.processQueue.deadPending);
 		assert(runner.sessionForTask(1) is null);
 		assert(agent.sessions.length == 0);
-		assert(task.launch.nativeHistoryProfile.root.length == 0);
+		assert(task.launch is null);
 		assert(task.agentBound == (resumeId.length > 0));
 	}
 	else

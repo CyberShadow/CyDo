@@ -12,7 +12,7 @@ import std.process : ProcessException;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, killAndAwaitExit;
 import cydo.foundation.testing : TestDir;
 import cydo.runtime.config : AgentDriver;
-import cydo.runtime.launch.types : NativeHistoryProfile, ProcessLaunch;
+import cydo.runtime.launch.types : NativeHistoryProfile, testLaunch;
 
 @("A borrowed Claude launch keeps its own MCP config across a task restart")
 unittest
@@ -20,18 +20,18 @@ unittest
 	enum tid = 42;
 	auto scratch = TestDir("claude-launch-artifacts");
 	auto agent = new ClaudeCodeAgent;
-	ProcessLaunch older;
-	older.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
-	older.executablePath = buildPath(scratch.path, "claude");
-	write(older.executablePath, "#!/bin/sh\nwhile IFS= read -r line; do :; done\n");
-	setAttributes(older.executablePath, octal!700);
-	auto newer = older;
-	auto newerOwner = newer.ownArtifacts();
+	auto profile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
+	auto executable = buildPath(scratch.path, "claude");
+	write(executable, "#!/bin/sh\nwhile IFS= read -r line; do :; done\n");
+	setAttributes(executable, octal!700);
+	auto newerOwner = testLaunch(profile: profile, executable: executable);
 	scope (exit) newerOwner.release();
+	auto newer = newerOwner.launch;
 
 	string olderPath, newerPath;
 	{
-		auto olderOwner = older.ownArtifacts();
+		auto olderOwner = testLaunch(profile: profile, executable: executable);
+		auto older = olderOwner.launch;
 		auto borrowed = older.hold();
 		scope (exit) borrowed.release();
 		{
@@ -62,12 +62,10 @@ unittest
 	auto scratch = TestDir("claude-launch-spawn-failure");
 	auto configDir = buildPath(scratch.path, "mcp-configs");
 	enum missingWrapper = "cydo-missing-claude-launch-wrapper";
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
-	launch.executablePath = "/bin/sh";
-	launch.testWrapper = [missingWrapper];
-	auto owner = launch.ownArtifacts();
+	auto owner = testLaunch(profile: NativeHistoryProfile(AgentDriver.claude, scratch.path),
+		executable: "/bin/sh", wrapper: [missingWrapper]);
 	scope (exit) owner.release();
+	auto launch = owner.launch;
 	auto agent = new ClaudeCodeAgent;
 
 	assert(!exists(configDir));

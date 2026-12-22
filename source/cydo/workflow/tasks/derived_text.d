@@ -123,7 +123,7 @@ public:
 			td.nativeTitlePending = true;
 			return;
 		}
-		auto titleHandle = agent.completeOneShot(prompt, "small", td.copyLaunch(), td.workspace);
+		auto titleHandle = agent.completeOneShot(prompt, "small", td.launch, td.workspace);
 		td.titleGenHandle = titleHandle;
 		titleHandle.then((string title) {
 			auto task = host_.getTask(tid);

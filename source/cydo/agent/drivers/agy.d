@@ -63,6 +63,8 @@ import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.types : LaunchLease, NativeHistoryProfile, NativeHistoryRule,
 	NativeProfileSupportRequirement, ProcessLaunch, ResolvedSandbox;
+version (unittest) import cydo.foundation.platform.process : ProcessSpec;
+version (unittest) import cydo.runtime.launch.types : LaunchIsolation, LinuxLaunchRecipe, testLaunch;
 
 // ---------------------------------------------------------------------------
 // ACP update -> CyDo TranslatedEvent translator (shared by live & session/load)
@@ -909,7 +911,7 @@ private SpawnInvocation agyInvocation(ProcessLaunch launch, string[] argv,
 	EnvironmentEntry[] driverEnv = null)
 {
 	EnvironmentEntry[] defaults;
-	if ("BROWSER" !in launch.core.env)
+	if (!launch.setsEnvironment("BROWSER"))
 		defaults = [EnvironmentEntry("BROWSER", "false")];
 	return SpawnInvocation.forTask(launch, argv, TaskSpawnOptions(memoryScopeSlice: memoryScopeSlice,
 		requireNonInitParent: requireNonInitParent, driverEnv: driverEnv,
@@ -970,11 +972,12 @@ private AcpProcess spawnAgyOneShot(ProcessLaunch launch, AcpWorkerHandler handle
 	auto token = buildPath(root, tokenName);
 	if (attrIsFile(existingPathAttributes(token, false)))
 		symlink(token, buildPath(directory, tokenName));
-	auto sandbox = launch.preProfileSandbox;
+	auto sandbox = launch.copyPreProfileSandbox();
 	sandbox.paths.require(directory, PathAccess.rw,
 		SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
 			"agy", "Antigravity one-shot app-data directory"));
-	workerLease = prepareProcessLaunch(sandbox, launch.nativeHistoryRule, launch.nativeHistoryProfile,
+	auto rule = launch.nativeHistoryRule;
+	workerLease = prepareProcessLaunch(sandbox, rule, launch.nativeHistoryProfile,
 		launch.workDir, launch.requestedExecutable, launch.prefixTempDir);
 	return spawnAgyAcp(workerLease.launch, handler, "agy-oneshot", "Antigravity ACP (one-shot)",
 		bypassPermissions: false, disposableProfile: directory, release: &release);
@@ -1069,8 +1072,8 @@ unittest
 		scope (exit) if (owner !is null) owner();
 		auto original = new AgyAgent;
 		auto replacement = new AgyAgent;
-		auto launch = new DriverHistoryLaunch(1, DriverHistoryLockPolicy.failIfBusy, ProcessLaunch.init, SessionConfig.init);
-		launch.processLaunch.nativeHistoryProfile.root = profile;
+		auto launch = new DriverHistoryLaunch(1, DriverHistoryLockPolicy.failIfBusy,
+			testLaunch(profile: NativeHistoryProfile(root: profile)).launch, SessionConfig.init);
 		const(bool[string]) turnIds() { return null; }
 		foreach (agent; [original, replacement])
 		{
@@ -2866,7 +2869,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 			: null;
 	}
 
-	string executableName(string[string] env)
+	string executableName(const string[string] env)
 	{
 		auto overrideBin = effectiveEnvValue(env, "CYDO_AGY_BIN");
 		return overrideBin.length > 0 ? overrideBin : "agy";
@@ -2875,6 +2878,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
+		assert(launch !is null);
 		return new AgySession(tid, resumeSessionId, launch, config, systemKeyword_, (AcpWorkerHandler handler) {
 			version (unittest)
 				if (spawnWorkerForTest_ !is null)
@@ -2965,8 +2969,9 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	@property const(string)[] effortLevels() { return null; }
 	@property bool supportsDeveloperPrompt() { return true; }
 
-	Promise!RewindResult rewindFiles(string, string, ProcessLaunch)
+	Promise!RewindResult rewindFiles(string, string, ProcessLaunch launch)
 	{
+		assert(launch !is null);
 		return resolve(RewindResult(false, "Antigravity does not support file revert"));
 	}
 
@@ -3068,6 +3073,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 
 	Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch, string workspace)
 	{
+		assert(launch !is null);
 		return async({
 			auto spec = resolveModelSpec(modelClass);
 			// AgyOneShotHandler cancels every permission request.
@@ -4209,20 +4215,20 @@ private void assertAgyBrowserInChild(bool isolated, bool bubblewrap = false, str
 SH");
 	setAttributes(executable, octal!700);
 
-	ProcessLaunch launch;
-	launch.executablePath = executable;
-	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.agy, scratch.sub("profile"));
-	launch.core.cwd = scratch.path;
-	launch.core.replaceEnvironment = isolated;
-	launch.prepared = isolated;
+	LinuxLaunchRecipe recipe;
 	if (bubblewrap)
-		launch.recipe.bwrapArgs = [resolveSpawnExecutable("bwrap"), "--dev-bind", "/", "/"];
+		recipe.bwrapArgs = [resolveSpawnExecutable("bwrap"), "--dev-bind", "/", "/"];
+	const isolation = !isolated ? LaunchIsolation.windowsNative
+		: bubblewrap ? LaunchIsolation.bubblewrap : LaunchIsolation.disabledByConfig;
 
 	foreach (configured; [false, true])
 	{
 		enum browser = "configured browser=fixture";
+		auto spec = ProcessSpec(cwd: scratch.path, replaceEnvironment: isolated);
 		if (configured)
-			launch.core.env["BROWSER"] = browser;
+			spec.env["BROWSER"] = browser;
+		auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.agy, scratch.sub("profile")),
+			spec: spec, executable: executable, recipe: recipe, isolation: isolation).launch;
 		auto handler = new TestAcpSessionHandler;
 		auto server = spawnAgyAcp(launch, handler, "agy-browser", "Antigravity");
 		auto guard = HangGuard("Antigravity browser probe", { server.kill(); });
@@ -4280,10 +4286,10 @@ unittest
 	write(dir ~ "/cgroup.procs", "");
 	write(dir ~ "/cgroup.freeze", "0");
 
-	ProcessLaunch launch;
-	launch.workDir = scratch.path;
-	launch.nativeHistoryProfile.root = buildPath(scratch.path, "profile");
-	mkdirRecurse(launch.nativeHistoryProfile.root);
+	auto profileRoot = buildPath(scratch.path, "profile");
+	mkdirRecurse(profileRoot);
+	auto launch = testLaunch(profile: NativeHistoryProfile(root: profileRoot),
+		spec: ProcessSpec(cwd: scratch.path)).launch;
 	auto fixture = new FixtureProcessCleanup;
 	auto agent = new AgyAgent;
 	agent.spawnWorkerForTest_ = (AcpWorkerHandler handler) {
@@ -4360,10 +4366,10 @@ unittest
 	write(events, "oom 0\noom_kill 0\n");
 	write(dir ~ "/cgroup.procs", "");
 
-	ProcessLaunch launch;
-	launch.workDir = scratch.path;
-	launch.nativeHistoryProfile.root = buildPath(scratch.path, "profile");
-	mkdirRecurse(launch.nativeHistoryProfile.root);
+	auto profileRoot = buildPath(scratch.path, "profile");
+	mkdirRecurse(profileRoot);
+	auto launch = testLaunch(profile: NativeHistoryProfile(root: profileRoot),
+		spec: ProcessSpec(cwd: scratch.path)).launch;
 	auto fixture = new FixtureProcessCleanup;
 	auto agent = new AgyAgent;
 	agent.spawnWorkerForTest_ = (AcpWorkerHandler handler) {
@@ -4431,9 +4437,10 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 
 	this(string path, bool handshake = false, bool exitOnRetire = true)
 	{
-		launch.nativeHistoryProfile.root = buildPath(path, "profile");
-		mkdirRecurse(launch.nativeHistoryProfile.root);
-		launch.workDir = path;
+		auto profileRoot = buildPath(path, "profile");
+		mkdirRecurse(profileRoot);
+		launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.agy, profileRoot),
+			spec: ProcessSpec(cwd: path)).launch;
 		agent = new AgyAgent;
 		agent.spawnWorkerForTest_ = (AcpWorkerHandler handler) {
 			auto peer = new FakeAcpConnection;
@@ -4778,8 +4785,7 @@ unittest
 		assert(false, "Mismatched profile reached the Antigravity worker");
 	};
 	auto profile = NativeHistoryProfile(agent.driver, dir.sub("source"));
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, dir.sub("different"));
+	auto launch = testLaunch(profile: NativeHistoryProfile(agent.driver, dir.sub("different"))).launch;
 	auto pending = new Promise!DriverHistoryLaunch;
 	size_t requests;
 	string error;
@@ -4808,12 +4814,15 @@ unittest
 	foreach (root; [null, customRoot, defaultRoot])
 	{
 		auto f = new AgyLifecycleFixture(scratch.path);
-		f.launch.sandbox.env["HOME"] = scratch.path;
-		f.launch.sandbox.isolate_environment = true;
-		f.launch.nativeHistoryRule = f.agent.nativeHistoryRule;
+		ResolvedSandbox sandbox;
+		sandbox.env["HOME"] = scratch.path;
+		sandbox.isolate_environment = true;
+		auto rule = f.agent.nativeHistoryRule;
 		if (root !is null)
-			f.launch.sandbox.env[f.launch.nativeHistoryRule.profileEnvName] = root;
-		f.launch.nativeHistoryProfile = resolveNativeHistoryProfile(f.launch.sandbox, f.launch.nativeHistoryRule);
+			sandbox.env[rule.profileEnvName] = root;
+		f.launch = testLaunch(sandbox: sandbox, rule: rule,
+			profile: resolveNativeHistoryProfile(sandbox, rule),
+			spec: ProcessSpec(cwd: scratch.path)).launch;
 
 		f.start();
 		auto usage = cast(PlanUsageSource) f.session;
@@ -6562,10 +6571,10 @@ unittest
 		child = __traits(getMember, worker, "process");
 		return worker;
 	};
-	ProcessLaunch launch;
-	launch.workDir = scratch.path;
-	launch.nativeHistoryProfile.root = buildPath(scratch.path, "profile");
-	mkdirRecurse(launch.nativeHistoryProfile.root);
+	auto profileRoot = buildPath(scratch.path, "profile");
+	mkdirRecurse(profileRoot);
+	auto launch = testLaunch(profile: NativeHistoryProfile(root: profileRoot),
+		spec: ProcessSpec(cwd: scratch.path)).launch;
 	auto session = cast(AgySession) agent.createSession(1, null, launch);
 	auto cleanup = new FixtureProcessCleanup;
 	auto guard = HangGuard("Antigravity Kill with buffered output", {
@@ -6830,10 +6839,10 @@ unittest
 {
 
 	auto dir = TestDir("agy-start");
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile.root = buildPath(dir.path, "profile");
-	launch.workDir = dir.path;
-	mkdirRecurse(launch.nativeHistoryProfile.root);
+	auto profileRoot = buildPath(dir.path, "profile");
+	mkdirRecurse(profileRoot);
+	auto launch = testLaunch(profile: NativeHistoryProfile(root: profileRoot),
+		spec: ProcessSpec(cwd: dir.path)).launch;
 
 	auto agent = new AgyAgent;
 	agent.spawnWorkerForTest_ = (AcpWorkerHandler) {

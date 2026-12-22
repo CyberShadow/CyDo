@@ -23,6 +23,8 @@ import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, PermissionPromptPayload;
 import cydo.protocol : AskUserQuestionDraftAnswer, Base, ConditionCheck, ContentBlock, DraftImage, DraftImageList, OutboxEntry, OutboxItemState, ItemStartedEvent, PermissionPromptDraft, McpStatusSnapshot, McpServerStatus, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch, LaunchLease;
+version (unittest) import cydo.runtime.config : AgentDriver;
+version (unittest) import cydo.runtime.launch.types : NativeHistoryProfile, testLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : UserConsumption, EventFacts, EventKind, ReferenceIndex;
 import cydo.protocol.user_event : UserEventInput, replayedMeta;
@@ -3355,8 +3357,6 @@ struct TaskData
 		catalogChanged();
 	}
 
-	ProcessLaunch copyLaunch() { return launch_; }
-
 	void releaseLaunch()
 	{
 		if (launchLease_ !is null)
@@ -3364,7 +3364,7 @@ struct TaskData
 			launchLease_.release();
 			launchLease_ = null;
 		}
-		launch_ = ProcessLaunch.init;
+		launch_ = null;
 		catalogChanged();
 	}
 
@@ -3410,7 +3410,7 @@ struct TaskData
 
 	@property bool agentBound() const
 	{
-		return agentSessionId.length > 0 || launch.nativeHistoryProfile.root.length > 0;
+		return agentSessionId.length > 0 || launch !is null;
 	}
 
 	string description;
@@ -3598,7 +3598,8 @@ struct TaskData
 	private AppServerAcceptedSubmission[string] appServerAcceptedSubmissions;
 	private ProcessLaunch launch_;
 	private LaunchLease launchLease_;
-	@property ref const(ProcessLaunch) launch() const { return launch_; }
+	@property ProcessLaunch launch() { return launch_; }
+	@property const(ProcessLaunch) launch() const { return launch_; }
 	UnsandboxedCommandExecution unsandboxedCommandExecution;
 	private HistoryStore history_;
 	@property ref HistoryStore history() pure return { return history_; }
@@ -4941,11 +4942,9 @@ unittest
 	task.agentSessionId = "native-session";
 	assert(task.agentBound);
 	task.agentSessionId = null;
-	{
-		auto updatedLaunch = task.copyLaunch();
-		updatedLaunch.nativeHistoryProfile.root = "/running-profile";
-		task.installLaunch(updatedLaunch);
-	}
+	auto lease = testLaunch(profile: NativeHistoryProfile(AgentDriver.claude, "/running-profile"));
+	scope (exit) lease.release();
+	task.installLaunch(lease.launch);
 	assert(task.agentBound);
 }
 
@@ -5647,7 +5646,7 @@ unittest
 	images[0].name = "modified.png";
 	assert(task.draftImages[0].name == "original.png");
 	task.overrides = TaskOverrides.init;
-	task.installLaunch(ProcessLaunch.init);
+	task.installLaunch(cast(ProcessLaunch) null);
 	task.releaseLaunch();
 	assert(observer.changes == [1, 1, 1, 1]);
 	observer.changes = null;

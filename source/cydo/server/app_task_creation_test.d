@@ -2,6 +2,7 @@ module cydo.server.app_task_creation_test;
 
 version (unittest):
 
+version (unittest) import cydo.runtime.launch.types : NativeHistoryProfile, testLaunch;
 import cydo.server.task_creation : outsideWorkspaceReason, taskCreationRefusal;
 
 import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
@@ -3002,9 +3003,7 @@ unittest
 	steward.processQueue.requestDead().ignoreResult();
 	drainNextTicks();
 	assert(steward.processQueue.deadPending && fixture.session.inputClosed && app.taskAlive(stewardTid));
-	auto updatedLaunch = steward.copyLaunch();
-	updatedLaunch.nativeHistoryProfile.root = root;
-	steward.installLaunch(updatedLaunch);
+	steward.installLaunch(testLaunch(profile: NativeHistoryProfile(root: root)).launch);
 
 	// Publish a reload candidate that replaces the closing session's configured agent with a pool.
 	auto config = app.runtimeState.testConfig;

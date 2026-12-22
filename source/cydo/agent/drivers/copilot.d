@@ -1,5 +1,6 @@
 module cydo.agent.drivers.copilot;
 
+version (unittest) import cydo.runtime.launch.types : testLaunch;
 import cydo.agent.history_index : HistoryIndex, HistoryLocatorIndex;
 
 import cydo.foundation.observed : Observed;
@@ -334,7 +335,7 @@ class CopilotAgent : DriverServedHistoryAgent
 		return null;
 	}
 
-	string executableName(string[string] env)
+	string executableName(const string[string] env)
 	{
 		return effectiveEnvValue(env, "CYDO_COPILOT_BIN", "copilot");
 	}
@@ -342,6 +343,7 @@ class CopilotAgent : DriverServedHistoryAgent
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
+		assert(launch !is null);
 		auto model = config.model;
 		auto workDir = launch.workDir.length > 0
 			? launch.workDir
@@ -1061,12 +1063,14 @@ class CopilotAgent : DriverServedHistoryAgent
 
 	Promise!RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch)
 	{
+		assert(launch !is null);
 		return resolve(RewindResult(false, "File revert is not supported for Copilot sessions"));
 	}
 
 	Promise!string completeOneShot(string prompt, string modelClass,
 		ProcessLaunch launch, string workspace)
 	{
+		assert(launch !is null);
 		import std.file : copy, exists, mkdirRecurse, rmdirRecurse;
 		import std.uuid : randomUUID;
 
@@ -5886,9 +5890,8 @@ unittest
 			exits ~= status;
 			order ~= "server exit";
 		};
-		ProcessLaunch launch;
-		launch.executablePath = "/dev/null";
-		auto taskLease = launch.ownArtifacts();
+		auto taskLease = testLaunch(executable: "/dev/null");
+		auto launch = taskLease.launch;
 		scope (exit) taskLease.release();
 		auto oneShot = agent.completeOneShot("probe", "default", launch, "");
 		string[] failures;
@@ -6071,10 +6074,9 @@ unittest
 	import std.uuid : randomUUID;
 	auto scratch = TestDir("cp");
 	auto root = scratch.path;
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.copilot, root);
-	launch.executablePath = "/dev/null";
-	auto taskLease = launch.ownArtifacts();
+	auto taskLease = testLaunch(profile: NativeHistoryProfile(AgentDriver.copilot, root),
+		executable: "/dev/null");
+	auto launch = taskLease.launch;
 	scope (exit) taskLease.release();
 	auto oneShot = agent.completeOneShot("probe", "default", launch, "");
 	int rejected, ready, failed;
@@ -8817,7 +8819,7 @@ package(cydo) final class TestCopilotHistorySdk
 		import std.file : write;
 		import std.string : toStringz;
 
-		launch.executablePath = buildPath(directory, "copilot");
+		launch = testLaunch(executable: buildPath(directory, "copilot")).launch;
 		pidPath = launch.executablePath ~ ".pid";
 		eofPath = launch.executablePath ~ ".eof";
 		releasePath = launch.executablePath ~ ".release";
@@ -9051,8 +9053,7 @@ unittest
 	foreach (draining; [false, true])
 		withAgentProcessRegistryForTest({
 			auto dir = TestDir("copilot-cold-spawn-failure");
-			ProcessLaunch launch;
-			launch.executablePath = buildPath(dir.path, "missing-copilot");
+			auto launch = testLaunch(executable: buildPath(dir.path, "missing-copilot")).launch;
 			if (draining)
 				closeAgentProcesses().ignoreResult();
 

@@ -47,7 +47,7 @@ layer history
   history: cydo.workflow.history* cydo.workflow.system_message_normalizer
 
 layer agent-resolution
-  resolver: cydo.agent.resolver cydo.agent.resolver_windows_test cydo.agent.drivers.registry
+  resolver: cydo.agent.resolver cydo.agent.resolver_windows_test cydo.agent.null_launch_test cydo.agent.drivers.registry
 
 layer core
   tasks: cydo.domain.tasks*

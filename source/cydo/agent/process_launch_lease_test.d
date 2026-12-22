@@ -12,7 +12,7 @@ import ae.net.asockets : socketManager;
 import cydo.runtime.launch.invocation : setupFaultForTest;
 import cydo.agent.process : AgentProcess, FixtureProcessCleanup, SpawnInvocation;
 import cydo.foundation.testing : HangGuard, TestDir;
-import cydo.runtime.launch.types : ProcessLaunch;
+import cydo.runtime.launch.types : testLaunch;
 
 @("Wrapped AgentProcess retains bind sources until exit and removes them before onExit")
 unittest
@@ -20,9 +20,8 @@ unittest
 	auto scratch = TestDir("agent-launch-lease");
 	auto passwd = buildPath(scratch.path, "cydo-passwd");
 	auto group = buildPath(scratch.path, "cydo-group");
-	ProcessLaunch launch;
-	launch.testWrapper = ["/bin/sh", "-c", `exec "$@"`, "wrapper"];
-	auto taskLease = launch.ownArtifacts();
+	auto taskLease = testLaunch(wrapper: ["/bin/sh", "-c", `exec "$@"`, "wrapper"]);
+	auto launch = taskLease.launch;
 	scope (failure) if (taskLease !is null) taskLease.release();
 	foreach (path; [passwd, group])
 	{
@@ -62,9 +61,8 @@ unittest
 	auto scratch = TestDir("agent-launch-spawn-failure");
 	auto source = buildPath(scratch.path, "cydo-passwd");
 	enum missingWrapper = "cydo-missing-launch-lease-wrapper";
-	ProcessLaunch launch;
-	launch.testWrapper = [missingWrapper];
-	auto taskLease = launch.ownArtifacts();
+	auto taskLease = testLaunch(wrapper: [missingWrapper]);
+	auto launch = taskLease.launch;
 	scope (failure) if (taskLease !is null) taskLease.release();
 	write(source, "bind source");
 	launch.artifacts.adopt(source);

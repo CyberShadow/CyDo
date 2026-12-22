@@ -1,5 +1,6 @@
 module cydo.workflow.tools.session_integration_test;
 
+version (unittest) import cydo.runtime.launch.types : testLaunchVariant;
 import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
 
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner;
@@ -1351,9 +1352,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				{
 					task.agentSessionId = "resumable-first-turn";
 					{
-						auto updatedLaunch = task.copyLaunch();
-						updatedLaunch.sandbox.agentScope = AgentScope.init;
-						task.installLaunch(updatedLaunch);
+						auto sandbox = task.launch.sandboxCopyForTest;
+						sandbox.agentScope = AgentScope.init;
+						task.installLaunch(testLaunchVariant(task.launch, null, null, &sandbox));
 					}
 					session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 					session.exit(-9);
@@ -1677,9 +1678,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 
 						tasks[1].agentSessionId = "resumable-disk-retry";
 						{
-							auto updatedLaunch = tasks[1].copyLaunch();
-							updatedLaunch.sandbox.agentScope = AgentScope.init;
-							tasks[1].installLaunch(updatedLaunch);
+							auto sandbox = tasks[1].launch.sandboxCopyForTest;
+							sandbox.agentScope = AgentScope.init;
+							tasks[1].installLaunch(testLaunchVariant(tasks[1].launch, null, null, &sandbox));
 						}
 						session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
 						session.exit(-9);

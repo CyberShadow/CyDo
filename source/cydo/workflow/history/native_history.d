@@ -5,6 +5,7 @@ module cydo.workflow.history.native_history;
 
 import std.traits : FieldNameTuple;
 import cydo.foundation.json : isOwnedJson;
+version (unittest) import cydo.runtime.launch.sandbox_renderer : commandPrefixForTest, wrapperForTest;
 import cydo.foundation.platform.process : EnvironmentEntry;
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
@@ -630,7 +631,7 @@ unittest
 		auto sourceTempFiles = launch.artifacts.files.dup;
 		assert(sourceTempFiles.length > 0);
 		foreach (tempFile; sourceTempFiles)
-			assert(launch.cmdPrefix.canFind(tempFile));
+			assert(commandPrefixForTest(launch).canFind(tempFile));
 
 		bool failed;
 		auto completion = new Promise!string;
@@ -771,9 +772,9 @@ unittest
 		// preserve its runtime iteration order in the emitted argv.
 		foreach (key, value; launch.sandbox.env)
 			expected ~= key ~ "=" ~ value;
-		foreach (entry; launch.core.driverEnv)
+		foreach (entry; launch.coreForTest.driverEnv)
 			expected ~= entry.name ~ "=" ~ entry.value;
-		assert(launch.wrapperPrefix == expected);
+		assert(wrapperForTest(launch) == expected);
 		version (linux)
 			{
 			import cydo.foundation.process : inheritedOpenFileSoftLimit;
@@ -781,7 +782,7 @@ unittest
 			expected ~= [cydoBinaryPath, "sandbox-init", "--open-file-limit",
 				inheritedOpenFileSoftLimit().to!string, "--"];
 		}
-		assert(launch.cmdPrefix == expected);
+		assert(commandPrefixForTest(launch) == expected);
 	}
 
 	foreach (golden; goldens)
@@ -822,7 +823,7 @@ unittest
 
 		assert(resolved.profile.driver == golden.agent.driver);
 		assert(resolved.profile.root == profileRoot);
-		assert(launch.sandbox.env == expectedEnv);
+		assert(launch.sandbox.env == cast(const(string[string])) expectedEnv);
 		EnvironmentEntry[] expectedDriverEnv;
 		if (golden.agentName == "claude")
 			expectedDriverEnv = [
@@ -830,7 +831,7 @@ unittest
 				EnvironmentEntry("CLAUDE_CODE_STARTUP_FAILURE_RESULTS", "1"),
 				EnvironmentEntry("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0"),
 			];
-		assert(launch.core.driverEnv == expectedDriverEnv);
+		assert(launch.coreForTest.driverEnv == expectedDriverEnv);
 		assert((golden.profileEnvName in launch.sandbox.env) is null);
 		auto actualPaths = renderedPathGolden(launch);
 		auto expectedPaths = pathGolden(executableDir, profileRoot, childHome, golden);
@@ -895,15 +896,15 @@ unittest
 		assert(isolatedResolved.profile.root == isolatedProfileRoot);
 		assert(isolatedResolved.profile.root != backendProfileSentinel);
 		assert((golden.profileEnvName in isolatedLaunch.sandbox.env) is null);
-		assert(isolatedLaunch.sandbox.env == isolatedExpectedEnv);
-		assert(isolatedLaunch.core.driverEnv == expectedDriverEnv);
+		assert(isolatedLaunch.sandbox.env == cast(const(string[string])) isolatedExpectedEnv);
+		assert(isolatedLaunch.coreForTest.driverEnv == expectedDriverEnv);
 		assert(renderedPathGolden(isolatedLaunch)
 			== pathGolden(isolatedExecutableDir, isolatedProfileRoot, isolatedHome, golden));
 		assert(isolatedLaunch.requestedExecutable == isolatedExecutable);
 		assert(isolatedLaunch.executablePath == isolatedExecutable);
 		assertFullPrefix(isolatedLaunch, isolatedWorkDir, true,
 			isolatedHome);
-		assert(!isolatedLaunch.cmdPrefix.canFind(backendProfileSentinel));
+		assert(!commandPrefixForTest(isolatedLaunch).canFind(backendProfileSentinel));
 		environment.remove(golden.profileEnvName);
 	}
 }
@@ -979,8 +980,8 @@ version (linux) unittest // A host scopes either workspace, with limits from the
 		auto launchLease = prepareProcessLaunch(resolved.sandbox, resolved.rule, resolved.profile, root);
 		scope (exit) launchLease.release();
 		auto launch = launchLease.launch;
-		assert(launch.cmdPrefix.length && launch.cmdPrefix[0] == firstArg, workspace);
-		assert(launch.cmdPrefix.filter!(arg => arg.startsWith("--property=Memory")).array
+		assert(commandPrefixForTest(launch).length && commandPrefixForTest(launch)[0] == firstArg, workspace);
+		assert(commandPrefixForTest(launch).filter!(arg => arg.startsWith("--property=Memory")).array
 			== memoryProperties, workspace);
 	}
 

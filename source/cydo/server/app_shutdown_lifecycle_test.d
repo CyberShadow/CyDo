@@ -4,6 +4,7 @@ version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTe
 
 version (unittest):
 
+version (unittest) import cydo.runtime.launch.types : testLaunch;
 import cydo.foundation.platform.process : ProcessSpec;
 import cydo.protocol : TasksListMessage, TaskCatalogUpdatedMessage, TaskUpdatedMessage, TaskCatalogRow;
 
@@ -746,8 +747,8 @@ JS");
 
 	auto task = tid in app.tasks;
 	auto mcp = cast(ShutdownTestMcpServer) app.transport.mcpServer;
-	auto session = cast(CopilotSession) agent.createSession(tid, "", ProcessLaunch(
-		nativeHistoryProfile: profile, core: ProcessSpec(cwd: root), executablePath: executable),
+	auto session = cast(CopilotSession) agent.createSession(tid, "", testLaunch(
+		profile: profile, spec: ProcessSpec(cwd: root), executable: executable).launch,
 		SessionConfig(model: "model"));
 	runner.installControllableSession(tid, session, agent, profile, "");
 

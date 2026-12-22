@@ -1,5 +1,7 @@
 module cydo.workflow.usage.service;
 
+version (unittest) import cydo.runtime.launch.types : testLaunch;
+version (unittest) import cydo.foundation.platform.process : ProcessSpec;
 import core.time : Duration, MonoTime, msecs, seconds;
 import std.exception : enforce;
 import std.logger : errorf, tracef;
@@ -581,7 +583,7 @@ unittest
 	import cydo.agent.session : EndMode;
 	import cydo.foundation.testing : HangGuard, TestDir;
 	import cydo.runtime.launch.environment : resolveNativeHistoryProfile;
-	import cydo.runtime.launch.types : ProcessLaunch;
+	import cydo.runtime.launch.types : ResolvedSandbox;
 
 	auto scratch = TestDir("agy-usage-freeze");
 	enum scopePath = "/run-agy.scope";
@@ -592,13 +594,13 @@ unittest
 	write(scopeDir ~ "/cgroup.freeze", "0");
 
 	auto agent = new AgyAgent;
-	ProcessLaunch launch;
-	launch.workDir = scratch.path;
-	launch.sandbox.env["HOME"] = scratch.path;
-	launch.nativeHistoryRule = agent.nativeHistoryRule;
-	launch.nativeHistoryProfile = resolveNativeHistoryProfile(launch.sandbox, launch.nativeHistoryRule);
-	mkdirRecurse(launch.nativeHistoryProfile.root);
-	launch.executablePath = scratch.path ~ "/agy";
+	ResolvedSandbox sandbox;
+	sandbox.env["HOME"] = scratch.path;
+	auto rule = agent.nativeHistoryRule;
+	auto profile = resolveNativeHistoryProfile(sandbox, rule);
+	mkdirRecurse(profile.root);
+	auto launch = testLaunch(sandbox: sandbox, rule: rule, profile: profile,
+		spec: ProcessSpec(cwd: scratch.path), executable: scratch.path ~ "/agy").launch;
 	write(launch.executablePath, q"SH
 #!/bin/sh
 if [ "$1" = usage ]; then

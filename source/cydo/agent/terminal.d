@@ -14,16 +14,20 @@ version (Windows)
 	{
 		void delegate() onExit;
 
-		this(string[] args, string[string] env, string workDir, size_t outputByteLimit,
-			bool ownProcessGroup = false, bool killGroupOnLeaderExit = false)
+		version (unittest)
 		{
-			this(ProcessSpec(args, env, workDir), outputByteLimit, ownProcessGroup, killGroupOnLeaderExit);
-		}
+			this(string[] args, string[string] env, string workDir, size_t outputByteLimit,
+				bool ownProcessGroup = false, bool killGroupOnLeaderExit = false)
+			{
+				this(ProcessSpec(args, env, workDir), outputByteLimit, ownProcessGroup,
+					killGroupOnLeaderExit);
+			}
 
-		this(ProcessSpec launch, size_t outputByteLimit, bool ownProcessGroup = false,
-			bool killGroupOnLeaderExit = false)
-		{
-			throw unsupported();
+			this(ProcessSpec launch, size_t outputByteLimit, bool ownProcessGroup = false,
+				bool killGroupOnLeaderExit = false)
+			{
+				throw unsupported();
+			}
 		}
 
 		this(SpawnInvocation launch, size_t outputByteLimit, bool ownProcessGroup = false,
@@ -135,20 +139,23 @@ class TerminalProcess
 	/// Called after the leader is reaped, output is drained, and group supervision ends.
 	void delegate() onExit;
 
-	this(string[] args, string[string] env, string workDir, size_t outputByteLimit,
-		bool ownProcessGroup = false, bool killGroupOnLeaderExit = false)
+	version (unittest)
 	{
-		this(ProcessSpec(args, env, workDir), outputByteLimit, ownProcessGroup, killGroupOnLeaderExit);
-	}
+		this(string[] args, string[string] env, string workDir, size_t outputByteLimit,
+			bool ownProcessGroup = false, bool killGroupOnLeaderExit = false)
+		{
+			this(ProcessSpec(args, env, workDir), outputByteLimit, ownProcessGroup, killGroupOnLeaderExit);
+		}
 
-	this(ProcessSpec launch, size_t outputByteLimit, bool ownProcessGroup = false,
-		bool killGroupOnLeaderExit = false)
-	{
-		launch.stdin = ProcessStream.discard;
-		launch.stdout = ProcessStream.pipe;
-		launch.stderr = ProcessStream.otherOutput;
-		auto lowered = LoweredInvocation(process: launch);
-		initialize(lowered, outputByteLimit, ownProcessGroup, killGroupOnLeaderExit);
+		this(ProcessSpec launch, size_t outputByteLimit, bool ownProcessGroup = false,
+			bool killGroupOnLeaderExit = false)
+		{
+			launch.stdin = ProcessStream.discard;
+			launch.stdout = ProcessStream.pipe;
+			launch.stderr = ProcessStream.otherOutput;
+			auto lowered = LoweredInvocation(process: launch);
+			initialize(lowered, outputByteLimit, ownProcessGroup, killGroupOnLeaderExit);
+		}
 	}
 
 	this(SpawnInvocation launch, size_t outputByteLimit, bool ownProcessGroup = false,
@@ -1046,7 +1053,7 @@ unittest
 {
 	import ae.net.asockets : socketManager;
 	import cydo.foundation.testing : FixtureReleaseGate, HangGuard, TestDir;
-	import cydo.runtime.launch.types : ProcessLaunch;
+	import cydo.runtime.launch.types : testLaunch;
 	import std.file : exists, write;
 	import std.path : buildPath;
 
@@ -1055,11 +1062,9 @@ unittest
 	scope (exit) gate.dispose();
 	auto path = buildPath(scratch.path, "launch-file");
 	write(path, "");
-	ProcessLaunch launch;
-	launch.testWrapper = ["/bin/sh", "-c", `exec "$@"`, "wrapper"];
-	auto taskLease = launch.ownArtifacts();
+	auto taskLease = testLaunch(wrapper: ["/bin/sh", "-c", `exec "$@"`, "wrapper"], files: [path]);
+	auto launch = taskLease.launch;
 	scope (failure) if (taskLease !is null) taskLease.release();
-	launch.artifacts.adopt(path);
 	auto invocation = SpawnInvocation.forTask(launch, [
 		"/bin/sh", "-c", `read -r release < "$1" && test -f "$2"`, "command", gate.path, path,
 	]);

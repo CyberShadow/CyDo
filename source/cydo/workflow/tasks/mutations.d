@@ -1,5 +1,6 @@
 module cydo.workflow.tasks.mutations;
 
+version (unittest) import cydo.runtime.launch.types : LinuxLaunchRecipe, ResolvedSandbox, testLaunch, testLaunchVariant;
 import cydo.domain.tasks.model : TaskTable;
 
 import cydo.workflow.sessions.task_runner : undoAction;
@@ -665,13 +666,13 @@ public:
 			case HistoryOwner.none:
 				void reportFailure(Exception error) { ws.sendError(tid, "Undo failed: " ~ error.msg); }
 				host_.holdTaskDead(tid, () =>
-					undoJsonlWhenDead(ws, tid, json, boundary, access, ProcessLaunch.init, destination,
+					undoJsonlWhenDead(ws, tid, json, boundary, access, null, destination,
 						(string reason) => ws.sendError(tid, reason), &reportFailure), EndMode.cancelTurn)
 					.except(&reportFailure).ignoreResult();
 				break;
 			case HistoryOwner.unbound:
 				fallbackUndoAfterStop(ws, tid, json, boundary, access,
-					ProcessLaunch.init, destination);
+					null, destination);
 				break;
 			case HistoryOwner.bound:
 				fallbackUndoAfterStop(ws, tid, json, boundary, access,
@@ -2497,7 +2498,7 @@ private:
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
 			return ws.sendError(tid, "Task not found");
-		auto lease = json.revert_files && liveLaunch.nativeHistoryProfile.root.length
+		auto lease = json.revert_files && liveLaunch !is null
 			? liveLaunch.hold() : null;
 		auto transaction = new FallbackUndoTransaction((bool succeeded) {
 			scope (exit)
@@ -2568,7 +2569,7 @@ private:
 
 		try
 		{
-			auto execution = !json.revert_files || liveLaunch.nativeHistoryProfile.root.length
+			auto execution = !json.revert_files || liveLaunch !is null
 				? applyUndo()
 				: host_.probeLaunchGitMetadata(tid).then((LaunchGitProbes probes) {
 					host_.captureHistoryOperationLaunch(tid, access, destination, false, &probes.grant);
@@ -2807,7 +2808,7 @@ private:
 			"JSONL undo execution requires the JSONL mechanism");
 		auto rewindLaunch = capturedLiveLaunch;
 		LaunchLease freshLease;
-		if (json.revert_files && rewindLaunch.nativeHistoryProfile.root.length == 0)
+		if (json.revert_files && rewindLaunch is null)
 		{
 			auto fresh = host_.prepareHistoryOperationLaunch(tid, destination);
 			rewindLaunch = fresh.processLaunch;
@@ -4238,7 +4239,7 @@ unittest
 			assert(plan.sessionConfig.model == "admitted-model");
 			assert(plan.history.sandbox.env["CAPTURED_MOUNT_POLICY"] == "admitted");
 			TaskSessionLaunch launch;
-			launch.processLaunch.nativeHistoryProfile = plan.history.profile;
+			launch.processLaunch = testLaunch(profile: plan.history.profile).launch;
 			return launch;
 		};
 		reloadHost.emitTaskReload = (int reloadedTid, TaskReloadReason reason, string anchor) {
@@ -4531,7 +4532,7 @@ unittest
 	host.taskTypeForProject = (string project, string type) => cast(const(TaskTypeDef)*) null;
 	host.prepareHistoryOperationLaunch = (int, HistoryOperationLaunchContext) {
 		TaskSessionLaunch launch;
-		launch.processLaunch.nativeHistoryProfile = access.profile;
+		launch.processLaunch = testLaunch(profile: access.profile).launch;
 		return launch;
 	};
 	host.setRelationType = (int, string) {};
@@ -4875,9 +4876,7 @@ unittest
 		if (withWake)
 		{
 			{
-				auto updatedLaunch = task.copyLaunch();
-				updatedLaunch.nativeHistoryProfile = runner.testLaunchProfile;
-				task.installLaunch(updatedLaunch);
+				task.installLaunch(testLaunch(profile: runner.testLaunchProfile).launch);
 			}
 			__traits(getMember, forkOwner, "nativeSessionStartedHandler_")(access.sessionId);
 		}
@@ -5204,9 +5203,10 @@ version (unittest) package(cydo) final class MutationTestRunner : TaskSessionRun
 	override TaskSessionLaunch prepareTaskSessionLaunch(int, TaskAgent, const(TaskTypeDef)*, GitMetadataSource gitMetadata)
 	{
 		TaskSessionLaunch launch;
-		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;
-		launch.processLaunch.nativeHistoryProfile = testLaunchProfile;
-		launch.processLaunch.sandbox.env = testLaunchEnv;
+		ResolvedSandbox sandbox;
+		sandbox.sharedTmpPath = sharedTmpPath_;
+		sandbox.env = testLaunchEnv;
+		launch.processLaunch = testLaunch(sandbox: sandbox, profile: testLaunchProfile).launch;
 		return launch;
 	}
 }
@@ -5492,7 +5492,7 @@ unittest
 		holdTaskDead: (int, Promise!void delegate() granted, EndMode) => task.processQueue.requestDead(granted),
 		prepareHistoryOperationLaunch: (int, HistoryOperationLaunchContext) {
 			TaskSessionLaunch launch;
-			launch.processLaunch.nativeHistoryProfile = profile;
+			launch.processLaunch = testLaunch(profile: profile).launch;
 			return launch;
 		},
 
@@ -5589,10 +5589,8 @@ unittest
 	task.agentName = "claude";
 	auto gitConfig = buildPath(scratch.path, "cydo-gitconfig-contiguity");
 	write(gitConfig, "[user]\n\tname = Test\n");
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = profile;
-	auto lease = launch.ownArtifacts();
-	launch.artifacts.adopt(gitConfig);
+	auto lease = testLaunch(profile: profile, files: [gitConfig]);
+	auto launch = lease.launch;
 	task.installLaunch(lease);
 	task.installProcessQueue(new TaskProcessQueue((ProcessState goal) {
 		write(path, current ~ suffix);
@@ -5689,10 +5687,9 @@ unittest
 			revert_conversation: true, revert_files: revertFiles);
 		auto boundary = HistoryBoundary("undo", HistoryBoundaryKind.user,
 			revertFiles ? "previous-checkpoint" : "undo");
-		ProcessLaunch launch;
-		launch.nativeHistoryProfile = profile;
-		auto lease = launch.ownArtifacts();
+		auto lease = testLaunch(profile: profile);
 		scope (exit) lease.release();
+		auto launch = lease.launch;
 		(makeTestTaskMutationService(host)).fallbackUndoAfterStop(ws, tid, UndoRequest(request), boundary,
 			access, launch);
 		drainNextTicks();
@@ -5831,9 +5828,7 @@ unittest
 		string[] replies;
 		auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
 		auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "undo", revert_conversation: true);
-		ProcessLaunch launch;
-		if (bound)
-			launch.nativeHistoryProfile = profile;
+		auto launch = bound ? testLaunch(profile: profile).launch : null;
 		service.fallbackUndoAfterStop(ws, tid, UndoRequest(request), HistoryBoundary("undo", HistoryBoundaryKind.user),
 			access, launch);
 		drainNextTicks();
@@ -6510,7 +6505,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		{
 			if (liveGitConfig.length)
 			{
-				assert(launch.recipe.gitOverlay == liveGitConfig);
+				assert(launch.recipeForTest.gitOverlay == liveGitConfig);
 				assert(exists(liveGitConfig));
 			}
 			order ~= "rewind";
@@ -6560,17 +6555,13 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
 	auto access = HistoryAccess(agent, profile, task.agentSessionId, path);
 	auto configuredProfile = profile;
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = profile;
+	auto launch = testLaunch(profile: profile).launch;
 	if (owner == HistoryOwner.bound && revertFiles)
 	{
-		auto liveLaunch = launch;
 		agent.liveGitConfig = buildPath(scratch.path, "cydo-gitconfig-live-rewind");
 		write(agent.liveGitConfig, "[user]\n\tname = Test\n");
-		liveLaunch.recipe.gitOverlay = agent.liveGitConfig;
-		auto lease = liveLaunch.ownArtifacts();
-		liveLaunch.artifacts.adopt(agent.liveGitConfig);
-		task.installLaunch(lease);
+		task.installLaunch(testLaunch(profile: profile,
+			recipe: LinuxLaunchRecipe(gitOverlay: agent.liveGitConfig), files: [agent.liveGitConfig]));
 	}
 	else if (owner == HistoryOwner.bound)
 		task.installLaunch(launch);
@@ -6697,7 +6688,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 				order ~= "snapshot";
 			return pipeline.readHistorySnapshot(id, source);
 		},
-		requireLiveHistoryLaunch: (int, const ref HistoryAccess) => task.copyLaunch(),
+		requireLiveHistoryLaunch: (int, const ref HistoryAccess) => task.launch,
 		captureHistoryOperationLaunch: (int id, const ref HistoryAccess,
 			ref HistoryOperationLaunchContext captured, bool child, GitMetadataSource) {
 			assert(id == tid && !child && captured.history.profile == profile);
@@ -6705,13 +6696,10 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		},
 		prepareHistoryOperationLaunch: (int id, HistoryOperationLaunchContext captured) {
 			assert(probeInsideDead && id == tid && captured.history.profile == profile);
-			auto lease = launch.ownArtifacts();
 			if (holdRewind)
-			{
 				write(ownedFile, "fresh rewind launch");
-				launch.artifacts.adopt(ownedFile);
-			}
-			return TaskSessionLaunch(launch, SessionConfig.init, lease: lease);
+			auto lease = testLaunch(profile: profile, files: holdRewind ? [ownedFile] : null);
+			return TaskSessionLaunch(lease.launch, SessionConfig.init, lease: lease);
 		},
 		holdTaskDead: (int, Promise!void delegate() granted, EndMode) {
 			return task.processQueue.requestDead(() {
@@ -8327,7 +8315,7 @@ unittest
 	host.historySourceAgent = (const TaskData*) => testTaskAgent("codex", backupFixture.agent);
 	host.prepareHistoryOperationLaunch = (int, HistoryOperationLaunchContext) {
 		TaskSessionLaunch launch;
-		launch.processLaunch.nativeHistoryProfile = profile;
+		launch.processLaunch = testLaunch(profile: profile).launch;
 		launch.sessionConfig.workDir = "/work";
 		return launch;
 	};
@@ -8460,7 +8448,7 @@ version (unittest) private void checkAlwaysBackupNativeUndo(bool revertFailure, 
 			=> NativeHistorySource.init,
 		prepareHistoryOperationLaunch: (int, HistoryOperationLaunchContext destination) {
 			TaskSessionLaunch launch;
-			launch.processLaunch.nativeHistoryProfile = destination.history.profile;
+			launch.processLaunch = testLaunch(profile: destination.history.profile).launch;
 			return launch;
 		},
 		makeProcessQueueSF: (int) => delegate (ProcessState state) => resolve(state),

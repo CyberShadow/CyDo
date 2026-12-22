@@ -2,6 +2,7 @@ module cydo.workflow.discovery.service;
 
 version (unittest) import cydo.foundation.testing : TestDir;
 
+version (unittest) import cydo.runtime.launch.types : testLaunchVariant;
 import std.algorithm : any, filter, joiner, map;
 import std.array : array;
 import std.conv : to;
@@ -161,6 +162,7 @@ struct WorkspaceDiscoveryJob
 {
 	string workspace;
 	ProcessLaunch launch;
+	string[] argv;
 }
 
 struct WorkspaceDiscoveryOutcome
@@ -258,12 +260,11 @@ class DiscoveryService
 				sandbox.runtimeBase = host_.runtimeBase;
 				auto lease = prepareCommandLaunch(sandbox, "/");
 				scope (failure) lease.release();
-				auto launch = lease.launch;
-				launch.core.argv = [cydoBinaryPath]
+				auto argv = [cydoBinaryPath]
 					~ ["discover", ws.root, ws.name, ws.project_discovery.is_project,
 						ws.project_discovery.recurse_when]
 					~ ws.exclude;
-				jobs ~= WorkspaceDiscoveryJob(ws.name, launch);
+				jobs ~= WorkspaceDiscoveryJob(ws.name, lease.launch, argv);
 				leases ~= lease;
 			}
 			catch (Exception e)
@@ -438,7 +439,7 @@ class DiscoveryService
 
 	private static Promise!WorkspaceDiscoveryOutcome runDiscoveryJob(WorkspaceDiscoveryJob job)
 	{
-		auto invocation = SpawnInvocation.forTask(job.launch, job.launch.core.argv,
+		auto invocation = SpawnInvocation.forTask(job.launch, job.argv,
 			TaskSpawnOptions(mergeStderr: true));
 		auto workspace = job.workspace;
 		return collectCommandOutput(invocation).then((SandboxedCommandResult result) {
@@ -1512,8 +1513,9 @@ unittest
 	withAgentProcessRegistryForTest({
 		auto test = new WorkspaceDiscoveryTest((WorkspaceDiscoveryJob[] jobs) {
 			assert(jobs.length == 1);
-			jobs[0].launch.testWrapper = ["/bin/sh", "-c", `exec "$@"`, "wrapper"];
-			jobs[0].launch.core.argv = ["/bin/sh", "-c", q"SCRIPT
+			jobs[0].launch = testLaunchVariant(jobs[0].launch,
+			["/bin/sh", "-c", `exec "$@"`, "wrapper"]);
+			jobs[0].argv = ["/bin/sh", "-c", q"SCRIPT
 : > "$1" || exit 1
 IFS= read -r release < "$2" || exit 2
 printf '[]\n'
@@ -1621,8 +1623,9 @@ unittest
 	assert(parseError !is null);
 	auto test = new WorkspaceDiscoveryTest((WorkspaceDiscoveryJob[] jobs) {
 		assert(jobs.length == 1);
-		jobs[0].launch.testWrapper = ["/bin/sh", "-c", `exec "$@"`, "wrapper"];
-		jobs[0].launch.core.argv = ["/bin/sh", "-c", "printf '{'"];
+		jobs[0].launch = testLaunchVariant(jobs[0].launch,
+			["/bin/sh", "-c", `exec "$@"`, "wrapper"]);
+		jobs[0].argv = ["/bin/sh", "-c", "printf '{'"];
 		return DiscoveryService.runDiscoveryAsync(jobs);
 	});
 	auto config = testDiscoveryConfig([

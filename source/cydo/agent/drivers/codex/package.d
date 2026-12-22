@@ -1,5 +1,7 @@
 module cydo.agent.drivers.codex;
 
+version (unittest) import cydo.runtime.launch.types : testLaunch, testLaunchVariant;
+version (unittest) import cydo.foundation.platform.process : ProcessSpec;
 import cydo.agent.history_index : HistoryIndex, HistoryLocatorIndex;
 
 import cydo.foundation.platform.process : EnvironmentEntry;
@@ -304,7 +306,7 @@ class CodexAgent : DriverServedHistoryAgent
 		return null;
 	}
 
-	string executableName(string[string] env)
+	string executableName(const string[string] env)
 	{
 		return effectiveEnvValue(env, "CYDO_CODEX_BIN", "codex");
 	}
@@ -343,6 +345,7 @@ class CodexAgent : DriverServedHistoryAgent
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
+		assert(launch !is null);
 		config.model = codexRequestModel(config.model);
 		auto workspace = poolWorkspace(config.workspace);
 		auto server = getOrCreateServer(workspace, launch);
@@ -718,7 +721,7 @@ class CodexAgent : DriverServedHistoryAgent
 			"app-server", "--listen", "stdio://"];
 	}
 
-	private SpawnInvocation appServerInvocation(ref ProcessLaunch launch)
+	private SpawnInvocation appServerInvocation(ProcessLaunch launch)
 	{
 		return SpawnInvocation.forTask(launch, appServerArgv(launch),
 			TaskSpawnOptions(memoryScopeSlice: launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice));
@@ -1187,6 +1190,7 @@ class CodexAgent : DriverServedHistoryAgent
 
 	Promise!RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch)
 	{
+		assert(launch !is null);
 		return resolve(RewindResult(false, "File revert is not supported for Codex sessions"));
 	}
 
@@ -1434,6 +1438,7 @@ class CodexAgent : DriverServedHistoryAgent
 	Promise!string completeOneShot(string prompt, string modelClass,
 		ProcessLaunch launch, string workspace)
 	{
+		assert(launch !is null);
 		auto profile = launch.nativeHistoryProfile;
 		if (profile.driver != driver || !isAbsolute(profile.root))
 			return reject!string(oneShotFailure("one-shot completion requires the task's Codex launch", ""));
@@ -1653,11 +1658,10 @@ unittest
 	auto connection = new TestCodexConnection;
 	auto server = makeTestAppServerProcess(connection);
 	auto agent = new CodexAgent;
-	ProcessLaunch sourceLaunch;
-	sourceLaunch.executablePath = "unused-test-codex";
-	sourceLaunch.workDir = "/test/source-workdir";
-	sourceLaunch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex,
-		"/test/source-profile");
+	auto sourceLaunch = testLaunch(executable: "unused-test-codex",
+		profile: NativeHistoryProfile(AgentDriver.codex,
+		"/test/source-profile"),
+		spec: ProcessSpec(cwd: "/test/source-workdir")).launch;
 	SessionConfig sourceConfig;
 	sourceConfig.workspace = "operation-owner";
 	sourceConfig.model = "test-model";
@@ -1688,10 +1692,9 @@ unittest
 	assert(owner.currentModel == "gpt-5.6-terra");
 	assert(server.hasThreadRouteForTest("source-thread"));
 
-	ProcessLaunch childLaunch;
-	childLaunch.workDir = "/test/child-workdir";
-	childLaunch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex,
-		"/test/child-profile");
+	auto childLaunch = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex,
+		"/test/child-profile"),
+		spec: ProcessSpec(cwd: "/test/child-workdir")).launch;
 	auto fresh = cast(CodexSession) agent.createSession(71, null, sourceLaunch, sourceConfig);
 	auto freshRequest = connection.takeRequest("thread/start");
 	assert(comparableConfig(freshRequest, 71) == expectedConfig);
@@ -6404,9 +6407,8 @@ unittest
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
 		auto agent = new CodexAgent;
-		ProcessLaunch launch;
-		launch.executablePath = "unused-test-codex";
-		launch.workDir = "/test/workdir";
+		auto launch = testLaunch(executable: "unused-test-codex",
+			spec: ProcessSpec(cwd: "/test/workdir")).launch;
 		SessionConfig config;
 		config.workspace = expectedMethod;
 		config.model = "test-model";
@@ -6482,9 +6484,8 @@ unittest
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
 		auto agent = new CodexAgent;
-		ProcessLaunch launch;
-		launch.executablePath = "unused-test-codex";
-		launch.workDir = "/test/workdir";
+		auto launch = testLaunch(executable: "unused-test-codex",
+			spec: ProcessSpec(cwd: "/test/workdir")).launch;
 		SessionConfig config;
 		config.workspace = "effort-test";
 		config.model = "test-model";
@@ -7400,8 +7401,7 @@ unittest
 	started.model = "model";
 	owner.onThreadStarted(Sourced!SessionThreadStartResult(started, `{"thread":{"id":"source"}}`), "source", "/work");
 
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, "/profile");
+	auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex, "/profile")).launch;
 	ThreadForkOutcome[int] outcomes;
 	void observe(int tid)
 	{
@@ -7531,9 +7531,8 @@ unittest
 	outcomes = null;
 	connection = new TestCodexConnection;
 	server = makeTestAppServerProcess(connection);
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = profile;
-	launch.executablePath = "/bin/codex";
+	auto launch = testLaunch(profile: profile,
+		executable: "/bin/codex").launch;
 	agent.serverPool[agent.serverPoolKey("workspace", launch)] = server;
 	SessionConfig config;
 	config.workspace = "workspace";
@@ -7635,9 +7634,8 @@ version (unittest) private struct TestCodexStartup
 
 	Promise!DriverHistory read(string workspace, string executable)
 	{
-		ProcessLaunch launch;
-		launch.nativeHistoryProfile = profile;
-		launch.executablePath = executable;
+		auto launch = testLaunch(profile: profile,
+			executable: executable).launch;
 		SessionConfig config;
 		config.workspace = workspace;
 		return agent.loadHistory("thread", launch.nativeHistoryProfile, () => null, delegate const(bool[string])() => null,
@@ -7858,9 +7856,8 @@ unittest
 	AppServerProcess.spawnForTest = &startup.spawn;
 	scope (exit) AppServerProcess.spawnForTest = null;
 
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = startup.profile;
-	launch.executablePath = startup.workingExecutable;
+	auto launch = testLaunch(profile: startup.profile,
+		executable: startup.workingExecutable).launch;
 	auto key = startup.agent.serverPoolKey("replacement", launch);
 	auto original = startup.agent.getOrCreateServer("replacement", launch);
 	auto initialize = startup.connection.takeRequest("initialize");
@@ -7894,15 +7891,14 @@ unittest
 	import std.exception : collectException;
 
 	enum slice = "cydo_test.slice";
-	ProcessLaunch launch;
-	launch.wrapperPrefix = ["systemd-run", "--user", "--scope", "--slice=" ~ slice, "--"];
-	launch.cmdPrefix = launch.wrapperPrefix;
-	launch.executablePath = "/unused/codex";
-	launch.sandbox.agentScope = AgentScope(host: AgentScopeHost(slice, "cydo.service"));
+	auto wrapper = ["systemd-run", "--user", "--scope", "--slice=" ~ slice, "--"];
+	ResolvedSandbox sandbox;
+	sandbox.agentScope = AgentScope(host: AgentScopeHost(slice, "cydo.service"));
+	auto launch = testLaunch(sandbox: sandbox, executable: "/unused/codex", wrapper: wrapper).launch;
 
 	auto connection = new TestCodexConnection;
 	auto server = makeTestAppServerProcess(connection,
-		server: new AppServerProcess(SpawnInvocation.wrappedForTest(launch.wrapperPrefix, [launch.executablePath],
+		server: new AppServerProcess(SpawnInvocation.wrappedForTest(wrapper, [launch.executablePath],
 			Nullable!size_t.init, slice)));
 	scope (exit)
 	{
@@ -7945,9 +7941,8 @@ unittest
 	auto initialize = connection.takeRequest("initialize");
 	auto agent = new CodexAgent;
 	agent.setSystemKeyword("SYSTEM");
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, "/profile");
-	launch.executablePath = "/unused/codex";
+	auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex, "/profile"),
+		executable: "/unused/codex").launch;
 	SessionConfig config;
 	config.workspace = "startup-error";
 	agent.serverPool[agent.serverPoolKey(config.workspace, launch)] = server;
@@ -8005,9 +8000,8 @@ unittest
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
 		auto agent = new CodexAgent;
-		ProcessLaunch launch;
-		launch.executablePath = "/unused/codex";
-		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, "/profile");
+		auto launch = testLaunch(executable: "/unused/codex",
+			profile: NativeHistoryProfile(AgentDriver.codex, "/profile")).launch;
 		SessionConfig config;
 		config.workspace = "close-startup";
 		agent.serverPool[agent.serverPoolKey(config.workspace, launch)] = server;
@@ -8143,9 +8137,8 @@ unittest
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
 		auto agent = new CodexAgent;
-		ProcessLaunch launch;
-		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, "/profile");
-		launch.executablePath = "/unused/codex";
+		auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex, "/profile"),
+			executable: "/unused/codex").launch;
 		SessionConfig config;
 		config.workspace = "start-reply-eof";
 		agent.serverPool[agent.serverPoolKey(config.workspace, launch)] = server;
@@ -8183,9 +8176,8 @@ unittest
 	auto connection = new TestCodexConnection;
 	auto server = makeTestAppServerProcess(connection);
 	auto agent = new CodexAgent;
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, "/profile");
-	launch.executablePath = "/unused/codex";
+	auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex, "/profile"),
+		executable: "/unused/codex").launch;
 	SessionConfig config;
 	config.workspace = "resume-reply-eof";
 	agent.serverPool[agent.serverPoolKey(config.workspace, launch)] = server;
@@ -8280,9 +8272,8 @@ unittest
 		return ++startup.spawnAttempts == 1 ? startup.connection : replacementConnection;
 	};
 	scope (exit) AppServerProcess.spawnForTest = null;
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = startup.profile;
-	launch.executablePath = startup.workingExecutable;
+	auto launch = testLaunch(profile: startup.profile,
+		executable: startup.workingExecutable).launch;
 	auto key = startup.agent.serverPoolKey("same-key", launch);
 	auto first = startup.agent.getOrCreateServer("same-key", launch);
 	startup.connection.takeRequest("initialize");
@@ -8332,11 +8323,9 @@ unittest
 
 	AppServerProcess lookup(string codexHome, string cwd)
 	{
-		ProcessLaunch launch;
-		launch.executablePath = TestCodexStartup.workingExecutable;
-		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, codexHome);
-		launch.core.env = ["CODEX_HOME": codexHome];
-		launch.core.cwd = cwd;
+		auto launch = testLaunch(executable: TestCodexStartup.workingExecutable,
+			profile: NativeHistoryProfile(AgentDriver.codex, codexHome),
+			spec: ProcessSpec(env: ["CODEX_HOME": codexHome], cwd: cwd)).launch;
 		return agent.getOrCreateServer(workspace, launch);
 	}
 
@@ -8383,12 +8372,9 @@ SH");
 version (linux) version (unittest)
 private ProcessLaunch directCodexLaunch(string executable, string home, string cwd)
 {
-	ProcessLaunch launch;
-	launch.executablePath = executable;
-	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, home);
-	launch.core.env = ["CODEX_HOME": home];
-	launch.core.cwd = cwd;
-	launch.core.replaceEnvironment = true;
+	auto launch = testLaunch(executable: executable,
+		profile: NativeHistoryProfile(AgentDriver.codex, home),
+		spec: ProcessSpec(env: ["CODEX_HOME": home], cwd: cwd, replaceEnvironment: true)).launch;
 	return launch;
 }
 
@@ -8444,8 +8430,8 @@ unittest
 	assert(ready == 2 && first !is second && reused is first);
 	foreach (launch; [firstLaunch, secondLaunch])
 	{
-		auto home = launch.core.env["CODEX_HOME"];
-		auto expected = launch.core.cwd ~ "|" ~ home ~ "|unset\n";
+		auto home = launch.coreForTest.env["CODEX_HOME"];
+		auto expected = launch.coreForTest.cwd ~ "|" ~ home ~ "|unset\n";
 		auto record = buildPath(home, "record");
 		auto ambientRecord = buildPath(ambientHome, "record");
 		auto actual = exists(record) ? readText(record)
@@ -8703,9 +8689,8 @@ unittest
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
 		auto agent = new CodexAgent;
-		ProcessLaunch launch;
-		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, "/profile");
-		launch.executablePath = "/unused/codex";
+		auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex, "/profile"),
+			executable: "/unused/codex").launch;
 		SessionConfig config;
 		config.workspace = "pending-setup-eof";
 		agent.serverPool[agent.serverPoolKey(config.workspace, launch)] = server;
@@ -9169,10 +9154,9 @@ unittest
 	import cydo.foundation.testing : drainNextTicksAndDueTimers, HangGuard;
 
 	auto agent = new CodexAgent;
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, "/unused/codex-home");
-	launch.executablePath = "/unused/codex";
-	launch.wrapperPrefix = ["sh", "-c", "exec cat >/dev/null"];
+	auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex, "/unused/codex-home"),
+		executable: "/unused/codex",
+		wrapper: ["sh", "-c", "exec cat >/dev/null"]).launch;
 	auto owner = agent.getOrCreateServer("running", launch);
 	auto first = agent.makeSession(owner, 1, SessionConfig.init, RouteOwnerKind.task);
 	auto operation = agent.makeSession(owner, owner.reserveOperationRouteTid(),
@@ -9180,9 +9164,10 @@ unittest
 	auto scratch = TestDir("codex-queued-launch");
 	auto artifact = buildPath(scratch.path, "queued-artifact");
 	write(artifact, "");
-	auto queuedLaunch = launch;
-	auto queuedLease = queuedLaunch.ownArtifacts();
-	queuedLaunch.artifacts.adopt(artifact);
+	auto queuedLease = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex, "/unused/codex-home"),
+		executable: "/unused/codex",
+		wrapper: ["sh", "-c", "exec cat >/dev/null"], files: [artifact]);
+	auto queuedLaunch = queuedLease.launch;
 	auto queuedOwner = agent.getOrCreateServer("queued", queuedLaunch);
 	auto queued = agent.makeSession(queuedOwner, 3, SessionConfig.init, RouteOwnerKind.task);
 	auto queuedOperation = agent.makeSession(queuedOwner, queuedOwner.reserveOperationRouteTid(),
@@ -9247,14 +9232,13 @@ unittest
 			second.kill();
 		});
 		scope (exit) handshake.dispose();
-		ProcessLaunch launch;
-		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, home);
-		launch.executablePath = "/unused/codex";
-		launch.wrapperPrefix = ["sh", "-c", q"SCRIPT
+		auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex, home),
+			executable: "/unused/codex",
+			wrapper: ["sh", "-c", q"SCRIPT
 cat >/dev/null
 while ! test -f "$1"; do sleep 0.05; done
 printf x > "$2"
-SCRIPT", "codex-test", release, handshake.ackPath];
+SCRIPT", "codex-test", release, handshake.ackPath]).launch;
 		auto agent = new CodexAgent;
 		first = agent.getOrCreateServer("first", launch);
 		auto firstSession = agent.makeSession(first, 1, SessionConfig.init, RouteOwnerKind.task);
@@ -9265,7 +9249,7 @@ SCRIPT", "codex-test", release, handshake.ackPath];
 		if (!queueFirst)
 			first.shutdown();
 
-		launch.wrapperPrefix = ["sh", "-c", "echo started >&2; cat >/dev/null"];
+		launch = testLaunchVariant(launch, ["sh", "-c", "echo started >&2; cat >/dev/null"]);
 		second = agent.getOrCreateServer("second", launch);
 		auto secondSession = agent.makeSession(second, 2, SessionConfig.init, RouteOwnerKind.task);
 		string[] notices, stderrLines;
@@ -9335,10 +9319,7 @@ unittest
 			owner.kill();
 		});
 		scope (exit) handshake.dispose();
-		ProcessLaunch launch;
-		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, root);
-		launch.executablePath = "/unused/codex";
-		launch.wrapperPrefix = ["env", "-u", "CODEX_API_KEY", "sh", "-c", q"SCRIPT
+		auto wrapper = ["env", "-u", "CODEX_API_KEY", "sh", "-c", q"SCRIPT
 trap 'touch "$1"; exit 42' TERM
 IFS= read -r initialize || exit 1
 echo '{"jsonrpc":"2.0","id":1,"result":{}}'
@@ -9353,6 +9334,9 @@ echo "stdin closed" >&2
 while ! test -f "$2"; do sleep 0.05; done
 printf x > "$5" && exit 23
 SCRIPT", "codex-test", termMarker, release, reapFirst ? "reap" : "writer", releasePipe, handshake.ackPath];
+		auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex, root),
+			executable: "/unused/codex",
+			wrapper: wrapper).launch;
 		owner = agent.getOrCreateServer("test", launch);
 		auto session = new CodexSession(owner, 1, SessionConfig.init, "SYSTEM");
 		owner.registerSessionByTid(1, session.asRouteTarget());
@@ -9379,9 +9363,9 @@ SCRIPT", "codex-test", termMarker, release, reapFirst ? "reap" : "writer", relea
 			assert(session.canKill == !reapFirst && "test" !in agent.serverPool);
 			if (!reapFirst)
 			{
-				auto replacementLaunch = launch;
-				replacementLaunch.wrapperPrefix = launch.wrapperPrefix.dup;
-				replacementLaunch.wrapperPrefix[$ - 5] = buildPath(root, "replacement-term");
+				auto replacementWrapper = wrapper.dup;
+				replacementWrapper[$ - 5] = buildPath(root, "replacement-term");
+				auto replacementLaunch = testLaunchVariant(launch, replacementWrapper);
 				auto replacement = agent.getOrCreateServer("test", replacementLaunch);
 				assert(replacement !is owner);
 				replacement.shutdown();
@@ -9521,7 +9505,7 @@ unittest
 		config.permissions.codexApprovalPolicy = policy;
 		auto task = agent.makeSession(server, 1, config, RouteOwnerKind.task);
 		task.onLiveTurn = (string) {};
-		agent.beginSession(server, task, 1, resume ? "thread" : null, ProcessLaunch.init, config);
+		agent.beginSession(server, task, 1, resume ? "thread" : null, testLaunch().launch, config);
 		drainNextTicksAndDueTimers();
 		auto open = connection.takeRequest(resume ? "thread/resume" : "thread/start");
 		assert(open.params["approvalPolicy"] == SO.from(expected));
@@ -10063,16 +10047,15 @@ unittest
 			{ owner.kill(); });
 		scope (exit) handshake.dispose();
 		auto agent = new CodexAgent;
-		ProcessLaunch launch;
-		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, root);
-		launch.executablePath = "/unused/codex";
-		launch.wrapperPrefix = ["env", "-u", "CODEX_API_KEY", "sh", "-c", q"SCRIPT
+		auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex, root),
+			executable: "/unused/codex",
+			wrapper: ["env", "-u", "CODEX_API_KEY", "sh", "-c", q"SCRIPT
 IFS= read -r initialize || exit 1
 echo '{"jsonrpc":"2.0","id":1,"result":{}}'
 while IFS= read -r request; do :; done
 while ! test -f "$1"; do sleep 0.02; done
 printf x > "$2"
-SCRIPT", "shutdown-codex", release, handshake.ackPath];
+SCRIPT", "shutdown-codex", release, handshake.ackPath]).launch;
 		owner = agent.getOrCreateServer("test", launch);
 		bool drained;
 		owner.onReady({
@@ -10444,14 +10427,12 @@ unittest
 		auto startup = TestCodexStartup.create();
 		AppServerProcess.spawnForTest = &startup.spawn;
 		scope (exit) AppServerProcess.spawnForTest = null;
-		ProcessLaunch launch;
-		launch.nativeHistoryProfile = startup.profile;
-		launch.executablePath = startup.workingExecutable;
 		auto root = scratch.sub(workspace == "" ? "unnamed" : workspace);
 		auto taskArtifact = buildPath(root, "task-artifact");
 		write(taskArtifact, "");
-		auto taskLease = launch.ownArtifacts();
-		launch.artifacts.adopt(taskArtifact);
+		auto taskLease = testLaunch(profile: startup.profile,
+			executable: startup.workingExecutable, files: [taskArtifact]);
+		auto launch = taskLease.launch;
 		SessionConfig config;
 		config.workspace = workspace;
 		auto task = cast(CodexSession) startup.agent.createSession(1, null, launch, config);
@@ -10463,13 +10444,12 @@ unittest
 		drainNextTicks();
 		assert(task.server.hasThreadRouteForTest("task-thread"));
 
-		// Copy the rendered inputs so only ownership differs between the two launches.
-		auto completionLaunch = launch;
-		completionLaunch.artifacts = null;
+		// The same rendered inputs, so only ownership differs between the two launches.
 		auto completionArtifact = buildPath(root, "completion-artifact");
 		write(completionArtifact, "");
-		auto completionLease = completionLaunch.ownArtifacts();
-		completionLaunch.artifacts.adopt(completionArtifact);
+		auto completionLease = testLaunch(profile: startup.profile,
+			executable: startup.workingExecutable, files: [completionArtifact]);
+		auto completionLaunch = completionLease.launch;
 
 		string[] replies, errors;
 		startup.agent.completeOneShot("prompt", "small", completionLaunch, completionWorkspace)
@@ -10532,9 +10512,8 @@ unittest
 		auto startup = TestCodexStartup.create();
 		AppServerProcess.spawnForTest = &startup.spawn;
 		scope (exit) AppServerProcess.spawnForTest = null;
-		ProcessLaunch launch;
-		launch.nativeHistoryProfile = startup.profile;
-		launch.executablePath = startup.workingExecutable;
+		auto launch = testLaunch(profile: startup.profile,
+			executable: startup.workingExecutable).launch;
 		SessionConfig config;
 		config.workspace = workspace;
 		auto task = cast(CodexSession) startup.agent.createSession(1, null, launch, config);
@@ -10572,9 +10551,8 @@ unittest
 	auto startup = TestCodexStartup.create();
 	AppServerProcess.spawnForTest = &startup.spawn;
 	scope (exit) AppServerProcess.spawnForTest = null;
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = startup.profile;
-	launch.executablePath = startup.workingExecutable;
+	auto launch = testLaunch(profile: startup.profile,
+		executable: startup.workingExecutable).launch;
 
 	string[] replies, errors;
 	startup.agent.completeOneShot("prompt", "small", launch, "")
@@ -10610,16 +10588,18 @@ unittest
 @("Codex one-shot rejects an unmaterialized launch before spawning")
 unittest
 {
+	import core.exception : AssertError;
 	import cydo.foundation.testing : drainNextTicks;
+	import std.exception : assertThrown;
 
 	auto startup = TestCodexStartup.create();
 	AppServerProcess.spawnForTest = &startup.spawn;
 	scope (exit) AppServerProcess.spawnForTest = null;
 
-	ProcessLaunch otherDriver, relativeRoot;
-	otherDriver.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.claude, "/profile");
-	relativeRoot.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, "relative");
-	foreach (launch; [ProcessLaunch.init, otherDriver, relativeRoot])
+	auto otherDriver = testLaunch(profile: NativeHistoryProfile(AgentDriver.claude, "/profile")).launch;
+	auto relativeRoot = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex, "relative")).launch;
+	assertThrown!AssertError(startup.agent.completeOneShot("prompt", "small", null, ""));
+	foreach (launch; [otherDriver, relativeRoot])
 	{
 		string[] errors;
 		startup.agent.completeOneShot("prompt", "small", launch, "")
@@ -10662,7 +10642,7 @@ SH", "test-codex", release]));
 	auto agent = new CodexAgent;
 	agent.setSystemKeyword("SYSTEM");
 	auto session = agent.makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
-	agent.beginSession(server, session, 1, "persisted-thread", ProcessLaunch.init, SessionConfig.init);
+	agent.beginSession(server, session, 1, "persisted-thread", testLaunch().launch, SessionConfig.init);
 
 	server.startProcess(null);
 	auto child = __traits(getMember, server, "process").value;
@@ -10723,7 +10703,7 @@ SH", "test-codex"]));
 	auto agent = new CodexAgent;
 	agent.setSystemKeyword("SYSTEM");
 	auto session = agent.makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
-	agent.beginSession(server, session, 1, null, ProcessLaunch.init, SessionConfig.init);
+	agent.beginSession(server, session, 1, null, testLaunch().launch, SessionConfig.init);
 
 	server.startProcess(null);
 	auto child = __traits(getMember, server, "process").value;
@@ -10781,10 +10761,8 @@ private void testSharedCodexMemoryExit(bool oneShotFirst, bool holdOnReap = fals
 	ResolvedSandbox sandbox;
 	auto launchLease = prepareCommandLaunch(sandbox, "");
 	scope (exit) launchLease.release();
-	auto launch = launchLease.launch;
-	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
-	launch.executablePath = buildPath(scratch.path, "app-server");
-	write(launch.executablePath, "#!/bin/sh\n" ~ q"SH
+	auto executable = buildPath(scratch.path, "app-server");
+	write(executable, "#!/bin/sh\n" ~ q"SH
 		reply() {
 			id=${request#*'"id":'}
 			id=${id%%[!0-9]*}
@@ -10807,10 +10785,13 @@ private void testSharedCodexMemoryExit(bool oneShotFirst, bool holdOnReap = fals
 			esac
 		done
 SH");
-	assert(chmod(launch.executablePath.toStringz, octal!755) == 0);
+	assert(chmod(executable.toStringz, octal!755) == 0);
 	AgentScope agentScope;
 	agentScope.host.slice = "cydo_test.slice";
-	launch.sandbox.agentScope = agentScope;
+	ResolvedSandbox scopedSandbox;
+	scopedSandbox.agentScope = agentScope;
+	auto profile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
+	auto launch = testLaunchVariant(launchLease.launch, null, executable, &scopedSandbox, &profile);
 
 	auto agent = new CodexAgent;
 	agent.setSystemKeyword("SYSTEM");
@@ -10986,10 +10967,9 @@ unittest
 			exit 23
 SH";
 		auto agent = new CodexAgent;
-		ProcessLaunch launch;
-		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
-		launch.executablePath = "/unused/codex";
-		launch.wrapperPrefix = ["sh", "-c", script, "startup-error", release, mode];
+		auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex, scratch.path),
+			executable: "/unused/codex",
+			wrapper: ["sh", "-c", script, "startup-error", release, mode]).launch;
 		auto owner = agent.getOrCreateServer("test", launch);
 		auto guard = HangGuard("Codex initialize error after " ~ mode, { write(release, ""); });
 		scope (exit) guard.cancel();
@@ -13884,8 +13864,7 @@ unittest
 	auto f = new CodexChildRouteFixture("owner");
 	auto keepAlive = f.reserveOperation();
 	scope (exit) keepAlive();
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile.driver = f.agent.driver;
+	auto launch = testLaunch(profile: NativeHistoryProfile(f.agent.driver)).launch;
 	SessionConfig config;
 	config.workDir = "/tmp";
 
@@ -13991,7 +13970,7 @@ unittest
 		session.end(EndMode.finishTurn);
 	};
 
-	agent.beginSession(server, session, 1, null, ProcessLaunch.init, SessionConfig.init);
+	agent.beginSession(server, session, 1, null, testLaunch().launch, SessionConfig.init);
 	drainNextTicks();
 	auto startReq = connection.takeRequest("thread/start");
 	JsonRpcResponse startResp;
@@ -14022,7 +14001,7 @@ unittest
 		return response;
 	}
 
-	ProcessLaunch launch;
+	auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.codex)).launch;
 	SessionConfig config;
 	config.workDir = "/work";
 
@@ -14031,7 +14010,6 @@ unittest
 		auto f = new CodexChildRouteFixture("parent");
 		auto keepAlive = f.reserveOperation();
 		scope (exit) keepAlive();
-		launch.nativeHistoryProfile.driver = f.agent.driver;
 		ThreadForkOutcome[] outcomes;
 		f.agent.forkSession(f.owner, 2, "parent", null,
 			HistoryBoundaryKind.agent_turn, launch, config)
@@ -14053,7 +14031,6 @@ unittest
 		auto f = new CodexChildRouteFixture("parent");
 		auto keepAlive = f.reserveOperation();
 		scope (exit) keepAlive();
-		launch.nativeHistoryProfile.driver = f.agent.driver;
 		ThreadForkOutcome[] outcomes;
 		f.agent.forkSession(f.owner, 2, "parent", null,
 			HistoryBoundaryKind.agent_turn, launch, config)
@@ -14084,7 +14061,6 @@ unittest
 		auto f = new CodexChildRouteFixture("parent");
 		auto keepAlive = f.reserveOperation();
 		scope (exit) keepAlive();
-		launch.nativeHistoryProfile.driver = f.agent.driver;
 		ThreadForkOutcome[] outcomes;
 		f.agent.forkSession(f.owner, 2, "parent", null,
 			HistoryBoundaryKind.agent_turn, launch, config)
@@ -14110,7 +14086,6 @@ unittest
 	{
 		auto f = new CodexChildRouteFixture("parent");
 		auto keepAlive = f.reserveOperation();
-		launch.nativeHistoryProfile.driver = f.agent.driver;
 		ThreadForkOutcome[] outcomes;
 		f.agent.forkSession(f.owner, 2, "parent", null,
 			HistoryBoundaryKind.agent_turn, launch, config)
@@ -14131,7 +14106,6 @@ unittest
 		auto f = new CodexChildRouteFixture("parent");
 		auto keepAlive = f.reserveOperation();
 		scope (exit) keepAlive();
-		launch.nativeHistoryProfile.driver = f.agent.driver;
 		ThreadForkOutcome[] outcomes;
 		f.agent.forkSession(f.owner, 2, "parent", null,
 			HistoryBoundaryKind.agent_turn, launch, config)
@@ -14169,9 +14143,9 @@ version (unittest) private final class AgenticInstructionsRpcFixture
 	this()
 	{
 		agent = new CodexAgent;
-		launch.executablePath = "unused-test-codex";
-		launch.workDir = "/test/workdir";
-		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, "/test/codex-profile");
+		launch = testLaunch(executable: "unused-test-codex",
+			spec: ProcessSpec(cwd: "/test/workdir"),
+			profile: NativeHistoryProfile(AgentDriver.codex, "/test/codex-profile")).launch;
 		config.workspace = "local";
 		config.model = model;
 		config.agenticWaitGuidance = guidance;
@@ -14358,8 +14332,7 @@ unittest
 		TaskResource(TaskResourceKind.codex_thread, "native-child"), owner.currentThreadId,
 		runState: ResourceRunState.finished));
 
-	auto destination = f.launch;
-	destination.executablePath = "different-test-codex";
+	auto destination = testLaunchVariant(f.launch, null, "different-test-codex");
 	f.agent.forkSession(child, 32, "native-child", "child-turn",
 		HistoryBoundaryKind.agent_turn, destination, f.config).ignoreResult();
 	drainNextTicks();

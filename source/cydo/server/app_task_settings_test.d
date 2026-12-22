@@ -2,6 +2,7 @@ module cydo.server.app_task_settings_test;
 
 version (unittest):
 
+version (unittest) import cydo.runtime.launch.types : LinuxLaunchRecipe, testLaunch, testLaunchVariant;
 import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
 
 import cydo.foundation.testing.websocket : TestWebSocket;
@@ -605,9 +606,9 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 	app.tasks[tid] = TaskData(tid, "local", fixture.repo);
 	auto task = &app.tasks[tid];
 	{
-		auto updatedLaunch = task.copyLaunch();
-		updatedLaunch.nativeHistoryProfile.root = buildPath(fixture.root, "profile");
-		task.installLaunch(updatedLaunch.ownArtifacts());
+		// A scoped spawn would miss the wrapper below and fail here.
+		task.installLaunch(testLaunch(profile: NativeHistoryProfile(AgentDriver.claude, buildPath(fixture.root, "profile")),
+			recipe: LinuxLaunchRecipe(scopeArgs: ["false", "--"])));
 	}
 	scope (exit) task.releaseLaunch();
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
@@ -630,10 +631,9 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 	void useGitPath(string path)
 	{
 		// Replace the runner's executable with the freshly built test binary.
-		auto updatedLaunch = task.copyLaunch();
-		updatedLaunch.sandboxPrefix = ["/bin/sh", "-c",
-			`export PATH="$2"; cli="$1"; shift 2; while [ "$1" != -- ]; do shift; done; shift 2; exec "$cli" "$@"`, "cydo", cli, path];
-		task.installLaunch(updatedLaunch);
+		task.installLaunch(testLaunchVariant(task.launch, null, unscopedWrapper:
+			["/bin/sh", "-c",
+			`export PATH="$2"; cli="$1"; shift 2; while [ "$1" != -- ]; do shift; done; shift 2; exec "$cli" "$@"`, "cydo", cli, path]));
 	}
 
 	SandboxReadResult lookup()
@@ -2713,7 +2713,7 @@ unittest
 		string resumed;
 		SessionConfig launched;
 
-		override string executableName(string[string] env) { return "/bin/sh"; }
+		override string executableName(const string[string] env) { return "/bin/sh"; }
 		override AgentSession createSession(int tid, string resumeId, ProcessLaunch launch,
 			SessionConfig config = SessionConfig.init)
 		{
@@ -2845,7 +2845,7 @@ private final class StatusFilePromptRecordingAgent : ClaudeCodeAgent
 {
 	string prompt;
 
-	override string executableName(string[string] env) { return "/bin/true"; }
+	override string executableName(const string[string] env) { return "/bin/true"; }
 
 	override AgentSession createSession(int tid, string resumeId, ProcessLaunch launch,
 		SessionConfig config)

@@ -15,10 +15,11 @@ import cydo.agent.drivers.agy_subagents : edgeDiscovery, readAgySubagentEdges;
 import cydo.agent.drivers.agy_subagents_test : depthRoot, restoreAgyDepthFixture;
 import cydo.agent.session : EndMode, NativeRunView;
 import cydo.foundation.json : toJson;
+import cydo.foundation.platform.process : ProcessSpec;
 import cydo.foundation.testing : drainNextTicks, TestDir;
 import cydo.protocol : ContentBlock, TaskStatus, TranslatedEvent, translatedEventHead;
 import cydo.runtime.config : AgentConfig, AgentDriver;
-import cydo.runtime.launch.types : NativeHistoryProfile;
+import cydo.runtime.launch.types : NativeHistoryProfile, testLaunch;
 import cydo.server.app : App;
 import cydo.server.app_test_support : makeResourceTestApp;
 
@@ -39,8 +40,8 @@ private final class PublicationProbe
 	{
 		this.flushOnly = flushOnly;
 		acp = new AgyLifecycleFixture(path);
-		acp.launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.agy,
-			acp.launch.nativeHistoryProfile.root, true);
+		acp.launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.agy,
+			acp.launch.nativeHistoryProfile.root, true), spec: ProcessSpec(cwd: path)).launch;
 		auto profile = acp.launch.nativeHistoryProfile;
 		restoreAgyDepthFixture(profile.root);
 		app = makeResourceTestApp(path);

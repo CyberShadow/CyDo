@@ -1,5 +1,7 @@
 module cydo.agent.drivers.opencode;
 
+version (unittest) import cydo.runtime.launch.types : testLaunch;
+version (unittest) import cydo.foundation.platform.process : ProcessSpec;
 import cydo.agent.history_index : HistoryIndex, HistoryLocatorIndex;
 
 import cydo.foundation.platform.process : EnvironmentEntry;
@@ -54,7 +56,7 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 		]);
 	}
 
-	string executableName(string[string] env) { return effectiveEnvValue(env, "CYDO_OPENCODE_BIN", "opencode"); }
+	string executableName(const string[string] env) { return effectiveEnvValue(env, "CYDO_OPENCODE_BIN", "opencode"); }
 	string unavailableReason(const ref ResolvedSandbox sandbox) { return null; }
 
 	string imageInputRefusal(TaskResourceKind kind) pure { return null; }
@@ -84,6 +86,7 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
+		assert(launch !is null);
 		return new OpencodeSession(tid, resumeSessionId, launch, config, &versionFor);
 	}
 
@@ -229,6 +232,7 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 
 	Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch, string workspace)
 	{
+		assert(launch !is null);
 		return opencodeOneShot(launch, resolveModelSpec(modelClass), prompt);
 	}
 }
@@ -246,10 +250,9 @@ unittest
 	auto dir = TestDir("opencode-history-profile");
 	auto agent = new OpencodeAgent;
 	auto profile = NativeHistoryProfile(agent.driver, dir.sub("source"));
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, dir.sub("different"));
-	launch.core.cwd = dir.path;
-	launch.executablePath = buildPath(dir.path, "reader");
+	auto launch = testLaunch(profile: NativeHistoryProfile(agent.driver, dir.sub("different")),
+		executable: buildPath(dir.path, "reader"),
+		spec: ProcessSpec(cwd: dir.path)).launch;
 	write(launch.executablePath, "#!/bin/sh\n: > reader-started\n");
 	setAttributes(launch.executablePath, octal!700);
 

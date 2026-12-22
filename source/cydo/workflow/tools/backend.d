@@ -1,5 +1,6 @@
 module cydo.workflow.tools.backend;
 
+version (unittest) import cydo.runtime.launch.types : ResolvedSandbox, testLaunch;
 import cydo.workflow.workspace.project_repos : ProjectRepoResolution, probeProjectRepo;
 
 import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireFeature;
@@ -1260,14 +1261,14 @@ public:
 
 		import cydo.runtime.launch.invocation : SpawnInvocation, TaskSpawnOptions;
 
-		enforce(td.launch.artifacts !is null, "Task is missing its Bash launch");
+		enforce(td.launch !is null, "Task is missing its Bash launch");
 
 		TerminalProcess terminal;
 		try
 		{
 			requireFeature(Feature.bash, "Bash");
 			requireFeature(Feature.terminal, "Bash");
-			auto launch = td.copyLaunch();
+			auto launch = td.launch;
 			auto invocation = SpawnInvocation.forTask(launch, ["/bin/sh", "-c", command],
 				TaskSpawnOptions(reportBwrapChild: false));
 			terminal = new TerminalProcess(invocation, 1024 * 1024);
@@ -16063,9 +16064,9 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 		auto originalSession = agent.session;
 		task.agentSessionId = "carrierless-idle-session";
 		{
-			auto updatedLaunch = task.copyLaunch();
-			updatedLaunch.sandbox.sharedTmpPath = host.resolveSharedTmpPath(t);
-			task.installLaunch(updatedLaunch);
+			ResolvedSandbox sandbox;
+			sandbox.sharedTmpPath = host.resolveSharedTmpPath(t);
+			task.installLaunch(testLaunch(sandbox: sandbox).launch);
 		}
 		int answererSettles;
 		b.host_.resettleIdle = (int tid) {
@@ -18483,7 +18484,7 @@ unittest
 	bool renderFails;
 	auto waits = new ConditionWaits(ConditionWaitsHost(
 		currentConfig: () => &config,
-		acquireOperationLaunch: (int id) { ProcessLaunch launch; return resolve(launch.ownArtifacts()); },
+		acquireOperationLaunch: (int id) { return resolve(testLaunch()); },
 		renderWakeMessage: (id, vars) {
 			if (renderFails)
 				throw new Exception("undefined wake variable");
@@ -18600,8 +18601,7 @@ unittest
 		currentConfig: () => &config,
 		acquireOperationLaunch: (int id) {
 			++launches;
-			ProcessLaunch launch;
-			return resolve(launch.ownArtifacts());
+			return resolve(testLaunch());
 		},
 	));
 	auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(

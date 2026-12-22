@@ -1,5 +1,6 @@
 module cydo.agent.drivers.pi;
 
+version (unittest) import cydo.runtime.launch.types : testLaunch;
 import cydo.agent.history_index : HistoryIndex, HistoryLocatorIndex;
 
 import cydo.foundation.platform.process : EnvironmentEntry;
@@ -92,7 +93,7 @@ final class PiAgent : Agent
 		return null;
 	}
 
-	string executableName(string[string] env)
+	string executableName(const string[string] env)
 	{
 		return effectiveEnvValue(env, "CYDO_PI_BIN", "pi");
 	}
@@ -201,6 +202,7 @@ final class PiAgent : Agent
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
+		assert(launch !is null);
 		auto rpc = prepareRpcLaunch(tid, resumeSessionId, launch, config);
 		scope (failure)
 		{
@@ -250,6 +252,7 @@ final class PiAgent : Agent
 
 	Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch, string workspace)
 	{
+		assert(launch !is null);
 		auto args = printArguments(launch, resolveModelSpec(modelClass));
 		// Large custom templates use stdin.
 		// Pi trims the piped prompt at the input boundary.
@@ -413,8 +416,8 @@ unittest
 	auto scratch = TestDir("pi-launch");
 	auto agent = new PiAgent;
 	auto profile = NativeHistoryProfile(AgentDriver.pi, scratch.path);
-	auto launch = ProcessLaunch(nativeHistoryProfile: profile, core: ProcessSpec(cwd: "/workspace/job:wt"),
-		executablePath: "/bin/pi");
+	auto launch = testLaunch(profile: profile, spec: ProcessSpec(cwd: "/workspace/job:wt"),
+		executable: "/bin/pi").launch;
 	auto config = SessionConfig(appendSystemPrompt: "Read this developer prompt",
 		mcpSocketPath: "/socket", toolPlaceholders: ["first": "replacement"],
 		includeTools: ["Ask", "Answer"]);
@@ -476,8 +479,8 @@ unittest
 			~ `,"model":{"provider":"anthropic","id":"fixture"},"thinkingLevel":"off",`
 			~ `"steeringMode":"one-at-a-time","followUpMode":"one-at-a-time"}`;
 		// Record argv beyond sandbox-init and answer the real startup writes.
-		auto launch = ProcessLaunch(nativeHistoryProfile: NativeHistoryProfile(AgentDriver.pi, scratch.path),
-			core: ProcessSpec(cwd: scratch.path), executablePath: "/bin/pi", testWrapper: ["bash", "-ec",
+		auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.pi, scratch.path),
+			spec: ProcessSpec(cwd: scratch.path), executable: "/bin/pi", wrapper: ["bash", "-ec",
 			q"SH
 output="$1"
 state="$2"
@@ -508,7 +511,7 @@ if IFS= read -r request; then
   printf '{"type":"response","id":"4","command":"get_session_stats","success":true,"data":%s}\n' "$stats"
 fi
 cat >/dev/null
-SH", "pi-launch", argvFile, state, unknownStatsReply]);
+SH", "pi-launch", argvFile, state, unknownStatsReply]).launch;
 		auto agent = new PiAgent;
 		agent.locator.install(scratch.path, agent.locator.scan(scratch.path));
 		auto session = agent.createSession(12, "resume", launch);

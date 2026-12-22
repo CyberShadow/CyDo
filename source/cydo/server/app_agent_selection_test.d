@@ -4,6 +4,7 @@ version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTe
 
 version (unittest):
 
+version (unittest) import cydo.runtime.launch.types : testLaunch;
 import cydo.server.task_resources : ResourceDiscoveryOrigin;
 import cydo.server.task_creation : outsideWorkspaceReason;
 
@@ -1463,7 +1464,7 @@ unittest
 private class DeveloperPromptTestAgent : CodexAgent
 {
 	override @property bool supportsDeveloperPrompt() { return true; }
-	override string executableName(string[string] env) { return "/bin/sh"; }
+	override string executableName(const string[string] env) { return "/bin/sh"; }
 }
 
 private void configurePoolSubmission(GatedSubmissionFixture fixture, string root, PoolSpec pool)
@@ -1731,9 +1732,7 @@ unittest
 	assertUnavailableTaskAgent(fixture, TaskAgentState.boundPool, boundTestPoolReason);
 	fixture.task.agentSessionId = null;
 	{
-		auto updatedLaunch = fixture.task.copyLaunch();
-		updatedLaunch.nativeHistoryProfile.root = fixture.profileRoot;
-		fixture.task.installLaunch(updatedLaunch);
+		fixture.task.installLaunch(testLaunch(profile: NativeHistoryProfile(AgentDriver.claude, fixture.profileRoot)).launch);
 	}
 	assertUnavailableTaskAgent(fixture, TaskAgentState.boundPool, boundTestPoolReason);
 }
@@ -1878,9 +1877,7 @@ unittest
 	task.status = TaskStatus.active;
 	task.firstSubmissionAccepted = false;
 	{
-		auto updatedLaunch = task.copyLaunch();
-		updatedLaunch.nativeHistoryProfile.root = scratch.path;
-		task.installLaunch(updatedLaunch);
+		task.installLaunch(testLaunch(profile: NativeHistoryProfile(AgentDriver.claude, scratch.path)).launch);
 	}
 
 	auto first = testSealDraft(app, fixture.tid, "hold the first receipt",
@@ -2487,7 +2484,7 @@ unittest
 			assert(toJson(fork.overrides) == ownerOverrides, "Fork launch must receive the owner overrides");
 			forkTid = id;
 			TaskSessionLaunch launch;
-			launch.processLaunch.nativeHistoryProfile = destination.history.profile;
+			launch.processLaunch = testLaunch(profile: destination.history.profile).launch;
 			return launch;
 		},
 		setAgentSessionId: (int id, string sessionId) { app.persistence.setAgentSessionId(id, sessionId); },
