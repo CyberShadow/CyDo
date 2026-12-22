@@ -33,6 +33,17 @@ harnessTest(
       () => client.childTids(parent, "subtask")[0],
     );
 
+    // An exit reload makes a subscribed client request a replacement replay.
+    // Let it pass first so the focused socket receives only the announced one.
+    await client.waitFor("grandchild exit reload", () =>
+      client.frames.some(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "task_reload" &&
+          frame.tid === focus &&
+          frame.reason === "exit",
+      ),
+    );
     await client.reloadHistory(focus);
     await expect(
       assistantText(await taskView(client, focus), marker),

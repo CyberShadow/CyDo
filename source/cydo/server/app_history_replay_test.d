@@ -1769,6 +1769,63 @@ unittest
 	assert(jsonParse!TaskHistoryStartMessage(test.socket.sent[2]).type == "task_history_start");
 }
 
+@("An exit during an announced focus replay leaves both replies on the post-exit history")
+unittest
+{
+	import std.algorithm : canFind, filter, map;
+	import std.array : array;
+	import cydo.protocol : TasksListMessage;
+	import cydo.workflow.history.file_load : FileHistoryRead;
+	import cydo.workflow.history.pipeline : FileHistoryDone;
+
+	auto scratch = TestDir("focus-exit-order");
+	void delegate()[] reads;
+	auto test = new IdleHistoryTest(scratch.path,
+		(FileHistoryRead delegate() job, FileHistoryDone done) {
+			auto result = job();
+			reads ~= () => done(result, null);
+		});
+	scope (exit) test.disconnect(test.socket);
+	auto focused = new TestWebSocket;
+	registerTestWebSocket(test.app, focused);
+	scope (exit) test.disconnect(focused);
+	test.app.taskList.startBootstrap(focused.client, test.tid, test.app.clientHub,
+		(Client socket, int tid) => test.app.handleRequestHistory(socket, RequestHistory(tid: tid)));
+	auto packet = jsonParse!TasksListMessage(focused.sent
+		.filter!(frame => jsonParse!TestPublicationProbe(frame).type == "tasks_list").front);
+	assert(packet.history_tid == test.tid && reads.length == 1);
+	const announcedGeneration = test.task.history.deliveryGeneration;
+
+	const beforeExit = focused.sent.length;
+	test.app.historyLineage.resetHistoryWatermarkAfterExit(test.tid);
+	test.request(focused);
+	drainNextTicks();
+	assert(test.task.history.deliveryGeneration != announcedGeneration);
+	// Complete the abandoned read alone: it must not produce any reply.
+	reads[0]();
+	drainNextTicks();
+	assert(!focused.sent[beforeExit .. $].canFind!((frame) {
+		auto type = jsonParse!TestPublicationProbe(frame).type;
+		return type == "task_history_start" || type == "task_history_end";
+	}));
+	// The replacement read is still held, so its reply is pending.
+	assert(reads.length == 2);
+	reads[1]();
+	drainNextTicks();
+	assert(reads.length == 2);
+
+	auto history = focused.sent[beforeExit .. $].filter!((frame) {
+		auto type = jsonParse!TestPublicationProbe(frame).type;
+		return type == "task_reload" || type == "task_history_start" || type == "task_history_end";
+	}).array;
+	assert(history.map!(frame => jsonParse!TestPublicationProbe(frame).type).array
+		== ["task_reload", "task_history_start", "task_history_end",
+			"task_history_start", "task_history_end"]);
+	foreach (header; [history[1], history[3]])
+		assert(jsonParse!TaskHistoryStartMessage(header).generation == test.task.history.deliveryGeneration);
+	assert(test.app.clientHub.isSubscribed(focused.client, test.tid));
+}
+
 @("Explicit unsubscribe schedules idle release and same-socket replay cancels it")
 unittest
 {
