@@ -82,7 +82,7 @@ import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.audience : TaskAudience, taskAudience;
 import cydo.workflow.workspace.worktree : linkCheckoutFiles, worktreeHeadStatus;
 import cydo.workflow.workspace.worktree_allocator : createWorktreeUnavailableReason;
-import cydo.domain.task_types.definition : OutputType, TaskTypeDef, formatCompactSingletonToolSummary, singletonsOfferedTo,
+import cydo.domain.task_types.definition : DiskCleanupConfig, OutputType, TaskTypeDef, formatCompactSingletonToolSummary, singletonsOfferedTo,
 	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, hasTaskSystemPrompt, copyTaskTypeDefinition, resolveModelClass, waitUntilAllowed, promptTemplateSource;
 import cydo.foundation.process : executeDetached;
 import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline;
@@ -1272,7 +1272,7 @@ class TaskSessionRunner
 					refuseYield(tid, finding);
 					return;
 				}
-				if (!shouldEvaluateDiskCleanup(nagged))
+				if (!diskCleanupConfig(current).on_exit || !shouldEvaluateDiskCleanup(nagged))
 				{
 					finishChecks();
 					pass();
@@ -1318,7 +1318,7 @@ class TaskSessionRunner
 		Promise!DiskEvaluation evaluationPromise;
 		try
 		{
-			threshold = host_.currentConfig().disk_cleanup_threshold_bytes;
+			threshold = diskCleanupConfig(task).threshold_bytes;
 			paths = diskDisplayPaths(task, isolateFilesystem);
 			evaluationPromise = host_.evaluateDiskUsage(tid, baseline);
 		}
@@ -5471,6 +5471,11 @@ private:
 			.byName(td.taskType);
 	}
 
+	private DiskCleanupConfig diskCleanupConfig(const TaskData* task)
+	{
+		return host_.taskTypeCatalog.diskCleanupFor(task.projectPath, task.taskType);
+	}
+
 public:
 	TaskTypeDef currentTaskTypeDef(const TaskData* td)
 	{
@@ -9444,6 +9449,283 @@ version (unittest) private final class EndDialogTestAgent : ClaudeCodeAgent
 	{
 		session = new EndDialogTestSession;
 		return session;
+	}
+}
+
+@("End and batch exit with exit cleanup disabled still require outputs and skip disk evaluation")
+unittest
+{
+	import std.file : write;
+	import std.path : dirName;
+
+	foreach (batchExit; [false, true])
+	foreach (hasReport; [false, true])
+	{
+		auto scratch = TestDir("never-disk-cleanup");
+		auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path);
+		auto catalog = gitMetadataTaskCatalog(fixture,
+			"task_types: {reporter: {output_type: [report], disk_cleanup: {on_exit: false}}}\n");
+		TaskTable tasks;
+		tasks[1] = TaskData(1, "local", "");
+		auto task = &tasks[1];
+		task.taskType = "reporter";
+		task.agentName = "claude";
+		task.firstSubmissionAccepted = true;
+		task.status = TaskStatus.alive;
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+			unrestrictedLaunchTestSandbox(), "", scratch.path);
+		scope (exit) task.releaseLaunch();
+		auto agent = new YieldGateTestAgent;
+		configureControllableSessionHost(runner.host_, agent);
+		int diskEvaluations, completed;
+		YieldGateFinding[] retries;
+		with (runner.host_)
+		{
+			hasLiveBatchOwner = (int tid) => batchExit;
+			pump = (int tid) => false;
+			persistResultText = (int tid, string result) {};
+			persistYieldedOutcome = (int tid, string result) {};
+			appendTaskDiagnostic = (int tid, string subject, string body) {};
+			onTaskTurnCompletedAlive = (int tid) {};
+			hasPendingChildQuestion = (int tid) => false;
+			sendPendingChildAnswerReminder = (int tid, AgentSession) => false;
+			finalizeCompletedSubTask = (int tid) {
+				++completed;
+				return true;
+			};
+			markYieldGateNagged = (int tid, YieldGate gate) { task.naggedYieldGates.mark(gate); };
+			requestYieldGateRetry = (int tid, YieldGateFinding finding) { retries ~= finding; };
+			evaluateDiskUsage = (int tid, immutable(SharedTmpBaseline) baseline) {
+				++diskEvaluations;
+				return resolve(DiskEvaluation.init);
+			};
+		}
+		auto reportPath = runner.host_.outputPath(task);
+		if (hasReport)
+		{
+			mkdirRecurse(reportPath.dirName);
+			write(reportPath, "Report contents\n");
+		}
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Dead));
+		runner.resumeTask(1).ignoreResult();
+		drainNextTicks();
+		if (batchExit)
+		{
+			agent.session.result();
+			drainNextTicks();
+			agent.session.exit(0);
+		}
+		else
+			runner.requestTaskEnd(1);
+		drainNextTicks();
+
+		assert(diskEvaluations == 0, "Disabling exit cleanup must skip automatic disk evaluation");
+		if (hasReport)
+		{
+			assert(retries.length == 0);
+			assert(batchExit ? completed == 1 : agent.session.endModes == [EndMode.finishTurn]);
+		}
+		else
+		{
+			assert(retries.length == 1 && retries[0].gate == YieldGate.outputs);
+			assert(batchExit ? completed == 0 : agent.session.endModes.length == 0);
+		}
+	}
+}
+
+@("End and batch exit gate disk cleanup at the task type's threshold")
+unittest
+{
+	import std.file : write;
+
+	static struct Case
+	{
+		string taskType;
+		bool fromProject;
+		bool nagged;
+	}
+
+	foreach (batchExit; [false, true])
+	foreach (testCase; [
+		Case("low", false, true),
+		Case("high", false, false),
+		// The project layer lowers the threshold of the inherited "high" type.
+		Case("high", true, true),
+	])
+	{
+		auto scratch = TestDir("disk-cleanup-threshold");
+		auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path);
+		auto catalog = gitMetadataTaskCatalog(fixture,
+			"task_types:\n"
+			~ "  low: {disk_cleanup: {threshold_bytes: 50}}\n"
+			~ "  high: {disk_cleanup: {threshold_bytes: 200}}\n");
+		auto project = buildPath(scratch.path, "project");
+		mkdirRecurse(buildPath(project, ".cydo"));
+		if (testCase.fromProject)
+			write(buildPath(project, ".cydo", "task-types.yaml"),
+				"task_types: {high: {disk_cleanup: {threshold_bytes: 50}}}\n");
+		TaskTable tasks;
+		tasks[1] = TaskData(1, "local", project);
+		auto task = &tasks[1];
+		task.taskType = testCase.taskType;
+		task.agentName = "claude";
+		task.firstSubmissionAccepted = true;
+		task.status = TaskStatus.alive;
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+			unrestrictedLaunchTestSandbox(), "", project);
+		scope (exit) task.releaseLaunch();
+		auto agent = new YieldGateTestAgent;
+		configureControllableSessionHost(runner.host_, agent);
+		int diskEvaluations, completed;
+		YieldGateFinding[] retries;
+		with (runner.host_)
+		{
+			hasLiveBatchOwner = (int tid) => batchExit;
+			pump = (int tid) => false;
+			persistResultText = (int tid, string result) {};
+			persistYieldedOutcome = (int tid, string result) {};
+			appendTaskDiagnostic = (int tid, string subject, string body) {};
+			onTaskTurnCompletedAlive = (int tid) {};
+			hasPendingChildQuestion = (int tid) => false;
+			sendPendingChildAnswerReminder = (int tid, AgentSession) => false;
+			finalizeCompletedSubTask = (int tid) {
+				++completed;
+				return true;
+			};
+			markYieldGateNagged = (int tid, YieldGate gate) { task.naggedYieldGates.mark(gate); };
+			requestYieldGateRetry = (int tid, YieldGateFinding finding) { retries ~= finding; };
+			evaluateDiskUsage = (int tid, immutable(SharedTmpBaseline) baseline) {
+				++diskEvaluations;
+				DiskEvaluation evaluation;
+				evaluation.usage.totalBytes = 100;
+				return resolve(evaluation);
+			};
+		}
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Dead));
+		runner.resumeTask(1).ignoreResult();
+		drainNextTicks();
+		if (batchExit)
+		{
+			agent.session.result();
+			drainNextTicks();
+			agent.session.exit(0);
+		}
+		else
+			runner.requestTaskEnd(1);
+		drainNextTicks();
+
+		assert(diskEvaluations == 1);
+		if (testCase.nagged)
+		{
+			assert(retries.length == 1 && retries[0].gate == YieldGate.diskCleanup);
+			assert(batchExit ? completed == 0 : agent.session.endModes.length == 0);
+		}
+		else
+		{
+			assert(retries.length == 0);
+			assert(batchExit ? completed == 1 : agent.session.endModes == [EndMode.finishTurn]);
+		}
+	}
+}
+
+@("Task type defaults set the exit disk gate for every type without its own value")
+unittest
+{
+	import std.file : write;
+
+	static struct Case
+	{
+		string yaml;
+		string taskType;
+		bool gated;
+		string projectYaml;
+	}
+
+	enum off = "task_type_defaults: {disk_cleanup: {on_exit: false, threshold_bytes: 50}}\n";
+	enum types = "task_types:\n  worker: {}\n  keen: {disk_cleanup: {on_exit: true}}\n";
+	foreach (batchExit; [false, true])
+	foreach (testCase; [
+		Case(off ~ types, "worker", false),
+		Case(off ~ types, "keen", true),
+		Case(off ~ types, "blank", false), // Synthesized.
+		Case(off ~ types ~ "  blank: {}\n", "blank", false),
+		Case(off ~ types ~ "  blank: {disk_cleanup: {on_exit: true}}\n", "blank", true),
+		Case(off ~ types, "deleted", false),
+		Case(off ~ types, "worker", false, "task_types: {worker: {bogus: 1}}\n"), // The project never loads.
+		Case("task_type_defaults: {disk_cleanup: {threshold_bytes: 50}}\n" ~ types, "deleted", true),
+	])
+	{
+		auto scratch = TestDir("disk-cleanup-threshold");
+		auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path);
+		auto catalog = gitMetadataTaskCatalog(fixture, testCase.yaml);
+		auto project = buildPath(scratch.path, "project");
+		mkdirRecurse(buildPath(project, ".cydo"));
+		if (testCase.projectYaml.length)
+		{
+			write(buildPath(project, ".cydo", "task-types.yaml"), testCase.projectYaml);
+			assert(!catalog.hasTaskTypes(project));
+		}
+		TaskTable tasks;
+		tasks[1] = TaskData(1, "local", project);
+		auto task = &tasks[1];
+		task.taskType = testCase.taskType;
+		task.agentName = "claude";
+		task.firstSubmissionAccepted = true;
+		task.status = TaskStatus.alive;
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+			unrestrictedLaunchTestSandbox(), "", project);
+		scope (exit) task.releaseLaunch();
+		auto agent = new YieldGateTestAgent;
+		configureControllableSessionHost(runner.host_, agent);
+		int diskEvaluations, completed;
+		YieldGateFinding[] retries;
+		with (runner.host_)
+		{
+			hasLiveBatchOwner = (int tid) => batchExit;
+			pump = (int tid) => false;
+			persistResultText = (int tid, string result) {};
+			persistYieldedOutcome = (int tid, string result) {};
+			appendTaskDiagnostic = (int tid, string subject, string body) {};
+			onTaskTurnCompletedAlive = (int tid) {};
+			hasPendingChildQuestion = (int tid) => false;
+			sendPendingChildAnswerReminder = (int tid, AgentSession) => false;
+			finalizeCompletedSubTask = (int tid) {
+				++completed;
+				return true;
+			};
+			markYieldGateNagged = (int tid, YieldGate gate) { task.naggedYieldGates.mark(gate); };
+			requestYieldGateRetry = (int tid, YieldGateFinding finding) { retries ~= finding; };
+			evaluateDiskUsage = (int tid, immutable(SharedTmpBaseline) baseline) {
+				++diskEvaluations;
+				DiskEvaluation evaluation;
+				evaluation.usage.totalBytes = 100;
+				return resolve(evaluation);
+			};
+		}
+		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Dead));
+		runner.resumeTask(1).ignoreResult();
+		drainNextTicks();
+		if (batchExit)
+		{
+			agent.session.result();
+			drainNextTicks();
+			agent.session.exit(0);
+		}
+		else
+			runner.requestTaskEnd(1);
+		drainNextTicks();
+
+		assert(diskEvaluations == (testCase.gated ? 1 : 0), testCase.yaml ~ testCase.taskType);
+		if (testCase.gated)
+		{
+			assert(retries.length == 1 && retries[0].gate == YieldGate.diskCleanup);
+			assert(batchExit ? completed == 0 : agent.session.endModes.length == 0);
+		}
+		else
+		{
+			assert(retries.length == 0);
+			assert(batchExit ? completed == 1 : agent.session.endModes == [EndMode.finishTurn]);
+		}
 	}
 }
 

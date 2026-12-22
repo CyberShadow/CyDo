@@ -1244,8 +1244,10 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		~ "task_types:\n"
 		~ "  direct_test:\n"
 		~ "    model_class: large\n"
+		~ (endDiskProbe ? "    disk_cleanup: {threshold_bytes: 1}\n" : "")
 		~ (senderPurpose ? "    system_prompt_template: system_prompts/role.md\n" : "")
 		~ "  worker:\n    model_class: large\n"
+		~ (diskGateAfterManual ? "    disk_cleanup: {threshold_bytes: 1}\n" : "")
 		~ "  yielding:\n"
 		~ "    model_class: large\n"
 		~ "    on_yield:\n"
@@ -1260,8 +1262,6 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	scope (exit)
 		fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.runtimeState.testConfig.system_keyword = "SYSTEM";
-	if (endDiskProbe || diskGateAfterManual)
-		fixture.app.runtimeState.testConfig.disk_cleanup_threshold_bytes = 1;
 	fixture.app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "test", root: root)];
 	fixture.app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir, defs,

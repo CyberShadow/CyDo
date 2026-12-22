@@ -15,7 +15,7 @@ import cydo.foundation.platform.path : directoryEntryPaths, existingPathAttribut
 
 import cydo.runtime.config.paths : configPath, userDefsDir, userTaskTypesPath;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
-import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, SingletonDef, byName, computeReachesWorktree,
+import cydo.domain.task_types.definition : DiskCleanupConfig, TaskTypeDef, TaskTypeDefaults, UserEntryPointDef, SingletonDef, byName, computeReachesWorktree,
 	computeTreeReadOnly, mergeTaskTypeLayers, parseTaskTypeRoot, readTaskTypeLayers, validateKeepContextAgentClusters, validateTaskTypes;
 
 private string[] orderedPackDirectories(string[] paths)
@@ -79,6 +79,7 @@ TaskTypeLayers discoverTaskTypeLayers(string configDir, string taskTypesDir, str
 struct TaskTypeSnapshot
 {
 	TaskTypeDef[] types;
+	TaskTypeDefaults defaults;
 	UserEntryPointDef[] entryPoints;
 	SingletonDef[] singletons;
 	bool[string] reachesWorktree;
@@ -163,6 +164,7 @@ class TaskTypeCatalog
 		auto config = parseTaskTypeRoot(root, paths);
 		TaskTypeSnapshot snapshot;
 		snapshot.types = config.types;
+		snapshot.defaults = config.defaults;
 		snapshot.entryPoints = config.entryPoints;
 		snapshot.singletons = config.singletons;
 		snapshot.promptDirs = promptDirs;
@@ -326,6 +328,17 @@ class TaskTypeCatalog
 			if (project.snapshot !is null)
 				return project.snapshot.promptDirs.dup;
 		return discoverTaskTypeLayers(configDir, taskTypesDir, taskTypesPath, projectPath).promptDirs;
+	}
+
+	/// A task whose type no longer exists uses the defaults. A project that
+	/// has never loaded uses the global snapshot.
+	DiskCleanupConfig diskCleanupFor(string projectPath, string typeName)
+	{
+		auto snapshot = ensureProject(projectPath);
+		if (snapshot is null)
+			snapshot = &global.snapshot;
+		auto type = snapshot.types.byName(typeName);
+		return type is null ? snapshot.defaults.disk_cleanup : type.disk_cleanup;
 	}
 
 	const(TaskTypeDef)[] getTaskTypesForProject(string projectPath)

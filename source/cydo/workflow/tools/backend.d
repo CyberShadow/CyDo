@@ -15961,11 +15961,10 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 		auto nextScan = new Promise!DiskEvaluation;
 		string[] deliveries, reminders;
 		auto config = new CydoConfig;
-		config.disk_cleanup_threshold_bytes = 1;
 		auto host = TaskSessionRunnerHost(
 			getTask: lifecycle.getTask,
 			currentConfig: () => config,
-			taskTypeCatalog: gitMetadataTaskCatalog(git, "task_types:\n  runner:\n    model_class: large\n  parent:\n    model_class: large\n  child:\n    model_class: large\n"),
+			taskTypeCatalog: gitMetadataTaskCatalog(git, "task_types:\n  runner: {disk_cleanup: {threshold_bytes: 1}}\n  parent: {disk_cleanup: {threshold_bytes: 1}}\n  child: {}\n"),
 			hasLiveBatchOwner: &b.hasLiveBatchOwner,
 			hasPendingChildQuestion: &b.hasPendingChildQuestion,
 			hasOutstandingWork: &b.hasOutstandingWork,

@@ -4,7 +4,7 @@ version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import ae.sys.file : openFile;
 import cydo.cli.init_detection : DetectedWorkspace, detectInitWorkspaces;
-import cydo.domain.task_types.definition : ContinuationDef, CreatableEntryPointDef, CreatableTaskDef,
+import cydo.domain.task_types.definition : ContinuationDef, CreatableEntryPointDef, CreatableTaskDef, DiskCleanupConfig,
 	OutputType, SingletonAudience, SingletonDef, TaskTypeDef, TaskTypeDefaults, TaskTypesFile,
 	UserEntryPointDef, WorktreeMode,
 	byName, loadTaskTypes;
@@ -432,7 +432,9 @@ unittest
 	auto parsed = parseYamlConfigString!TaskTypesFile(yaml, "task-types-template.yaml");
 	assertKeys!TaskTypesFile(root);
 	assertKeys!TaskTypeDefaults(at(root, ["task_type_defaults"]));
+	assertKeys!DiskCleanupConfig(at(root, ["task_type_defaults", "disk_cleanup"]));
 	assertKeys!TaskTypeDef(at(root, ["task_types", "coordinator"]), ["name"]);
+	assertKeys!DiskCleanupConfig(at(root, ["task_types", "coordinator", "disk_cleanup"]));
 	assertKeys!CreatableTaskDef(at(root, ["task_types", "coordinator", "creatable_tasks", "implement_change"]),
 		["name", "result_note"]);
 	assertKeys!CreatableTaskDef(at(root, ["task_types", "research_console", "creatable_tasks", "test"]),

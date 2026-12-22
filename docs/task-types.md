@@ -62,22 +62,23 @@ a configured agent in either case.
 
 ### Defaults for all types
 
-`task_type_defaults` sets `allow_wait_until`, `status_file` or `memory` for
-every type that does not set its own value. CyDo merges the block across the
-layers above, then applies the result under each type. A type's own value
-always wins, even when it comes from a lower layer than the default.
+`task_type_defaults` sets `disk_cleanup`, `allow_wait_until`, `status_file`
+or `memory` for every type that does not set its own value. CyDo merges the
+block across the layers above, then applies the result under each type. A
+type's own value always wins, even when it comes from a lower layer than the
+default. `disk_cleanup` merges field by field.
 
 ```yaml
 task_type_defaults:
-  allow_wait_until: false
+  disk_cleanup: {on_exit: false}
 task_types:
   spike:
-    allow_wait_until: true
+    disk_cleanup: {on_exit: true}
 ```
 
 Null inherits, so cancel a default with an explicit value such as
-`allow_wait_until: true`. Shipped types set few of these fields, but where
-they do, a default does not change them: `verify` keeps `memory: true`.
+`on_exit: true`. Shipped types set few of these fields, but where they do, a
+default does not change them: `verify` keeps `memory: true`.
 
 ### Automatic reload
 
@@ -134,7 +135,8 @@ prompts that name a type your pack disables. Existing tasks keep their
 stored type and session history and can still send messages or resume
 their sessions. Subsequent lookups skip type-specific behavior when the
 definition is missing, including prompt wrapping, the model override on
-session launch, and automatic continuation on yield.
+session launch, and automatic continuation on yield. Disk cleanup checks
+for such tasks use `task_type_defaults`.
 
 In task-type YAML, `agent`, `model_class`, `unsandboxed_command_execution` and
 `status_file` accept Djinja expressions. The

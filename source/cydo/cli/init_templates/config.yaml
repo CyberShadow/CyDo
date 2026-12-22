@@ -1319,20 +1319,6 @@ workspaces: {}
 #   history:
 #     initial_events: 1000
 
-## disk_cleanup_threshold_bytes
-## Purpose: Sets the threshold for a task's disk cleanup request.
-## Type: Positive integer number of bytes.
-## Default: 10485760 (10 MiB).
-## Notes: CyDo checks on eligible exits when the last turn succeeded and
-##   a live batch owner or task dependency is waiting for the result.
-##   Continuations and the missing-output retry take precedence.
-##   CyDo asks at most once per task. The signed sum of task-directory
-##   and task-temp bytes triggers cleanup at or above the threshold.
-##   Any one referenced Nix closure can independently reach the threshold.
-##   A task-owned worktree contributes its byte delta from its fork base.
-##   Request cleanup in the task panel to ask for a review at any size.
-# disk_cleanup_threshold_bytes: 10485760
-
 ## wait_until
 ## Purpose: Caps and defaults for WaitUntil condition-wait checks.
 ## min_interval: Positive duration in whole seconds. Minimum interval between
@@ -1380,7 +1366,6 @@ workspaces: {}
 #     initial_events: 1000
 # auth:
 #   session_lifetime: {days: 7}
-# disk_cleanup_threshold_bytes: 10485760
 # wait_until:
 #   min_interval: {minutes: 1}
 #   default_interval: {minutes: 5}

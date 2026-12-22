@@ -45,6 +45,12 @@ enum OutputType : string
 	worktree = "worktree",
 }
 
+struct DiskCleanupConfig
+{
+	@Optional bool on_exit = true;
+	@Optional long threshold_bytes = 10_485_760;
+}
+
 enum WorktreeMode : string
 {
 	inherit = "inherit",
@@ -189,6 +195,7 @@ struct TaskTypeDef
 	DjinjaTemplate model_class = DjinjaTemplate("large");
 	@Optional bool read_only;
 	@Optional OutputType[] output_type;
+	@Optional DiskCleanupConfig disk_cleanup;
 	@Optional bool allow_native_subagents;
 	@Optional SetInfo!bool allow_wait_until;
 	string unsandboxed_command_execution = defaultUnsandboxedCommandExecutionExpr;
@@ -214,6 +221,7 @@ struct TaskTypeDef
 /// Values every enabled task type inherits unless it sets its own.
 struct TaskTypeDefaults
 {
+	@Optional DiskCleanupConfig disk_cleanup;
 	@Optional SetInfo!bool allow_wait_until;
 	string status_file = defaultStatusFileExpr;
 	@Optional bool memory;
@@ -369,6 +377,7 @@ struct TaskTypeConfig
 	TaskTypeDef[] types;
 	UserEntryPointDef[] entryPoints;
 	SingletonDef[] singletons;
+	TaskTypeDefaults defaults;
 }
 
 /// Look up a task type by name. Returns a pointer into the array, or null.
@@ -827,6 +836,9 @@ package(cydo) TaskTypeConfig parseTaskTypeRoot(Node root, string paths, Platform
 	{
 		auto defaults = result.task_type_defaults;
 		checkTaskTypeDefaults(defaults, root, platform);
+		// Disabled types bind to the field defaults, so they pass.
+		foreach (ref type; result.task_types)
+			checkDiskCleanup(type.disk_cleanup, root["task_types"][type.name], "task_types." ~ type.name);
 		if ("task_type_defaults" in root)
 			result = parseConfigNode!TaskTypesFile(expandTaskTypeDefaults(root, result.task_types), paths);
 		removeDisabled(result, root);
@@ -894,7 +906,7 @@ package(cydo) TaskTypeConfig parseTaskTypeRoot(Node root, string paths, Platform
 			singletons ~= singleton;
 		}
 
-		return TaskTypeConfig(result.task_types, result.user_entry_points, singletons);
+		return TaskTypeConfig(result.task_types, result.user_entry_points, singletons, defaults);
 	}
 	catch (Exception e)
 		throw new ConfigFileException(ConfigErrorKind.invalid, paths, e.msg);
@@ -1010,6 +1022,109 @@ unittest // A non-mapping override cannot replace a mapping.
 		assert(error !is null && error.kind == ConfigErrorKind.invalid, test[0]);
 		assert(error.path == overlay && error.msg.canFind(overlay ~ test[1]), error.msg);
 	}
+}
+
+@("Exit disk cleanup defaults on and can be disabled")
+unittest
+{
+	auto config = composeTaskTypeLayers([TaskTypeLayerSource("base.yaml", q"END
+task_types:
+  absent: {}
+  empty: {disk_cleanup: {}}
+  explicit: {disk_cleanup: {on_exit: true}}
+  disabled: {disk_cleanup: {on_exit: false}}
+END")]);
+	foreach (name; ["absent", "empty", "explicit"])
+		assert(config.types.byName(name).disk_cleanup.on_exit);
+	assert(!config.types.byName("disabled").disk_cleanup.on_exit);
+}
+
+@("Disk cleanup requires a mapping with known, correctly typed fields")
+unittest
+{
+	import std.exception : collectException;
+
+	foreach (value; ["on_exit", "{unknown: true}", "{on_exit: 23}"])
+	{
+		auto error = collectException!ConfigFileException(composeTaskTypeLayers([
+			TaskTypeLayerSource("base.yaml", "task_types: {worker: {disk_cleanup: " ~ value ~ "}}\n"),
+		]));
+		assert(error !is null && error.kind == ConfigErrorKind.invalid, value);
+		assert(error.msg.canFind("disk_cleanup"), error.msg);
+	}
+}
+
+@("Task type layers can override and explicitly reset exit disk cleanup")
+unittest
+{
+	auto base = TaskTypeLayerSource("base.yaml", "task_types: {worker: {disk_cleanup: {on_exit: true}}}\n");
+	auto overlay = TaskTypeLayerSource("overlay.yaml", "task_types: {worker: {disk_cleanup: {on_exit: false}}}\n");
+	auto reset = TaskTypeLayerSource("reset.yaml", "task_types: {worker: {disk_cleanup: {on_exit: true}}}\n");
+	assert(!composeTaskTypeLayers([base, overlay]).types.byName("worker").disk_cleanup.on_exit);
+	assert(composeTaskTypeLayers([base, overlay, reset]).types.byName("worker").disk_cleanup.on_exit);
+}
+
+@("Disk cleanup threshold defaults to 10 MiB and accepts values past 32 bits")
+unittest
+{
+	auto config = composeTaskTypeLayers([TaskTypeLayerSource("base.yaml", q"END
+task_types:
+  absent: {}
+  empty: {disk_cleanup: {}}
+  disabled: {disk_cleanup: {on_exit: false}}
+  wide: {disk_cleanup: {threshold_bytes: 4294967296}}
+END")]);
+	foreach (name; ["absent", "empty", "disabled"])
+		assert(config.types.byName(name).disk_cleanup.threshold_bytes == 10_485_760);
+	assert(config.types.byName("wide").disk_cleanup.threshold_bytes == 4_294_967_296L);
+	assert(config.types.byName("wide").disk_cleanup.on_exit);
+}
+
+@("Disk cleanup threshold rejects values that are not positive 64-bit integers")
+unittest
+{
+	import std.exception : collectException;
+
+	foreach (value; ["0", "-1", "1.5", "true", "\"10\"", "\"9223372036854775808\""])
+	{
+		auto error = collectException!ConfigFileException(composeTaskTypeLayers([
+			TaskTypeLayerSource("base.yaml",
+				"task_types: {worker: {disk_cleanup: {threshold_bytes: " ~ value ~ "}}}\n"),
+		]));
+		assert(error !is null, value);
+		assert(error.msg.canFind("threshold_bytes"), value ~ ": " ~ error.msg);
+	}
+}
+
+// The YAML constructor rejects the integer before the field is known, so this
+// diagnostic locates the value by line and column only.
+@("Disk cleanup threshold rejects an integer that overflows YAML")
+unittest
+{
+	import std.exception : collectException;
+
+	auto error = collectException!ConfigFileException(composeTaskTypeLayers([
+		TaskTypeLayerSource("base.yaml",
+			"task_types: {worker: {disk_cleanup: {threshold_bytes: 9223372036854775808}}}\n"),
+	]));
+	assert(error !is null && error.kind == ConfigErrorKind.syntax);
+	assert(error.msg.canFind("base.yaml:1,"), error.msg);
+}
+
+@("Task type layers override disk cleanup threshold and on_exit independently")
+unittest
+{
+	auto base = TaskTypeLayerSource("base.yaml",
+		"task_types: {worker: {disk_cleanup: {on_exit: false, threshold_bytes: 100}}}\n");
+	auto threshold = TaskTypeLayerSource("threshold.yaml",
+		"task_types: {worker: {disk_cleanup: {threshold_bytes: 200}}}\n");
+	auto onExit = TaskTypeLayerSource("on-exit.yaml",
+		"task_types: {worker: {disk_cleanup: {on_exit: true}}}\n");
+
+	auto cleanup = composeTaskTypeLayers([base, threshold]).types.byName("worker").disk_cleanup;
+	assert(!cleanup.on_exit && cleanup.threshold_bytes == 200);
+	cleanup = composeTaskTypeLayers([base, onExit]).types.byName("worker").disk_cleanup;
+	assert(cleanup.on_exit && cleanup.threshold_bytes == 100);
 }
 
 unittest // A later mapping cannot hide a conflicting scalar in an earlier layer.
@@ -1662,9 +1777,18 @@ private void restoreDisabledNames(E)(E[] entries, Node mapping)
 	}
 }
 
+/// Check values as written, before defaults expand. A bad value comes from a
+/// scalar in `owner`, which keeps its mark when its parent mappings merge.
+private void checkDiskCleanup(const DiskCleanupConfig config, lazy Node owner, string path)
+{
+	enforce(config.threshold_bytes > 0, atYamlNode(owner["disk_cleanup"]["threshold_bytes"],
+		path ~ ".disk_cleanup.threshold_bytes: must be positive"));
+}
+
 /// Report bad defaults at the block, before every type inherits them.
 private void checkTaskTypeDefaults(const TaskTypeDefaults defaults, Node root, Platform platform)
 {
+	checkDiskCleanup(defaults.disk_cleanup, root["task_type_defaults"], "task_type_defaults");
 	if (defaults.allow_wait_until.set && defaults.allow_wait_until.value)
 		requireFeature(Feature.terminal, "task_type_defaults.allow_wait_until (WaitUntil)", platform);
 	try

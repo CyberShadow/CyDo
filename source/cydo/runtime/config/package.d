@@ -492,7 +492,6 @@ struct CydoConfig
 	@Optional UiConfig ui;
 	@Optional AuthConfig auth;
 	@Optional string system_keyword = "SYSTEM";
-	@Optional long disk_cleanup_threshold_bytes = 10_485_760;
 	@Optional WaitUntilConfig wait_until;
 
 	/// Called by configy during parsing.
@@ -505,8 +504,6 @@ struct CydoConfig
 			throw new Exception("unknown log_level: " ~ log_level);
 		if (system_keyword.length == 0)
 			throw new Exception("system_keyword must be nonempty");
-		if (disk_cleanup_threshold_bytes <= 0)
-			throw new Exception("disk_cleanup_threshold_bytes must be positive");
 		wait_until.validate();
 		total_agent_limits.validate("total_agent_limits");
 		if (auth.session_lifetime.set)
@@ -1667,30 +1664,14 @@ version (unittest)
 		assertThrown!Exception(parseYamlConfigString!CydoConfig(yaml, "/dev/null"));
 	}
 
-	// Disk cleanup has a positive, wide threshold and preserves its default.
+	@("The removed global disk cleanup threshold is an unknown key")
 	unittest
 	{
-		assert(parseYamlConfigString!CydoConfig(workspacesYAML, "/dev/null")
-			.disk_cleanup_threshold_bytes == 10_485_760);
-		assert(parseYamlConfigString!CydoConfig(workspacesYAML
-			~ "disk_cleanup_threshold_bytes: 4294967296\n", "/dev/null")
-			.disk_cleanup_threshold_bytes == 4_294_967_296L);
-		foreach (value; ["0", "-1", "\"9223372036854775808\""])
-		{
-			bool rejected;
-			try
-				parseYamlConfigString!CydoConfig(workspacesYAML
-					~ "disk_cleanup_threshold_bytes: " ~ value ~ "\n", "/dev/null");
-			catch (Exception e)
-			{
-				assert(e.toString.canFind("disk_cleanup_threshold_bytes"),
-					value ~ ": " ~ e.toString);
-				rejected = true;
-			}
-			assert(rejected);
-		}
-		assertThrown!Exception(parseYamlConfigString!CydoConfig(workspacesYAML
-			~ "disk_cleanup_threshold_bytes: 9223372036854775808\n", "/dev/null"));
+		import std.exception : collectException;
+
+		auto error = collectException(parseYamlConfigString!CydoConfig(workspacesYAML
+			~ "disk_cleanup_threshold_bytes: 10485760\n", "config.yaml"));
+		assert(error !is null && error.toString.canFind("disk_cleanup_threshold_bytes"));
 	}
 }
 

@@ -111,19 +111,24 @@ task_types: {}
 ## task_type_defaults
 ## Purpose: Sets values for every task type that does not set its own,
 ##   including shipped types, blank, and types added later.
-## Type: Mapping. Accepts allow_wait_until, status_file and memory, described
-##   under "Task type fields".
+## Type: Mapping. Accepts disk_cleanup, allow_wait_until, status_file and
+##   memory, described under "Task type fields".
 ## Default: Empty.
 ## Notes: The blocks from all layers merge first. A value on a type, from any
-##   layer, then takes precedence over the merged defaults. A null value
-##   inherits, so write a value to cancel a default. The shipped verify type
-##   sets memory: true itself.
-## This example turns off WaitUntil for every type that does not set it:
+##   layer, then takes precedence over the merged defaults. disk_cleanup
+##   merges field by field. A null value inherits, so write a value to cancel
+##   a default. The shipped verify type sets memory: true itself.
+##   Tasks whose type no longer exists use the disk_cleanup defaults.
+## This example turns off automatic disk checks on exit and End everywhere:
 # task_type_defaults:
-#   allow_wait_until: false
+#   disk_cleanup:
+#     on_exit: false
 
 ## cydo-init: complete-example begin
 # task_type_defaults:
+#   disk_cleanup:
+#     on_exit: true
+#     threshold_bytes: 10485760
 #   allow_wait_until: false
 #   status_file: "{{ 'yes' if singleton else 'no' }}"
 #   memory: false
@@ -267,6 +272,27 @@ task_types: {}
 # task_types:
 #   report_writer:
 #     output_type: [report]
+
+## disk_cleanup
+## Purpose: Configures automatic disk usage checks for this task type.
+## Type: Mapping.
+##   on_exit: Boolean, defaults to true. Set false to disable automatic
+##     disk checks on eligible exits and End.
+##   threshold_bytes: Positive integer number of bytes, defaults to 10485760
+##     (10 MiB). The signed sum of task-directory and temp bytes triggers
+##     cleanup at or above the threshold. Any one referenced Nix closure can
+##     independently reach it. A task-owned worktree contributes its byte
+##     delta from its fork base.
+## Notes: On exit, CyDo checks when the last turn succeeded and a live batch
+##   owner or task dependency is waiting for the result. Continuations and
+##   the missing-output retry take precedence. CyDo asks at most once per
+##   task on eligible exits and End. The task panel can request cleanup at
+##   any size. Set it once for all types under task_type_defaults.
+# task_types:
+#   builder:
+#     disk_cleanup:
+#       on_exit: false
+#       threshold_bytes: 20971520
 
 ## allow_native_subagents
 ## Purpose: Allows native subagents in Claude and Codex, offers Copilot’s
@@ -633,6 +659,9 @@ task_types: {}
 #       prompt_template: prompts/review.md
 #       description: Review after the coordinator exits and yields.
 #     max_turns: 12
+#     disk_cleanup:
+#       on_exit: true
+#       threshold_bytes: 10485760
 #     agent: "{{ parent_agent_type }}"
 #     allowed_agents: [claude, codex]
 #     memory: true

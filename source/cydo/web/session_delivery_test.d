@@ -143,7 +143,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		FollowUpExitRunner runner;
 		void delegate() wakeFailedChild;
 		auto catalog = gitMetadataTaskCatalog(fixture,
-			"task_types:\n  runner:\n    model_class: large\n"
+			"task_types:\n  runner:\n    model_class: large\n    disk_cleanup: {threshold_bytes: 1}\n"
 			~ (probe.settledWithOnYield
 				? "    on_yield: {task_type: successor, prompt_template: prompts/blank.md}\n" : "")
 			~ "    continuations:\n      next:\n        task_type: successor\n"
@@ -617,7 +617,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			{
 				DiskEvaluation evaluation;
 				if (highDisk)
-					evaluation.usage.totalBytes = config.disk_cleanup_threshold_bytes;
+					evaluation.usage.totalBytes = 1;
 				scan.fulfill(evaluation);
 			}
 		}
