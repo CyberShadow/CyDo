@@ -1,7 +1,7 @@
 import { EventEmitter, once } from "node:events";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { loadavg } from "node:os";
 import { resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -11,7 +11,13 @@ import { WebSocketServer } from "../../web/node_modules/ws/wrapper.mjs";
 
 import config from "./catalog.config.mjs";
 import { makeCatalogFixture } from "./catalog-fixture.mjs";
-import { launchChromium, makeProxy, networkOptions } from "./task-list.mjs";
+import {
+  catalogIngest,
+  catalogWire,
+  launchChromium,
+  makeProxy,
+  networkOptions,
+} from "./task-list.mjs";
 import {
   symbolize,
   validateCatalogTrial,
@@ -67,7 +73,12 @@ async function serve(dist) {
   const upstream = new URL(
     `http://127.0.0.1:${server.httpServer.address().port}`,
   );
-  const proxy = await makeProxy(upstream, undefined, network);
+  const captures = { connections: [], events: new EventEmitter() };
+  const proxy = await makeProxy(
+    upstream,
+    process.env.BENCH_RECONNECT === "1" ? captures : undefined,
+    network,
+  );
   const proxyOrigin = `http://127.0.0.1:${proxy.address().port}`;
   const wss = new WebSocketServer({
     server: server.httpServer,
@@ -107,11 +118,12 @@ async function serve(dist) {
     });
     socket.send(hello);
     socket.send(workspaces);
-    connections.emit("app", socket, Number(query.get("focus")));
+    connections.emit("app", socket, Number(query.get("focus")), query);
   });
   return {
     proxyOrigin,
     connections,
+    captures,
     async close() {
       wss.close();
       proxy.close();
@@ -120,7 +132,9 @@ async function serve(dist) {
   };
 }
 
-const variant = await serve(resolve("web/dist"));
+const variant = await serve(
+  resolve(process.env.BENCH_VARIANT_DIST ?? "web/dist"),
+);
 const baseline = baselineDist ? await serve(resolve(baselineDist)) : undefined;
 const browser = await launchChromium();
 
@@ -278,34 +292,201 @@ async function sample({ proxyOrigin, connections }, profile = false) {
   }
 }
 
-try {
-  const trials = [];
-  const baselineTrials = [];
-  for (let round = 0; round < runs; round++) {
-    if (baseline && round % 2 === 0)
-      baselineTrials.push(await sample(baseline));
-    trials.push(await sample(variant));
-    if (baseline && round % 2 !== 0)
-      baselineTrials.push(await sample(baseline));
+const resumeScenarios = [
+  { name: "empty", updates: 0, removals: 0 },
+  { name: "50 changed", updates: 50, removals: 0 },
+  { name: "50 changed, 500 deleted", updates: 50, removals: 500 },
+  { name: "forced fallback", updates: 0, removals: 0, fallback: true },
+];
+
+async function sampleReconnect({ name, updates, removals, fallback }) {
+  const { connections, captures, proxyOrigin } = variant;
+  captures.connections.length = 0;
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    serviceWorkers: "block",
+  });
+  const errors = [];
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("console", (message) => {
+      if (message.type() === "error") errors.push(message.text().slice(0, 400));
+    });
+    const cdp = await context.newCDPSession(page);
+    await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpu });
+
+    const admitted = () =>
+      once(connections, "app", { signal: AbortSignal.timeout(90_000) });
+    const [[first, focus]] = await Promise.all([
+      admitted(),
+      page.goto(proxyOrigin + route),
+    ]);
+    const list = [...packets(focus)];
+    assert.equal(
+      list.reduce((sum, { count }) => sum + count, 0),
+      60_000,
+    );
+    const send = async (socket, payloads) => {
+      for (const payload of payloads) {
+        socket.send(payload, { binary: true });
+        await setImmediate();
+      }
+    };
+    await send(
+      first,
+      list.map(({ payload }) => payload),
+    );
+    const coldIngest = await catalogIngest(page, "list");
+    const coldCapture = captures.connections.find(
+      ({ kind }) => kind === "main",
+    );
+    const coldFrames = await catalogWire(coldCapture, captures.events);
+
+    await page.evaluate(() => {
+      for (const { name, entryType } of performance.getEntries()) {
+        if (!name.startsWith("cydo:tasks-")) continue;
+        if (entryType === "mark") performance.clearMarks(name);
+        if (entryType === "measure") performance.clearMeasures(name);
+      }
+    });
+    const reconnecting = admitted();
+    coldCapture.close();
+    const [socket, reconnectFocus, query] = await reconnecting;
+    assert.equal(reconnectFocus, focus);
+    assert.equal(query.get("catalog_epoch"), "synthetic");
+    assert.equal(query.get("catalog_rev"), "0");
+
+    if (fallback) {
+      await send(
+        socket,
+        list.map(({ payload }, index) =>
+          index === list.length - 1
+            ? JSON.stringify({
+                ...JSON.parse(payload),
+                catalog_epoch: "replacement",
+              })
+            : payload,
+        ),
+      );
+    } else {
+      const tasks = new Map();
+      for (let tid = 2_000; tid < 2_000 + updates; tid++) {
+        const row = rowsByTid.get(tid);
+        tasks.set(tid, {
+          ...row,
+          title: row.title + " (changed)",
+          child_count: 0,
+        });
+      }
+      if (rowsByTid.has(focus)) {
+        for (
+          let row = rowsByTid.get(focus);
+          row;
+          row = rowsByTid.get(row.parent_tid)
+        )
+          if (!tasks.has(row.tid))
+            tasks.set(row.tid, { ...row, child_count: 0 });
+        for (const row of rowsByTid.values())
+          if (row.parent_tid === focus && !tasks.has(row.tid))
+            tasks.set(row.tid, { ...row, child_count: 0 });
+      }
+      const deleted = Array.from(
+        { length: removals },
+        (_, index) => 35_000 + index,
+      );
+      for (const tid of deleted) tasks.delete(tid);
+      await send(socket, [
+        JSON.stringify({
+          type: "tasks_resume",
+          catalog_epoch: "synthetic",
+          base_rev: 0,
+          catalog_rev: updates + removals,
+          draft_images_seq: 0,
+          tasks: [...tasks.values()],
+          deleted,
+        }),
+      ]);
+    }
+    const ingestMs = await catalogIngest(page, fallback ? "list" : "resume");
+    const disconnectMs = await page.evaluate(
+      () =>
+        performance
+          .getEntriesByName("cydo:catalog-disconnect", "measure")
+          .at(-1)?.duration,
+    );
+    const mainCaptures = captures.connections.filter(
+      ({ kind }) => kind === "main",
+    );
+    assert.equal(mainCaptures.length, 2);
+    const frames = await catalogWire(mainCaptures[1], captures.events);
+    assert.equal(frames.length, fallback ? list.length : 1);
+    assert.equal(
+      frames[0].message.type,
+      fallback ? "tasks_list" : "tasks_resume",
+    );
+    assert(!errors.length, JSON.stringify(errors));
+    const bytes = (frames) =>
+      frames.reduce((sum, { wireBytes }) => sum + wireBytes, 0);
+    return {
+      scenario: name,
+      cold: { ingestMs: coldIngest, wireBytes: bytes(coldFrames) },
+      reconnect: { disconnectMs, ingestMs, wireBytes: bytes(frames) },
+    };
+  } finally {
+    await context.close();
   }
-  const { trial, profileData, packetSizes } = await sample(variant, true);
-  trial.symbols = await symbolize(profileData, variant.proxyOrigin);
-  await writeCatalogRun(
-    output,
-    {
-      browser: browser.version(),
-      route,
-      search: search === "1",
-      network,
-      cpu,
-      ...(baseline && { baselineDist, baselineTrials }),
-      runs,
-      packets: packetSizes,
-      trials,
-      profile: trial,
-    },
-    profileData,
-  );
+}
+
+try {
+  if (process.env.BENCH_RECONNECT === "1") {
+    assert(!baseline, "reconnect pairs each scenario with its cold load");
+    assert(runs > 0, "reconnect benchmark requires a timed round");
+    const trials = [];
+    for (let round = 0; round < runs; round++)
+      for (const scenario of resumeScenarios) {
+        const trial = await sampleReconnect(scenario);
+        trials.push({ round: round + 1, ...trial });
+        process.stdout.write(JSON.stringify(trials.at(-1)) + "\n");
+      }
+    await mkdir(output, { recursive: true });
+    await writeFile(
+      resolve(output, "reconnect.json"),
+      JSON.stringify(
+        { browser: browser.version(), route, network, cpu, runs, trials },
+        null,
+        2,
+      ) + "\n",
+    );
+  } else {
+    const trials = [];
+    const baselineTrials = [];
+    for (let round = 0; round < runs; round++) {
+      if (baseline && round % 2 === 0)
+        baselineTrials.push(await sample(baseline));
+      trials.push(await sample(variant));
+      if (baseline && round % 2 !== 0)
+        baselineTrials.push(await sample(baseline));
+    }
+    const { trial, profileData, packetSizes } = await sample(variant, true);
+    trial.symbols = await symbolize(profileData, variant.proxyOrigin);
+    await writeCatalogRun(
+      output,
+      {
+        browser: browser.version(),
+        route,
+        search: search === "1",
+        network,
+        cpu,
+        ...(baseline && { baselineDist, baselineTrials }),
+        runs,
+        packets: packetSizes,
+        trials,
+        profile: trial,
+      },
+      profileData,
+    );
+  }
 } finally {
   await browser.close();
   await Promise.all([variant.close(), baseline?.close()]);

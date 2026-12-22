@@ -212,3 +212,22 @@ record first list byte, first-row and selected-session paint proxies, summed
 decode/parse/ingest, final completion, per-packet server build and JSON times
 and bytes, and worker wire bytes. For the synthetic fixture record parse and
 ingest medians.
+
+## Reconnect
+
+Use `BENCH_RECONNECT=1` with the synthetic runner to pair a cold 60,000-task
+load with each reconnect scenario. It reports compressed WebSocket bytes
+including frame headers and synchronous browser ingest in milliseconds.
+The scenarios cover an empty delta, 50 changed rows, 50 changed plus 500
+deleted, and an epoch mismatch that forces the full list. Results are in
+`reconnect.json` in the output directory.
+
+```sh
+nix develop -ic env BENCH_RECONNECT=1 BENCH_CPU=1 \
+  node scripts/benchmarks/catalog.mjs tmp/bench/catalog-reconnect 5
+```
+
+With the real-server runner, `BENCH_RECONNECT=1` drops the proxied app socket
+after the cold catalog is loaded. It records the next catalog's wire bytes
+and ingest time, and matches the reply against the server's
+`task-list-resume` log line.

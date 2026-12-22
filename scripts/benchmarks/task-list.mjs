@@ -142,6 +142,7 @@ export async function makeProxy(
     captures?.connections.push({
       kind,
       focus: url.searchParams.get("focus"),
+      close: () => browser.destroy(),
       chunks,
       offeredExtensions: request.headers["sec-websocket-extensions"] ?? "",
     });
@@ -190,7 +191,7 @@ function syncFlush(stream) {
 async function unpack({ chunks, kind }, estimateDeflate, events, signal) {
   const attention = kind === "notifications";
   const label = attention ? "notification worker" : "application";
-  const terminal = attention ? "attention_snapshot" : "final tasks_list packet";
+  const terminal = attention ? "attention_snapshot" : "catalog completion";
   async function waitForProgress() {
     try {
       await once(events, "progress", { signal });
@@ -297,7 +298,8 @@ async function unpack({ chunks, kind }, estimateDeflate, events, signal) {
           if (
             attention
               ? message.type === "attention_snapshot"
-              : message.type === "tasks_list" && message.complete === true
+              : message.type === "tasks_resume" ||
+                (message.type === "tasks_list" && message.complete === true)
           )
             complete = true;
           messages.push({
@@ -322,6 +324,35 @@ async function unpack({ chunks, kind }, estimateDeflate, events, signal) {
     estimator?.destroy();
   }
   return { extensions, messages };
+}
+
+export async function catalogWire(capture, events) {
+  const { messages } = await unpack(
+    capture,
+    false,
+    events,
+    AbortSignal.timeout(90_000),
+  );
+  return messages.filter(
+    ({ message }) =>
+      message.type === "tasks_list" || message.type === "tasks_resume",
+  );
+}
+
+export async function catalogIngest(page, kind) {
+  const name = `cydo:tasks-${kind}`;
+  await page.waitForFunction(
+    (name) => performance.getEntriesByName(name + ":complete", "mark").length,
+    name,
+    { timeout: 90_000 },
+  );
+  return page.evaluate(
+    (name) =>
+      performance
+        .getEntriesByName(name + ":ingest", "measure")
+        .reduce((ms, { duration }) => ms + duration, 0),
+    name,
+  );
 }
 
 const phases = ["decode", "parse", "ingest"];
@@ -672,6 +703,7 @@ async function main() {
   assert(Number.isSafeInteger(Number(iterations)) && Number(iterations) > 0);
   const { BENCH_SERVER_LOG: serverLog } = process.env;
   assert(serverLog, "Set BENCH_SERVER_LOG to the isolated server log path");
+  const reconnect = process.env.BENCH_RECONNECT === "1";
   const sessionSelector =
     process.env.BENCH_SESSION_SELECTOR ??
     ".session-body:not(:has(.session-loading))";
@@ -831,7 +863,6 @@ async function main() {
         2,
         "Unexpected WebSocket reconnect",
       );
-      await context.close();
       const { size: logEnd } = await log.stat();
       const logBytes = Buffer.alloc(logEnd - logStart);
       const { bytesRead } = await log.read(
@@ -910,11 +941,60 @@ async function main() {
         );
       }
       validateHeap(heap);
+      let resume;
+      if (reconnect) {
+        const { size: resumeLogStart } = await log.stat();
+        main.close();
+        const ingestMs = await catalogIngest(page, "resume");
+        const reconnected = captures.connections.filter(
+          ({ kind }) => kind === "main",
+        );
+        assert.equal(
+          reconnected.length,
+          2,
+          "expected exactly one application reconnect",
+        );
+        const [frame, extra] = await catalogWire(
+          reconnected[1],
+          captures.events,
+        );
+        assert.equal(frame?.message.type, "tasks_resume");
+        assert.equal(extra, undefined);
+        const resumeLog = Buffer.alloc(
+          (await log.stat()).size - resumeLogStart,
+        );
+        await log.read(resumeLog, 0, resumeLog.length, resumeLogStart);
+        const match =
+          /task-list-resume base=(\d+) rev=(\d+) rows=(\d+) deleted=(\d+) build_us=(\d+) json_us=(\d+) bytes=(\d+)/.exec(
+            resumeLog.toString(),
+          );
+        assert(match, "missing task-list-resume server log");
+        const [, base, revision, rows, deleted, buildUs, jsonUs, bytes] =
+          match.map(Number);
+        assert.equal(base, frame.message.base_rev);
+        assert.equal(revision, frame.message.catalog_rev);
+        assert.equal(rows, frame.message.tasks.length);
+        assert.equal(deleted, frame.message.deleted.length);
+        assert.equal(bytes, frame.rawBytes);
+        resume = {
+          base,
+          revision,
+          rows,
+          deleted,
+          buildUs,
+          jsonUs,
+          bytes,
+          wireBytes: frame.wireBytes,
+          ingestMs,
+        };
+      }
+      await context.close();
       const trace = summarizeTrace(events, processedMs);
       lines.push(
         JSON.stringify({
           serverPackets,
           serverHistory,
+          ...(resume && { resume }),
           run,
           browser: browser.version(),
           ...browserMetrics,
