@@ -81,6 +81,66 @@ version (linux)
 		errnoEnforce(sigaction(SIGPIPE, &sa, null) == 0, "sigaction(SIGPIPE)");
 	}
 
+	debug (AE_DEBUG_DATA_GUARD)
+	{
+		import core.sys.posix.signal : SA_ONSTACK, SA_RESETHAND, SA_SIGINFO,
+			SIGBUS, SIGSEGV, sigaltstack, siginfo_t, stack_t;
+
+		private extern(C) nothrow @nogc
+		{
+			int backtrace(void** frames, int capacity);
+			void backtrace_symbols_fd(void** frames, int count, int fd);
+		}
+
+		align(16) private ubyte[64 * 1024] guardSignalStack;
+
+		// Druntime runs thread-local constructors on the main thread and
+		// core.thread workers. sigaltstack applies to the calling thread only.
+		static this()
+		{
+			stack_t stack;
+			stack.ss_sp = guardSignalStack.ptr;
+			stack.ss_size = guardSignalStack.length;
+			errnoEnforce(sigaltstack(&stack, null) == 0, "sigaltstack");
+		}
+
+		void initializeDataGuardSignals()
+		{
+			// Load the unwinder before entering any signal handler.
+			void*[1] frame;
+			backtrace(frame.ptr, cast(int) frame.length);
+
+			sigaction_t action;
+			action.sa_sigaction = &dataGuardFault;
+			action.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
+			sigemptyset(&action.sa_mask);
+			errnoEnforce(sigaction(SIGSEGV, &action, null) == 0, "sigaction(SIGSEGV)");
+			errnoEnforce(sigaction(SIGBUS, &action, null) == 0, "sigaction(SIGBUS)");
+		}
+
+		private extern(C) void dataGuardFault(int signal, siginfo_t* info, void*) nothrow @nogc
+		{
+			import core.sys.posix.unistd : write;
+
+			const name = signal == SIGSEGV ? "SIGSEGV at 0x" : "SIGBUS at 0x";
+			write(2, name.ptr, name.length);
+			char[size_t.sizeof * 2 + 1] address;
+			auto value = cast(size_t) info.si_addr;
+			foreach_reverse (i; 0 .. address.length - 1)
+			{
+				address.ptr[i] = "0123456789abcdef".ptr[value & 15];
+				value >>= 4;
+			}
+			address[$ - 1] = '\n';
+			write(2, address.ptr, address.length);
+
+			// The preloaded unwinder can still take locks. Accept that risk for test diagnostics.
+			void*[48] frames;
+			backtrace_symbols_fd(frames.ptr, backtrace(frames.ptr, cast(int) frames.length), 2);
+			// The faulting instruction runs again with the default disposition.
+		}
+	}
+
 	unittest
 	{
 		import core.stdc.errno : EPIPE, errno;

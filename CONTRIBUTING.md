@@ -234,7 +234,11 @@ Key ae modules used: `ae.net.http.*`, `ae.net.asockets`, `ae.sys.process`, `ae.s
 Import ae JSON parsing only through `cydo.foundation.json`. Its `jsonParse`
 returns owned decoded strings and lets `JSONFragment` and `JSONExtras`
 borrow from the parse input. Use `OwnedJSONFragment` or `OwnedJSONExtras`
-for JSON that outlives that input. Reparse owned fragments with
+for JSON that outlives that input. Parsed `JSONFragment` and
+`const(char)[]` can borrow from the input buffer. Before handing parsed data
+to a continuation, promise, stored closure, or class field, project it to
+owned values such as `OwnedJSONFragment` via `ownJson` or `string`.
+Unit tests and the e2e backend run with `AE_DEBUG_DATA_GUARD`. Reparse owned fragments with
 `jsonParse!T(fragment.json)` so decoded strings have independent storage.
 Use unrenamed selective imports for `ae.utils.jsonrpc`, `ae.net.jsonrpc`
 and its submodules, and `ae.net.http.responseex`. Use the wrapper to parse

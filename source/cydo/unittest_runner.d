@@ -15,6 +15,11 @@ private extern (C) void _d_print_throwable(Throwable throwable);
 
 shared static this()
 {
+	version (linux) debug (AE_DEBUG_DATA_GUARD)
+	{
+		import cydo.foundation.platform.signals : initializeDataGuardSignals;
+		initializeDataGuardSignals();
+	}
 	Runtime.extendedModuleUnitTester = &runUnitTests;
 }
 

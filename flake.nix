@@ -913,8 +913,8 @@
             defs = ./defs;
           };
 
-          backendDebug = buildLayeredBackend pkgs "backendDebug" (backendCommon // nativeDubCache pkgs "debug" // {
-            dubBuildType = "debug";
+          backendDebug = buildLayeredBackend pkgs "backendDebug" (backendCommon // nativeDubCache pkgs "guarded-debug" // {
+            dubBuildType = "guarded-debug";
             postPatch = lineTablesPostPatch;
           }) {};
 

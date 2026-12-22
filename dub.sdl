@@ -17,6 +17,19 @@ buildType "release-checked" {
 	buildOptions "optimize" "inline" "debugInfo"
 }
 
+// Use the same debug identifier for ae and each CyDo package.
+buildType "unittest" {
+	buildOptions "unittests" "debugMode" "debugInfo"
+	dflags "-d-debug=AE_DEBUG_DATA_GUARD" platform="ldc"
+	lflags "--export-dynamic" platform="linux-ldc"
+}
+
+buildType "guarded-debug" {
+	buildOptions "debugMode" "debugInfo"
+	dflags "-d-debug=AE_DEBUG_DATA_GUARD" platform="ldc"
+	lflags "--export-dynamic" platform="linux-ldc"
+}
+
 dependency "ae" version="~>0.0.4190"
 dependency "ae:sqlite" version="~>0.0.4190"
 dependency "ae:zlib" version="~>0.0.4190"
