@@ -116,8 +116,12 @@ those details when a later catalog row arrives on the same connection.
 Raw WebSocket clients send messages with `seal_draft`.
 
 The notification worker connects to `/_/ws?feed=attention` with the same session
-authentication and receives an `attention_snapshot` followed by `task_attention`
-updates. Sending application data on this feed closes the connection.
+authentication and receives an `attention_snapshot` with the protocol fingerprint
+and the tasks that need attention. Entries contain the task ID, title, notification
+body, and route project (workspace and name, or null when the configured workspace
+no longer covers the project). Subsequent `task_attention` updates include those
+fields and the attention flag. Sending application data on this feed closes the
+connection.
 
 ## Protocol sources
 

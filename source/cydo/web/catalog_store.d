@@ -3,7 +3,7 @@ module cydo.web.catalog_store;
 import std.algorithm : reverse;
 import std.typecons : Nullable;
 
-import cydo.protocol : ImportUnavailableReason, TaskCatalogRow, TaskDetails;
+import cydo.protocol : AttentionProject, ImportUnavailableReason, TaskCatalogRow, TaskDetails;
 
 debug enum catalogPublicationChecking = true;
 else version (unittest) enum catalogPublicationChecking = true;
@@ -21,11 +21,12 @@ struct TaskLaunchAvailability
 	}
 }
 
-struct AttentionTriple
+struct AttentionState
 {
 	bool needed;
 	string title;
 	string body;
+	Nullable!AttentionProject project;
 }
 
 final class CatalogStore
@@ -34,7 +35,7 @@ final class CatalogStore
 	{
 		TaskCatalogRow row;
 		TaskLaunchAvailability availability;
-		AttentionTriple attention;
+		AttentionState attention;
 		long lastRev;
 	}
 
@@ -121,7 +122,7 @@ final class CatalogStore
 		return entry.lastRev;
 	}
 
-	void setAttention(int tid, AttentionTriple attention)
+	void setAttention(int tid, AttentionState attention)
 	{
 		auto entry = tid in entries;
 		assert(entry !is null);

@@ -1265,6 +1265,7 @@ unittest // Draft model overrides persist in order without a live session.
 	size_t taskLookups, sessionLookups, validationCalls;
 	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: "override-write");
 	auto taskList = new TaskList(TaskListHost(
+		configuredWorkspaces: () => state.config.workspaces,
 		getTask: id => id in tasks,
 		forEachTask: (scope void delegate(ref TaskData) visit) {
 			foreach (ref td; tasks)

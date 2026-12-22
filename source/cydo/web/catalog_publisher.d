@@ -11,9 +11,10 @@ import ae.sys.data : Data;
 import cydo.foundation.json : toJson;
 
 import cydo.domain.tasks.model : CatalogObserver, TaskData;
-import cydo.protocol : TaskAttentionMessage, TaskCatalogRow, TaskCatalogUpdatedMessage,
+import cydo.protocol : AttentionEntry, AttentionProject, AttentionSnapshotMessage, TaskAttentionMessage, TaskCatalogRow, TaskCatalogUpdatedMessage,
 	TaskDeletedMessage, TaskDetails, TaskStatus, TaskUpdatedMessage;
-import cydo.web.catalog_store : AttentionTriple, CatalogStore, TaskLaunchAvailability, catalogPublicationChecking;
+import cydo.protocol.fingerprint : serverProtocolFingerprint;
+import cydo.web.catalog_store : AttentionState, CatalogStore, TaskLaunchAvailability, catalogPublicationChecking;
 import cydo.web.client_hub : ClientHub;
 
 alias CatalogAvailability = TaskLaunchAvailability delegate(ref const TaskData);
@@ -24,6 +25,7 @@ struct CatalogPublisherHost
 	TaskCatalogRow delegate(ref TaskData, const TaskLaunchAvailability) row;
 	CatalogAvailability delegate(size_t importOffers) batchAvailability;
 	int[] delegate(int owner) dependents;
+	Nullable!AttentionProject delegate(ref const TaskData) projectName;
 	size_t delegate(int) childCountOf;
 	size_t[int] delegate() allChildCounts;
 	TaskDetails delegate(ref TaskData, TaskLaunchAvailability) details;
@@ -78,12 +80,12 @@ final class CatalogPublisher : CatalogObserver
 			availability, attentionFor(task));
 	}
 
-	private static AttentionTriple attentionFor(ref const TaskData task)
+	private AttentionState attentionFor(ref const TaskData task)
 	{
 		// The notification feed ignores titles and bodies when attention is clear.
 		return task.needsAttention
-			? AttentionTriple(true, task.title, task.notificationBody)
-			: AttentionTriple.init;
+			? AttentionState(true, task.title, task.notificationBody, host.projectName(task))
+			: AttentionState.init;
 	}
 
 	@property bool isBuilding() const { return flushing; }
@@ -260,8 +262,11 @@ final class CatalogPublisher : CatalogObserver
 			if (change.attentionChanged)
 			{
 				auto attention = change.entry.attention;
+				auto entry = attentionEntry(tid, attention);
+				if (!attention.needed)
+					entry.project = host.projectName(*host.getTask(tid));
 				host.hub.publishAttention(Data(toJson(TaskAttentionMessage("task_attention",
-					tid, attention.needed, attention.title, attention.body)).representation));
+					tid, attention.needed, entry.title, entry.notificationBody, entry.project)).representation));
 			}
 		}
 	}
@@ -311,16 +316,25 @@ final class CatalogPublisher : CatalogObserver
 		return !store.storedDetails(tid).isNull;
 	}
 
-	int[] attentionTids()
+	private static AttentionEntry attentionEntry(int tid, const AttentionState attention)
 	{
-		flush();
-		int[] tids;
-		foreach (tid; store.tids)
-			if ((tid in store).attention.needed)
-				tids ~= tid;
-		return tids;
+		// D's JSON serializer emits null for a null string slice.
+		return AttentionEntry(tid, attention.title.length ? attention.title : "",
+			attention.body.length ? attention.body : "", attention.project);
 	}
 
+	AttentionSnapshotMessage attentionSnapshot()
+	{
+		flush();
+		AttentionEntry[] entries;
+		foreach (tid; store.tids)
+		{
+			const attention = (tid in store).attention;
+			if (attention.needed)
+				entries ~= attentionEntry(tid, attention);
+		}
+		return AttentionSnapshotMessage("attention_snapshot", serverProtocolFingerprint(), entries);
+	}
 
 	static if (catalogPublicationChecking)
 	{
@@ -329,12 +343,13 @@ final class CatalogPublisher : CatalogObserver
 			const alreadyFlushing = flushing;
 			flushing = true;
 			scope (exit) flushing = alreadyFlushing;
-			CatalogPublicationChecking.verify(host, store, checkedDetails);
+			CatalogPublicationChecking.verify(host, store, checkedDetails, &attentionFor);
 		}
 
 		private struct CatalogPublicationChecking
 		{
-			static void verify(ref CatalogPublisherHost host, CatalogStore store, bool[int] checkedDetails)
+			static void verify(ref CatalogPublisherHost host, CatalogStore store, bool[int] checkedDetails,
+				AttentionState delegate(ref const TaskData) attentionFor)
 			{
 				auto ids = host.visibleTids();
 				assert(ids.length == store.tids.length, "Unpublished catalog change: task count");

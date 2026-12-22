@@ -245,6 +245,7 @@ class App
 			syncConfigEditor: () => syncConfigEditor(config, notices),
 		));
 		taskList = new TaskList(TaskListHost(
+			configuredWorkspaces: () => config.workspaces,
 			getTask: tid => tid in tasks,
 			forEachTask: &forEachTask,
 			sessionForTask: (tid, liveModel) => taskSessionRunner.snapshotSession(tid, liveModel),
@@ -2482,14 +2483,12 @@ class App
 
 	private ConfiguredNativeHistoryContext[] snapshotNativeHistoryContexts()
 	{
-		import std.algorithm : sort, uniq;
+		import std.algorithm : map, sort, uniq;
 		import std.array : array;
 
 		auto agentNames = config.agents.byKey.array;
 		agentNames.sort();
-		string[] workspaceNames;
-		foreach (ref workspace; config.workspaces)
-			workspaceNames ~= workspace.name;
+		auto workspaceNames = config.workspaces.map!(workspace => workspace.name.idup).array;
 		workspaceNames.sort();
 		ConfiguredNativeHistoryContext[] contexts;
 		foreach (agentName; agentNames)

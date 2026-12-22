@@ -90,7 +90,13 @@ async function serve(dist) {
     socket.on("error", (error) => console.error(error));
     const query = new URL(request.url, upstream).searchParams;
     if (query.get("feed") === "attention") {
-      socket.send(JSON.stringify({ type: "attention_snapshot", tids: [] }));
+      socket.send(
+        JSON.stringify({
+          type: "attention_snapshot",
+          protocol_fingerprint: fingerprint,
+          tasks: [],
+        }),
+      );
       return;
     }
     socket.on("message", (payload) => {

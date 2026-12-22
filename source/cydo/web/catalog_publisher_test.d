@@ -16,8 +16,9 @@ import cydo.domain.tasks.model : TaskData, TaskTable;
 import cydo.foundation.client : Client, TestClient;
 import cydo.foundation.observed : Observed;
 import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
-import cydo.protocol : ImportUnavailableReason, TaskResourceKind, AttentionSnapshotMessage, TaskAttentionMessage, TaskCatalogUpdatedMessage,
+import cydo.protocol : AttentionEntry, AttentionProject, ImportUnavailableReason, TaskResourceKind, AttentionSnapshotMessage, TaskAttentionMessage, TaskCatalogUpdatedMessage,
 	TaskDeletedMessage, TasksListMessage, TaskStatus, TaskUpdatedMessage;
+import cydo.protocol.fingerprint : serverProtocolFingerprint;
 import cydo.web.catalog_publisher : CatalogPublisher, CatalogPublisherHost;
 import cydo.web.catalog_store : TaskLaunchAvailability;
 import cydo.web.client_hub : ClientHub;
@@ -65,6 +66,7 @@ private final class Fixture
 				task.status == TaskStatus.importable ? offer : TaskLaunchAvailability.init,
 			dependents: (int tid) => resourceChild && tid == 1 ? [2] : null,
 			prepareTask: (int tid) { preparedTids ~= tid; },
+			projectName: (ref const TaskData task) => Nullable!AttentionProject(AttentionProject(task.workspace, "project")),
 			childCountOf: (int tid) => importable && tid == 1 ? size_t(1) : size_t(0),
 			allChildCounts: () {
 				size_t[int] counts;
@@ -166,7 +168,8 @@ unittest
 	f.tasks[1].needsAttention = true;
 	assert(f.socket.sent.length == 0 && f.attention.sent.length == 0);
 	// Use a prebuilt payload so the hub send is the only publication barrier.
-	auto payload = toJson(AttentionSnapshotMessage("attention_snapshot", [1]));
+	auto payload = toJson(AttentionSnapshotMessage("attention_snapshot", serverProtocolFingerprint(),
+		[AttentionEntry(1, "", "", Nullable!AttentionProject(AttentionProject("local", "project")))]));
 	f.hub.sendAttentionTo(f.attention, Data(payload.representation));
 
 	assert(f.socket.sent.length == 1 && f.attention.sent.length == 2);

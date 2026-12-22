@@ -38,7 +38,7 @@ export function makeWorkerCode(origin: string) {
   const snapshot =
     "attention_snapshot" satisfies AttentionSnapshotMessage["type"];
   const update = "task_attention" satisfies TaskAttentionMessage["type"];
-  const tids = "tids" satisfies keyof AttentionSnapshotMessage;
+  const tasks = "tasks" satisfies keyof AttentionSnapshotMessage;
   const tid = "tid" satisfies keyof TaskAttentionMessage;
   const needsAttention = "needsAttention" satisfies keyof TaskAttentionMessage;
   const title = "title" satisfies keyof TaskAttentionMessage;
@@ -104,7 +104,7 @@ function connect() {
       var text = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
       var raw = JSON.parse(text);
       if (raw.type === "${snapshot}") {
-        attention = new Set(raw.${tids});
+        attention = new Set(raw.${tasks}.map(function(task) { return task.tid; }));
         initialized = true;
         probeDelay = PROBE_INITIAL_MS;
       } else if (raw.type === "${update}" && initialized) {

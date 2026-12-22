@@ -464,7 +464,14 @@ function validateServerPackets(runLog, buckets) {
   return serverPackets;
 }
 
-function summarizeWire(capture, origin, estimateDeflate, kind, focus) {
+function summarizeWire(
+  capture,
+  origin,
+  estimateDeflate,
+  kind,
+  focus,
+  attentionTids,
+) {
   const historyEnds = [];
   const types = Object.create(null);
   const buckets = [];
@@ -547,8 +554,18 @@ function summarizeWire(capture, origin, estimateDeflate, kind, focus) {
     const [snapshot, ...updates] = capture.messages;
     assert.equal(snapshot.message.type, "attention_snapshot");
     assert(
-      Array.isArray(snapshot.message.tids),
-      "missing attention snapshot tids",
+      Array.isArray(snapshot.message.tasks),
+      "missing attention snapshot tasks",
+    );
+    const { tasks } = snapshot.message;
+    assert(
+      tasks.every(({ tid }) => attentionTids.has(tid)),
+      "attention snapshot contains a task outside the catalog's attention set",
+    );
+    const budget = 256 + 1024 * tasks.length;
+    assert(
+      snapshot.wireBytes <= budget,
+      `attention snapshot exceeds wire budget: ${snapshot.wireBytes} > ${budget} bytes`,
     );
     for (const { message } of updates) {
       assert.equal(
@@ -563,7 +580,7 @@ function summarizeWire(capture, origin, estimateDeflate, kind, focus) {
       );
     }
     attentionSnapshot = {
-      tids: snapshot.message.tids.length,
+      tasks: tasks.length,
       rawBytes: snapshot.rawBytes,
       wireBytes: snapshot.wireBytes,
     };
@@ -840,23 +857,38 @@ async function main() {
       const notifications = captures.connections.find(
         ({ kind }) => kind === "notifications",
       );
-      const wireByConnection = Object.fromEntries(
-        await Promise.all(
-          [main, notifications].map(async (capture) => [
-            capture.kind,
-            {
-              offeredExtensions: capture.offeredExtensions,
-              focus: capture.focus,
-              ...summarizeWire(
-                await unpack(capture, run === 1, captures.events, signal),
-                browserMetrics.origin,
-                run === 1,
-                capture.kind,
-                capture.focus,
-              ),
-            },
-          ]),
+      const [mainWire, notificationWire] = await Promise.all(
+        [main, notifications].map((capture) =>
+          unpack(capture, run === 1, captures.events, signal),
         ),
+      );
+      const attentionTids = new Set(
+        mainWire.messages
+          .filter(({ message }) => message.type === "tasks_list")
+          .flatMap(({ message }) =>
+            message.tasks.filter(({ needsAttention }) => needsAttention),
+          )
+          .map(({ tid }) => tid),
+      );
+      const wireByConnection = Object.fromEntries(
+        [
+          [main, mainWire],
+          [notifications, notificationWire],
+        ].map(([capture, wire]) => [
+          capture.kind,
+          {
+            offeredExtensions: capture.offeredExtensions,
+            focus: capture.focus,
+            ...summarizeWire(
+              wire,
+              browserMetrics.origin,
+              run === 1,
+              capture.kind,
+              capture.focus,
+              attentionTids,
+            ),
+          },
+        ]),
       );
       assert.equal(
         captures.connections.length,

@@ -7,6 +7,7 @@ import core.sys.posix.signal : siginfo_t;
 import core.sys.posix.sys.wait : waitid, idtype_t, WEXITED, WNOWAIT;
 import std.algorithm : sort;
 import std.exception : errnoEnforce;
+import std.typecons : Nullable;
 
 import ae.net.asockets : socketManager;
 import cydo.foundation.json : jsonParse;
@@ -15,7 +16,7 @@ import cydo.agent.process : AgentProcess;
 import cydo.domain.tasks.model : TaskData, TaskTable;
 import cydo.foundation.client : TestClient;
 import cydo.foundation.testing : HangGuard;
-import cydo.protocol : TaskDetails, TaskCatalogUpdatedMessage;
+import cydo.protocol : AttentionProject, TaskDetails, TaskCatalogUpdatedMessage;
 import cydo.web.catalog_publisher : CatalogPublisher, CatalogPublisherHost;
 import cydo.web.catalog_store : TaskLaunchAvailability;
 import cydo.web.client_hub : ClientHub;
@@ -41,6 +42,7 @@ unittest
 	hub.add(socket);
 	auto publisher = new CatalogPublisher(CatalogPublisherHost(
 		getTask: (int tid) => tid in tasks,
+		projectName: (ref const TaskData task) => Nullable!AttentionProject.init,
 		row: (ref TaskData task, const TaskLaunchAvailability availability) =>
 			buildCatalogRow(task, 0, true, task.projectPath, availability.browseOnly,
 				canKill: children[task.tid - 1].canKill),

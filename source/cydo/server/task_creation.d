@@ -560,6 +560,7 @@ version (unittest) private void testBrowserProjectAdmission(bool failAdmission)
 		failFast: e => assert(false, e.msg),
 		runtimeState: state,
 		taskList: new TaskList(TaskListHost(
+			configuredWorkspaces: () => state.config.workspaces,
 			getTask: tid => tid in tasks,
 			capabilities: (ref TaskData, Agent*, Agent*) => TaskCapabilities.init,
 		)),

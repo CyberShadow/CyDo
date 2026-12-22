@@ -3597,7 +3597,10 @@ unittest
 @("Attention WebSocket sends only its snapshot and task attention updates")
 unittest
 {
-	import cydo.protocol : AttentionSnapshotMessage, TaskAttentionMessage;
+	import std.algorithm : canFind;
+	import std.path : baseName;
+	import cydo.protocol : AttentionEntry, AttentionProject, AttentionSnapshotMessage, TaskAttentionMessage;
+	import cydo.protocol.fingerprint : serverProtocolFingerprint;
 	import cydo.protocol : TaskHistoryEndMessage, TitleUpdateMessage;
 	import cydo.web.transport : WebSocketFeed;
 
@@ -3606,6 +3609,7 @@ unittest
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
+	app.tasks[tid].notificationBody = "Initial body";
 	app.tasks[tid].needsAttention = true;
 	app.tasks[tid + 1] = TaskData(tid + 1, "local", projectScratch.path);
 	app.tasks[tid + 2] = TaskData(tid + 2, "local", projectScratch.path);
@@ -3623,7 +3627,14 @@ unittest
 	assert(peer.sent.length == 1);
 	auto snapshot = jsonParse!AttentionSnapshotMessage(peer.sent[0]);
 	assert(snapshot.type == "attention_snapshot");
-	assert(snapshot.tids.dup.sort().release == [tid, tid + 2]);
+	assert(snapshot.protocol_fingerprint == serverProtocolFingerprint());
+	auto route = Nullable!AttentionProject(AttentionProject("local", "project"));
+	auto rootRoute = Nullable!AttentionProject(AttentionProject("local", baseName(projectScratch.path)));
+	sort!((a, b) => a.tid < b.tid)(snapshot.tasks);
+	assert(snapshot.tasks == [
+		AttentionEntry(tid, "existing title", "Initial body", route),
+		AttentionEntry(tid + 2, "", "", rootRoute),
+	]);
 
 	auto normalFrameCount = fixture.socket.sent.length;
 	app.clientHub.broadcastTitleUpdate(tid, "Updated title");
@@ -3641,16 +3652,87 @@ unittest
 	auto update = jsonParse!TaskAttentionMessage(peer.sent[1]);
 	assert(update.type == "task_attention" && update.tid == tid && update.needsAttention);
 	assert(update.title == "Updated title" && update.notificationBody == "Ready for review");
+	assert(update.project == route);
 
 	app.tasks[tid].needsAttention = false;
 	drainNextTicks();
 	assert(peer.sent.length == 3);
 	auto cleared = jsonParse!TaskAttentionMessage(peer.sent[2]);
 	assert(cleared.type == "task_attention" && cleared.tid == tid && !cleared.needsAttention);
+	assert(cleared.project == route);
+	assert(peer.sent[2].canFind(`"title":""`));
+	assert(peer.sent[2].canFind(`"notificationBody":""`));
 
 	peer.disconnect("test complete", DisconnectType.requested);
 	drainNextTicks();
 	assert(peer.sent.length == 3);
+}
+
+@("Attention WebSocket publishes empty strings for restored attention text")
+unittest
+{
+	import std.algorithm : canFind;
+	import cydo.protocol : AttentionSnapshotMessage;
+	import cydo.web.transport : WebSocketFeed;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(buildPath(scratch.path, "cydo.db"), scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = app.persistence.createTask("local", scratch.path, "test", "start");
+	app.persistence.setNeedsAttention(tid, true);
+	app.loadPersistedTasks();
+
+	auto peer = new TestWebSocket;
+	scope (exit) peer.disconnectIfConnected("test complete", DisconnectType.requested);
+	peer.client = app.clientHub.register(peer);
+	peer.handleDisconnect = (string reason, DisconnectType type) {
+		app.onWebSocketDisconnected(peer.client, reason, type);
+		app.clientHub.unregister(peer.client);
+	};
+	app.onWebSocketAccepted(peer.client, "frontend-test", WebSocketFeed.attention);
+
+	assert(peer.sent.length == 1);
+	auto snapshot = jsonParse!AttentionSnapshotMessage(peer.sent[0]);
+	assert(snapshot.tasks.length == 1 && snapshot.tasks[0].tid == tid);
+	assert(peer.sent[0].canFind(`"title":""`));
+	assert(peer.sent[0].canFind(`"notificationBody":""`));
+}
+
+@("Attention WebSocket carries null projects for tasks outside their configured workspace")
+unittest
+{
+	import cydo.protocol : AttentionSnapshotMessage, TaskAttentionMessage;
+	import cydo.web.transport : WebSocketFeed;
+
+	auto projectScratch = TestDir("a");
+	foreach (workspace; ["local", "removed"])
+	{
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid + 1;
+		app.runtimeState.testConfig.workspaces[0].root = buildPath(projectScratch.path, "new-root");
+		app.tasks[tid] = TaskData(tid, workspace, projectScratch.path);
+		app.tasks[tid].needsAttention = true;
+
+		auto peer = new TestWebSocket;
+		scope (exit) peer.disconnectIfConnected("test complete", DisconnectType.requested);
+		peer.client = app.clientHub.register(peer);
+		peer.handleDisconnect = (string reason, DisconnectType type) {
+			app.onWebSocketDisconnected(peer.client, reason, type);
+			app.clientHub.unregister(peer.client);
+		};
+		app.onWebSocketAccepted(peer.client, "frontend-test", WebSocketFeed.attention);
+		auto snapshot = jsonParse!AttentionSnapshotMessage(peer.sent[0]);
+		assert(snapshot.tasks.length == 1 && snapshot.tasks[0].tid == tid);
+		assert(snapshot.tasks[0].project.isNull);
+
+		app.tasks[tid].notificationBody = "Ready";
+		app.taskList.publisher.flush();
+		auto update = jsonParse!TaskAttentionMessage(peer.sent[1]);
+		assert(update.tid == tid && update.needsAttention && update.project.isNull);
+	}
 }
 
 @("Omitting set_draft content clears the composer")

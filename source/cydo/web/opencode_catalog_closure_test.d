@@ -14,7 +14,7 @@ import cydo.agent.session : AgentSession, InputState;
 import cydo.domain.tasks.model : TaskData, TaskTable;
 import cydo.foundation.client : TestClient;
 import cydo.foundation.json : JSONPartial, jsonParse;
-import cydo.protocol : TaskCatalogRow, TaskCatalogUpdatedMessage, TaskInputState,
+import cydo.protocol : AttentionProject, TaskCatalogRow, TaskCatalogUpdatedMessage, TaskInputState,
 	TaskResourceKind, TaskStatus, TaskUpdatedMessage;
 import cydo.web.catalog_publisher : CatalogPublisher, CatalogPublisherHost;
 import cydo.web.catalog_store : TaskLaunchAvailability;
@@ -46,6 +46,7 @@ private void assertClosurePublication(OpencodeFixtureClosure closure)
 
 	auto publisher = new CatalogPublisher(CatalogPublisherHost(
 		getTask: (int tid) => tid in tasks,
+		projectName: (ref const TaskData task) => Nullable!AttentionProject.init,
 		row: (ref TaskData task, const TaskLaunchAvailability availability) {
 			auto session = sessions.get(task.tid, null);
 			return buildCatalogRow(task, 0, session !is null && session.alive, task.projectPath,

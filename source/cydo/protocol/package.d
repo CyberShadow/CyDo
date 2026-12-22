@@ -2299,11 +2299,26 @@ struct TaskCreatedMessage
 	TaskCapabilities capabilities;
 }
 
+struct AttentionProject
+{
+	string workspace;
+	string name;
+}
+
+struct AttentionEntry
+{
+	int tid;
+	string title;
+	string notificationBody;
+	Nullable!AttentionProject project;
+}
+
 @WireSemantics("The attention-only WebSocket feed (feed=attention) starts with this snapshot. Only task_attention updates follow, and any inbound data disconnects the socket.")
 struct AttentionSnapshotMessage
 {
 	string type = "attention_snapshot";
-	int[] tids;
+	string protocol_fingerprint;
+	AttentionEntry[] tasks;
 }
 
 struct TaskAttentionMessage
@@ -2311,8 +2326,11 @@ struct TaskAttentionMessage
 	string type = "task_attention";
 	int tid;
 	bool needsAttention;
+	@WireSemantics("Empty when attention is cleared or the title is unavailable.")
 	string title;
+	@WireSemantics("Empty when attention is cleared or the notification text is unavailable.")
 	string notificationBody;
+	Nullable!AttentionProject project;
 }
 
 @WireSemantics(`The first packet contains unarchived non-importable roots plus the focus task's closure (the focused task, its ancestor chain, and its direct children) when focus names an existing task. Subsequent packets include remaining unarchived descendants of alive roots, other unarchived tasks, then all remaining tasks. Only the last packet has complete=true. Each tid appears once. Catalog rows omit details, which are sent with history or a full task update.`)

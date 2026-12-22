@@ -28,6 +28,20 @@ function taskAttention(
     needsAttention,
     title,
     notificationBody,
+    project: { workspace: "local", name: "project" },
+  };
+}
+
+function attentionSnapshot(tids: number[]) {
+  return {
+    type: "attention_snapshot",
+    protocol_fingerprint: "test",
+    tasks: tids.map((tid) => ({
+      tid,
+      title: `Task ${tid}`,
+      notificationBody: `Body ${tid}`,
+      project: { workspace: "local", name: "project" },
+    })),
   };
 }
 
@@ -172,7 +186,7 @@ describe("notification SharedWorker attention feed", () => {
     expect(socket.binaryType).toBe("arraybuffer");
     socket.open();
 
-    socket.emitBinaryJson({ type: "attention_snapshot", tids: [1] });
+    socket.emitBinaryJson(attentionSnapshot([1]));
     expect(worker.notifications).toHaveLength(0);
 
     socket.emitJson(taskAttention(1, true));
@@ -204,7 +218,7 @@ describe("notification SharedWorker attention feed", () => {
     const socket = worker.socket(0);
     socket.open();
 
-    socket.emitJson({ type: "attention_snapshot", tids: [] });
+    socket.emitJson(attentionSnapshot([]));
     expect(worker.notifications).toHaveLength(0);
 
     socket.emitJson(taskAttention(1, true));
@@ -216,7 +230,7 @@ describe("notification SharedWorker attention feed", () => {
     const firstSocket = worker.socket(0);
     firstSocket.open();
 
-    firstSocket.emitJson({ type: "attention_snapshot", tids: [] });
+    firstSocket.emitJson(attentionSnapshot([]));
     firstSocket.emitJson(taskAttention(301, true));
     expect(worker.notifications).toHaveLength(1);
     const oldNotification = worker.notifications[0]!;
@@ -236,7 +250,7 @@ describe("notification SharedWorker attention feed", () => {
     secondSocket.open();
     expect(oldNotification.closeCalls).toBe(1);
 
-    secondSocket.emitJson({ type: "attention_snapshot", tids: [302] });
+    secondSocket.emitJson(attentionSnapshot([302]));
     secondSocket.emitJson(taskAttention(302, true));
     expect(worker.notifications).toHaveLength(1);
 
@@ -276,7 +290,7 @@ describe("notification SharedWorker attention feed", () => {
 
     const freshSocket = worker.socket(2);
     freshSocket.open();
-    freshSocket.emitJson({ type: "attention_snapshot", tids: [] });
+    freshSocket.emitJson(attentionSnapshot([]));
     freshSocket.emitClose();
     expect(worker.timers.map((timer) => timer.delay)).toEqual([1000]);
   });
@@ -298,7 +312,7 @@ describe("notification SharedWorker attention feed", () => {
     expect(port.starts).toBe(1);
     socket.open();
 
-    socket.emitJson({ type: "attention_snapshot", tids: [] });
+    socket.emitJson(attentionSnapshot([]));
     port.emit({ type: "tab-state", hasFocus: true });
     socket.emitJson(taskAttention(401, true));
     expect(worker.notifications).toHaveLength(0);

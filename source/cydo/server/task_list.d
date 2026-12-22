@@ -17,7 +17,8 @@ import cydo.protocol : CatalogBase, TaskCapabilities, TaskCreatedMessage, TaskLi
 import cydo.web.catalog_publisher : CatalogPublisher, CatalogPublisherHost;
 public import cydo.web.catalog_store : TaskLaunchAvailability;
 import cydo.web.catalog_store : CatalogStore;
-import cydo.server.attention_feed : openAttentionFeed;
+import cydo.server.attention_feed : attentionProjectFor, openAttentionFeed;
+import cydo.runtime.config : WorkspaceConfig;
 import cydo.web.client_hub : ClientHub;
 import cydo.web.task_list_bootstrap : TaskListBootstrap;
 import cydo.web.snapshots : buildCatalogRow, buildTaskDetails, buildTasksList, taskListFocusClosure, TaskListPlacement;
@@ -75,6 +76,7 @@ size_t[int] countTaskListChildren(TaskListScope[] scopes)
 
 struct TaskListHost
 {
+	const(WorkspaceConfig)[] delegate() configuredWorkspaces;
 	TaskData* delegate(int tid) getTask;
 	void delegate(scope void delegate(ref TaskData td)) forEachTask;
 	AgentSession delegate(int tid, Nullable!TaskLiveModel* liveModel) sessionForTask;
@@ -115,6 +117,7 @@ final class TaskList
 		auto started = MonoTime.currTime;
 		auto seeded = new CatalogPublisher(CatalogPublisherHost(
 			getTask: host.getTask,
+			projectName: (ref const TaskData task) => attentionProjectFor(task, host.configuredWorkspaces()),
 			row: &currentCatalogRow,
 			batchAvailability: (size_t importOffers) {
 				Nullable!NativeSessionOwners owners;
@@ -322,7 +325,7 @@ final class TaskList
 
 	void openAttentionFeed(ClientHub hub, Client ws)
 	{
-		.openAttentionFeed(hub, ws, publisher.attentionTids());
+		.openAttentionFeed(hub, ws, publisher.attentionSnapshot());
 	}
 
 	string encodeTaskCreated(TaskCreatedMessage message)
@@ -418,6 +421,7 @@ version (unittest) private final class TaskListFixture
 		socket = new TestClient;
 		hub.add(socket);
 		list = new TaskList(TaskListHost(
+			configuredWorkspaces: () => cast(const(WorkspaceConfig)[]) null,
 			getTask: tid => tid in tasks,
 			forEachTask: (scope void delegate(ref TaskData) visit) {
 				foreach (ref task; tasks)
