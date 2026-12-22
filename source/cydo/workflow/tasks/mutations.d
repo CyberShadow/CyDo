@@ -26,6 +26,7 @@ import ae.sys.data : Data;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve;
 
+import cydo.agent.drivers.agy : AgyAgent, AgySession;
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 import cydo.agent.contract : Agent, FileRewind, RewindResult, SessionConfig;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, ClaudeRewindUnconfirmed;
@@ -1061,6 +1062,17 @@ private:
 			},
 			false, false, true, null, true,
 		),
+		AgentDriver.agy: NativeHistoryMutation(
+			HistoryOperationMechanism.agy_native, "Antigravity", "session", UndoCountUnit.history_entries,
+			(AgentSession owner) => cast(AgySession) owner,
+			null, null, null, null, null,
+			(Agent agent, string sessionId, HistoryBoundary boundary, ProcessLaunch launch,
+				void delegate(string) completed, void delegate(string) failed) {
+				(cast(AgyAgent) agent).coldForkHistory(sessionId, boundary, launch)
+					.then(completed, (Exception error) { failed(error.msg); }).ignoreResult();
+			},
+			true, false,
+		),
 	];
 
 	private static NativeHistoryOwner openCodexHistoryOwner(TaskMutationService service,
@@ -1759,6 +1771,9 @@ private:
 						}
 					});
 				}
+				if (mutation.fork is null)
+					return beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation,
+						null, null, destination, release);
 				auto owner = mutation.ownerSession(td.resource.isVirtual
 					? host_.resourceSessionForTask(*td) : host_.writableSession(tid));
 				if (owner !is null)

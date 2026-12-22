@@ -10,9 +10,10 @@ import std.exception : collectException;
 import std.file : append, FileException, mkdirRecurse, remove, rename, rmdir, rmdirRecurse, write;
 import std.path : buildPath, dirName;
 
-import cydo.agent.drivers.agy_subagents : edgeDiscovery, readAgyOpeningPrompt,
+import cydo.agent.drivers.agy_subagents : AgySubagentRuns, edgeDiscovery, readAgyOpeningPrompt,
 	readAgySubagentEdges, scanAgySubagentTree;
 import cydo.agent.contract : ResourceRunState;
+import cydo.agent.session : NativeRunOutcome;
 import cydo.foundation.testing : TestDir;
 import cydo.protocol : ItemStartedEvent, TaskResourceKind, translatedEventAs;
 
@@ -279,4 +280,18 @@ void addAgyDepthSiblingFixture(string profile)
 		capture!("parallel-identical", descriptor!(parallelRoot, parallelB)));
 	enum launch = inbox!(parallelB, "80935136-33f7-40e4-9d31-7bde0287ec86");
 	put(profile, launch, capture!("parallel-identical", launch).replace(parallelRoot, depthRoot));
+}
+
+@("Antigravity reports whether any subagent is still running")
+unittest
+{
+	auto runs = new AgySubagentRuns(null);
+	assert(!runs.anyRunning);
+	runs.start("first");
+	runs.start("second");
+	assert(runs.anyRunning);
+	runs.settle(["first"], NativeRunOutcome.completed, (string) {});
+	assert(runs.anyRunning);
+	runs.settle(["second"], NativeRunOutcome.completed, (string) {});
+	assert(!runs.anyRunning);
 }

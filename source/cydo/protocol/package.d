@@ -1225,7 +1225,7 @@ enum HistoryBoundaryKind
 
 struct HistoryBoundary
 {
-	@WireSemantics("Copilot history boundaries identify events in the persisted SDK stream.")
+	@WireSemantics("Copilot history boundaries identify events in the persisted SDK stream. Antigravity uses before:<step> for user messages and through:<step> for terminal assistant rows.")
 	string anchor;
 	HistoryBoundaryKind kind;
 	@JSONOptional string checkpoint_uuid;
@@ -2920,6 +2920,8 @@ enum HistoryOperationMechanism
 	copilot_native,
 	@WireSemantics("Forks and undoes through OpenCode's native fork and revert. Undo previews count history entries.")
 	opencode_native,
+	@WireSemantics("Antigravity forks on a separate worker. Undo moves the task to the fork and gives the original session to the pre-undo task. Undo previews count history entries.")
+	agy_native,
 }
 
 struct HistoryOperationKinds

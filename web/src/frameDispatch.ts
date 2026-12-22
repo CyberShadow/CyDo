@@ -71,6 +71,7 @@ const historyOperationMechanisms = {
     codex_native: true,
     copilot_native: true,
     opencode_native: true,
+    agy_native: true,
     claude_native: true,
   },
   first_user: {
@@ -78,6 +79,7 @@ const historyOperationMechanisms = {
     codex_native: true,
     copilot_native: true,
     opencode_native: true,
+    agy_native: true,
     claude_native: true,
   },
   provisional_user: {
@@ -85,6 +87,7 @@ const historyOperationMechanisms = {
     codex_native: true,
     copilot_native: true,
     opencode_native: true,
+    agy_native: true,
     claude_native: true,
   },
   agent_turn: {
@@ -92,6 +95,7 @@ const historyOperationMechanisms = {
     codex_native: true,
     copilot_native: true,
     opencode_native: true,
+    agy_native: true,
     claude_native: true,
   },
 } satisfies {

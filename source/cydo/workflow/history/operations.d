@@ -126,8 +126,12 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 		return result;
 
 	case AgentDriver.agy:
-		// Antigravity's session/fork has no cut-point parameter, and its
-		// private protobuf history cannot use the JSONL operations.
+		// Antigravity forks whole user turns on a separate worker.
+		if (!busy)
+		{
+			result.fork.user = HistoryOperationMechanism.agy_native;
+			result.fork.agent_turn = HistoryOperationMechanism.agy_native;
+		}
 		return result;
 
 	case AgentDriver.codex:
@@ -403,7 +407,17 @@ unittest
 
 unittest
 {
-	assert(selectHistoryOperations(AgentDriver.agy, NativeSessionState.liveReady, 0)
-		== HistoryOperations.init);
+	import std.traits : EnumMembers;
+
+	foreach (state; [EnumMembers!NativeSessionState])
+	{
+		HistoryOperations expected;
+		if (state == NativeSessionState.dead || state == NativeSessionState.liveReady)
+		{
+			expected.fork.user = HistoryOperationMechanism.agy_native;
+			expected.fork.agent_turn = HistoryOperationMechanism.agy_native;
+		}
+		assert(selectHistoryOperations(AgentDriver.agy, state, 0) == expected);
+	}
 	assert(!hasPersistedBoundaryOperations(AgentDriver.agy));
 }

@@ -40,7 +40,7 @@ import cydo.agent.contract : HistoryAccess, ResourceDiscovery;
 import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, FramingMode, InteractiveLaunch, ReadinessQueue, SandboxInitLaunch, interactiveLaunch;
 import cydo.agent.session : UnsupportedModelEffort, InputState, LiveSwitchStateObserver, LiveSwitchSession, OpenedModelReport, ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	 DeferredProcessSession, DeferredToolCallsSession, EndingCause, EndMode, MessageSource, ModelChange,
-	NativeRunHost, NativeTitleSource, PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
+	NativeHistoryMutationSession, NativeRunHost, NativeTitleSource, PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
 	ToolPermissionRequest;
 import cydo.agent.session_output : SessionOutput;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
@@ -1044,7 +1044,7 @@ unittest
 	assert(completed);
 }
 
-final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCallsSession, AcpWorkerHandler, PlanUsageSource, PermissionPromptSession, NativeTitleSource, LiveSwitchSession
+final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCallsSession, AcpWorkerHandler, PlanUsageSource, PermissionPromptSession, NativeTitleSource, LiveSwitchSession, NativeHistoryMutationSession
 {
 	mixin OpenedModelReport;
 
@@ -1105,6 +1105,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private void delegate() onReaped_;
 	private void delegate() onHeldReaped_;
 	private void delegate() onPublishedStateChanged_;
+	private void delegate() nativeIdleChanged_, nativeScopeChanged_;
+	private bool lastNativeIdle_, lastNativeTreeIdle_;
+	private bool lastNativeScopeBound_ = true;
+	private bool scopeContentChanged_;
 	private void delegate() onToolCallsAbandoned_;
 	private void delegate() onToolCallsClosed_;
 	private Promise!string delegate(PermissionPrompt, PermissionEscalation) permissionRequestHandler_;
@@ -1123,6 +1127,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		cuts_ = new AgyCutTracker(systemKeyword);
 		translator_ = new AgyUpdateTranslator(false, config.model, config.effort, cuts_);
 		output_ = new SessionOutput;
+		output_.onHoldChanged = () {
+			if (!output_.hasHeldOutput)
+				notifyNativeHistoryState();
+		};
 		// agy 1.5.31 native replay emits a single failed tool_call with full output, so no cancel-pair tracking is needed.
 		replayTranslator_ = new AgyUpdateTranslator(replayMode: true, cuts: cuts_);
 		onNextTick(socketManager, { async({ startSession(spawnWorker); }).ignoreResult(); });
@@ -1628,6 +1636,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			userEv.is_replay = true;
 			appendReplayAfterHeld([TranslatedEvent(toJson(userEv), raw, AbsTime.init, 0)]);
 		}
+		scopeContentChanged_ = true;
 		output_.publish(echo);
 		if (!steering)
 			output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), null, AbsTime.init, 0));
@@ -1752,6 +1761,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				: pendingOwnerEcho_;
 			pendingOwnerEcho_ = null;
 		}
+		scopeContentChanged_ = true;
 		output_.publish(TranslatedEvent(toJson(result), rawResponse));
 	}
 
@@ -2119,6 +2129,45 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	void notifyInputState()
 	{
 		inputStateObserver_.update(inputState, modelChangeAdmissible());
+		notifyNativeHistoryState();
+	}
+
+	@property bool nativeHistoryIdle()
+	{
+		return lifecycle_.phase == AgyPhase.ready && !inputClosed && lifecycle_.outstanding.isNull
+			&& !pendingPrompts_.length && !output_.hasHeldOutput;
+	}
+
+	@property bool nativeHistoryTreeIdle()
+	{
+		return nativeHistoryIdle && (subagentRuns_ is null || !subagentRuns_.anyRunning);
+	}
+
+	@property bool preservesPreUndoHistory() { return true; }
+	@property void onNativeHistoryIdleChanged(void delegate() callback) { nativeIdleChanged_ = callback; }
+	@property void onNativeUndoScopeChanged(void delegate() callback) { nativeScopeChanged_ = callback; }
+
+	package(cydo) bool nativeUndoScopeBound() const
+	{
+		return steer_ is null && !output_.hasHeldOutput;
+	}
+
+	private void notifyNativeHistoryState()
+	{
+		const idle = nativeHistoryIdle;
+		const treeIdle = nativeHistoryTreeIdle;
+		const bound = nativeUndoScopeBound;
+		const notifyIdle = idle != lastNativeIdle_ || treeIdle != lastNativeTreeIdle_;
+		const notifyScope = bound != lastNativeScopeBound_ || (bound && scopeContentChanged_);
+		lastNativeIdle_ = idle;
+		lastNativeTreeIdle_ = treeIdle;
+		lastNativeScopeBound_ = bound;
+		if (bound)
+			scopeContentChanged_ = false;
+		if (notifyIdle && nativeIdleChanged_)
+			output_.afterHeld(nativeIdleChanged_);
+		if (notifyScope && nativeScopeChanged_)
+			output_.afterHeld(nativeScopeChanged_);
 	}
 
 	@property bool inputClosed()
@@ -2664,7 +2713,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 		assert(kind == TaskResourceKind.whole_session);
 		return TaskCapabilities(
 			send: true, interrupt: true, stop: true, resume: true, draft: true,
-			configure: true, respond: true, manage: true, ask_target: true,
+			configure: true, respond: true, manage: true, ask_target: true, fork: true,
 		);
 	}
 
@@ -3332,6 +3381,14 @@ unittest
 			assert(event.translated == expected[i].translated);
 		assert(separated.userMessage(emptyUpdate, empty).length == 0);
 	}
+}
+
+@("Antigravity exposes fork capability only on whole sessions")
+unittest
+{
+	auto agent = new AgyAgent;
+	assert(agent.capabilities(TaskResourceKind.whole_session, ResourceLiveState.init).fork);
+	assert(!agent.capabilities(TaskResourceKind.agy_subagent, ResourceLiveState.init).fork);
 }
 
 version (unittest) private string[] agyEventKinds(const TranslatedEvent[] events)

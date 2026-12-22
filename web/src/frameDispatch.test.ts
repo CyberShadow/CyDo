@@ -96,6 +96,15 @@ describe("task state snapshots", () => {
       undo: kinds,
       compact: { mechanism, instructions: true, ready: false },
     })),
+    {
+      fork: {
+        user: "agy_native",
+        first_user: "agy_native",
+        provisional_user: "agy_native",
+        agent_turn: "agy_native",
+      },
+      undo: {},
+    },
   ])("dispatches valid history operations %j", (historyOperations) => {
     const callbacks = handlers();
     const frame = { ...snapshot, history_operations: historyOperations };

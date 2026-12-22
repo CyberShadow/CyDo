@@ -1,6 +1,6 @@
 module cydo.agent.drivers.agy_subagents;
 
-import std.algorithm : max, min;
+import std.algorithm : any, max, min;
 import std.exception : enforce;
 import std.file : SpanMode, dirEntries, exists, readText;
 import std.path : baseName, buildPath, stripExtension;
@@ -338,6 +338,7 @@ package final class AgySubagentRuns : NativeRunHost
 	Promise!void interruptThread(string id) { return interrupt(id); }
 
 	bool running(string id) { return views.get(id, NativeRunView.init).running; }
+	bool anyRunning() { return views.byValue.any!(view => view.running); }
 
 	// Commit state and emit any route output before delivering watch callbacks.
 	// A callback can start a new batch, which appends after the current push.
