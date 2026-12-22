@@ -29,6 +29,27 @@ package(cydo.server) string mcpToolDescriptionLimitNoticeId(string projectPath, 
 	return "mcp-tool-description-limit:" ~ encodeNoticeKey(projectPath) ~ ":" ~ taskType;
 }
 
+/// Code blocks get lines of their own, so they can be copied from the log.
+private string noticePartsLogText(const NoticePart[] parts)
+{
+	string text;
+	foreach (ref part; parts)
+		final switch (part.kind)
+		{
+			case NoticePartKind.text:
+			case NoticePartKind.code:
+				text ~= part.text;
+				break;
+			case NoticePartKind.code_block:
+				text ~= "\n" ~ part.text ~ "\n";
+				break;
+			case NoticePartKind.line_break:
+				text ~= "\n";
+				break;
+		}
+	return text;
+}
+
 private Notice buildMcpToolDescriptionLimitNotice(
 	ToolDescriptionViolation[] violations)
 {
@@ -100,10 +121,8 @@ final class NoticeBoard
 			{
 				if (newNotice.level == NoticeLevel.alert || newNotice.level == NoticeLevel.warning)
 				{
-					import std.algorithm : map;
-
 					auto action = newNotice.action_parts.length
-						? newNotice.action_parts.map!(part => part.text).join("")
+						? noticePartsLogText(newNotice.action_parts)
 						: newNotice.action;
 					warningf("NOTICE [%s]: %s — %s — %s", id, newNotice.description, newNotice.impact, action);
 				}
@@ -146,40 +165,46 @@ final class NoticeBoard
 			return;
 		}
 
+		enum lineBreak = NoticePart(NoticePartKind.line_break);
 		size_t count;
 		NoticePart[] action;
+		version (Posix)
+			action ~= NoticePart(NoticePartKind.text,
+				"Stop CyDo first, and migrate before creating new tasks.");
 		foreach (ref dir; legacyDirs)
 		{
 			count += dir.count;
-			if (action.length)
-				action ~= NoticePart(NoticePartKind.text, " ");
+			action ~= [
+				lineBreak,
+				NoticePart(NoticePartKind.text, "Workspace " ~ dir.workspace ~ ":"),
+			];
 			version (Posix)
 			{
 				if (dir.command.length)
-					action ~= [
-						NoticePart(NoticePartKind.text,
-							"Migrate before creating tasks. Stop CyDo, then for workspace "
-							~ dir.workspace ~ " run: "),
-						NoticePart(NoticePartKind.code, dir.command),
-					];
+					action ~= NoticePart(NoticePartKind.code_block, dir.command);
 				else
 					action ~= [
-						NoticePart(NoticePartKind.text, "For workspace " ~ dir.workspace ~ ", both "),
+						NoticePart(NoticePartKind.text, " both of these directories hold tasks."),
+						lineBreak,
 						NoticePart(NoticePartKind.code, dir.legacyRoot),
-						NoticePart(NoticePartKind.text, " and "),
+						lineBreak,
 						NoticePart(NoticePartKind.code, dir.conflictingRoot),
+						lineBreak,
 						NoticePart(NoticePartKind.text,
-							" hold tasks. Merge them by hand into one directory and symlink the other path to it, or keep the old layout."),
+							"Merge them by hand into one directory and symlink the other path to it, or keep the old layout."),
+						// A code block has a margin below it; give this entry the same gap.
+						lineBreak,
 					];
 			}
 			else
 				action ~= [
-					NoticePart(NoticePartKind.text, "Legacy task directories for workspace " ~ dir.workspace ~ ": "),
+					NoticePart(NoticePartKind.text, " legacy task directory "),
 					NoticePart(NoticePartKind.code, dir.legacyRoot),
 				];
 		}
 		action ~= [
-			NoticePart(NoticePartKind.text, " To keep the old layout instead, set "),
+			lineBreak,
+			NoticePart(NoticePartKind.text, "To keep the old layout instead, set "),
 			NoticePart(NoticePartKind.code, `task_dir: "{{ workspace_root }}/.cydo/tasks/{{ tid }}"`),
 			NoticePart(NoticePartKind.text, " in config.yaml."),
 		];

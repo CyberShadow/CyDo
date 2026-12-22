@@ -49,6 +49,7 @@ export type {
   ImportUnavailableReason,
   ModelChoice,
   Notice,
+  NoticePart,
   NoticesListMessage,
   PermissionPromptMessage,
   ProjectTaskTypesListMessage,

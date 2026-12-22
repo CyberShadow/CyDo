@@ -574,6 +574,11 @@
   opacity: 0.85;
 }
 
+/* Multiline notices list paths, which must wrap on narrow screens. */
+div.notice-action {
+  overflow-wrap: anywhere;
+}
+
 .notice-action-button {
   background: transparent;
   border: none;

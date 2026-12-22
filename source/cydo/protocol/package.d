@@ -2581,7 +2581,7 @@ struct ScanStatusMessage
 
 enum NoticeLevel { info, warning, alert }
 
-enum NoticePartKind { text, code }
+enum NoticePartKind { text, code, code_block, line_break }
 
 struct NoticePart
 {

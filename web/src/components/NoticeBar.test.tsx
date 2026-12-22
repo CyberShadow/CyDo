@@ -27,3 +27,30 @@ test("renders auth-disabled instructions with inline code and preserved spacing"
     '<span class="notice-action"> Unset <code class="inline-code">CYDO_AUTH</code> and run <code class="inline-code">cydo passwd</code> to enable authentication.</span>',
   );
 });
+
+test("renders a multiline notice with line breaks and a copyable code block", () => {
+  const html = renderToString(
+    <NoticeBar
+      notices={{
+        legacy_task_dirs: {
+          level: "warning",
+          description: "Task directories need moving.",
+          impact: "",
+          action_parts: [
+            { kind: "text", text: "Stop CyDo first." },
+            { kind: "line_break", text: "" },
+            { kind: "text", text: "Workspace local:" },
+            { kind: "code_block", text: "mkdir -p tasks &&\n  mv old new" },
+          ],
+        },
+      }}
+    />,
+  );
+
+  expect(html).toContain(
+    '<div class="notice-action">Stop CyDo first.<br/>Workspace local:<div class="markdown"><div class="code-pre-wrap"><button title="Copy to clipboard" class="btn-copy corner-button">',
+  );
+  expect(html).toContain(
+    "</button><pre><code>mkdir -p tasks &amp;&amp;\n  mv old new</code></pre></div></div></div>",
+  );
+});

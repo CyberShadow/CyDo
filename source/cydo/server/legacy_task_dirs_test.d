@@ -127,7 +127,7 @@ version (Posix)
 			assert(notice.action_parts.any!(part => part.kind == NoticePartKind.text
 				&& part.text.canFind("Merge them by hand")));
 			assert(notice.action_parts.any!(part => part.kind == NoticePartKind.text
-				&& part.text.canFind("workspace local")));
+				&& part.text == "Workspace local:"));
 			assert(notice.action_parts.filter!(part => part.kind == NoticePartKind.code)
 				.map!(part => part.text).array == [fixture.legacy, fixture.destination, pinTemplate]);
 		}
@@ -308,7 +308,7 @@ version (Posix)
 
 	private enum pinTemplate = `task_dir: "{{ workspace_root }}/.cydo/tasks/{{ tid }}"`;
 
-	@("Legacy task notices publish migration commands and log them verbatim")
+	@("Legacy task notices publish migration commands and log them on their own lines")
 	unittest
 	{
 		import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
@@ -346,11 +346,13 @@ version (Posix)
 		auto notice = snapshot.notices["legacy_task_dirs"];
 		assert(notice.level == NoticeLevel.warning);
 		assert(notice.description.canFind("2 tasks"));
+		assert(notice.action_parts.filter!(part => part.kind == NoticePartKind.code_block)
+			.map!(part => part.text).array == [entries[0].command, entries[1].command]);
 		assert(notice.action_parts.filter!(part => part.kind == NoticePartKind.code)
-			.map!(part => part.text).array == [entries[0].command, entries[1].command, pinTemplate]);
+			.map!(part => part.text).array == [pinTemplate]);
 		assert(logger.warnings.length == 1);
 		foreach (entry; entries)
-			assert(logger.warnings[0].canFind(entry.command));
+			assert(logger.warnings[0].canFind("\n" ~ entry.command ~ "\n"), logger.warnings[0]);
 
 		board.reportLegacyTaskDirs([]);
 		auto cleared = jsonParse!NoticesListMessage(board.listMessage());
