@@ -292,6 +292,34 @@ unittest
 	assert(historyStoreFullTraversals - opens == 1);
 }
 
+@("Textless outline entries serialize empty text")
+unittest
+{
+	import cydo.foundation.json : toJson;
+	import cydo.protocol : HistoryOutlineKind;
+	import std.algorithm : canFind;
+
+	enum frames = [
+		`{"type":"item/started","item_type":"user_message","uuid":"image","content":[{"type":"image","data":"aA==","media_type":"image/png"}]}`,
+		`{"type":"item/started","item_type":"tool_use","item_id":"ask","name":"AskUserQuestion","tool_server":"cydo","tool_source":"mcp","input":{"questions":[{"question":"","options":[]}]}}`,
+		`{"type":"item/result","item_id":"ask","content":[{"type":"text","text":"{\"type\":\"ask_user_question_answers\",\"answers\":[{\"question\":\"\",\"selectedOptions\":[\"\"],\"customText\":\" \"}]}"}]}`,
+	];
+	auto history = emptyHistory("claude");
+	foreach (event; frames)
+		history.appendLive(Data((`{"event":` ~ event ~ "}").representation), null);
+
+	auto entries = historyOutline(history, history.length,
+		(ref const UserEventInput event) => cast(string) null);
+
+	assert(entries.length == 3);
+	assert(entries[0].kind == HistoryOutlineKind.user);
+	assert(entries[1].kind == HistoryOutlineKind.question);
+	assert(entries[2].kind == HistoryOutlineKind.answer);
+	// A null D string equals "", but reaches the browser as JSON null.
+	foreach (entry; entries)
+		assert(toJson(entry).canFind(`"text":""`), toJson(entry));
+}
+
 @("A replay window can include every outline origin in recorded histories")
 unittest
 {
