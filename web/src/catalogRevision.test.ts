@@ -93,3 +93,50 @@ it("keeps loaded details when a row-only frame changes the task title", () => {
     error: "Agent exited",
   });
 });
+
+const base = { epoch: "server", rev: 8 };
+const resume = {
+  type: "tasks_resume" as const,
+  catalog_epoch: base.epoch,
+  base_rev: base.rev,
+  catalog_rev: 10,
+  draft_images_seq: 4,
+  tasks: [],
+  deleted: [],
+};
+
+it("accepts resume at the last received catalog delta", () => {
+  const revision = new CatalogRevision(base);
+  revision.observe(rowUpdate(10));
+  revision.observe(resume);
+  expect(revision.epoch).toBe(base.epoch);
+  expect(revision.rev).toBe(10);
+  expect(() => {
+    revision.observe(rowUpdate(10));
+  }).toThrow();
+  revision.observe(rowUpdate(11));
+  expect(revision.rev).toBe(11);
+});
+
+it.each([
+  ["a different epoch", { catalog_epoch: "other" }],
+  ["a different base revision", { base_rev: 7 }],
+  ["a cut below the last delta", { catalog_rev: 9 }],
+])("rejects a resume with %s", (_, patch) => {
+  const revision = new CatalogRevision(base);
+  revision.observe(rowUpdate(10));
+  expect(() => {
+    revision.observe({ ...resume, ...patch });
+  }).toThrow();
+});
+
+it("rejects a resume without an offer or after a list packet", () => {
+  expect(() => {
+    new CatalogRevision().observe(resume);
+  }).toThrow();
+  const revision = new CatalogRevision(base);
+  revision.observe(incomplete());
+  expect(() => {
+    revision.observe(resume);
+  }).toThrow();
+});

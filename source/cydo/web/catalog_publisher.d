@@ -45,6 +45,8 @@ final class CatalogPublisher : CatalogObserver
 	// At 60,000 tasks the bulk pass overtakes repeated single-parent scans here.
 	private enum bulkChildCountThreshold = 16;
 
+	version (unittest) size_t tombstoneCapForTest = 65_536;
+
 	this(CatalogPublisherHost host) { this.host = host; }
 
 	void seed(string epoch)
@@ -63,7 +65,10 @@ final class CatalogPublisher : CatalogObserver
 			entries[i].availability = availability(*host.getTask(tid));
 		foreach (i, tid; tids)
 			entries[i] = snapshot(*host.getTask(tid), entries[i].availability);
-		store = new CatalogStore(epoch, entries);
+		version (unittest)
+			store = new CatalogStore(epoch, entries, tombstoneCapForTest);
+		else
+			store = new CatalogStore(epoch, entries);
 	}
 
 	private CatalogStore.Entry snapshot(ref TaskData task, TaskLaunchAvailability availability)

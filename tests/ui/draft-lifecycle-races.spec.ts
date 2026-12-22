@@ -18,6 +18,7 @@ import type {
   SequencedUserReceipt,
   TaskCatalogRow,
   TasksListMessage,
+  TasksResumeMessage,
   TaskUpdatedMessage,
   WsMessage,
 } from "../../web/src/protocol";
@@ -149,7 +150,7 @@ async function installDraftRaceProxy(
   const taskDeleted: number[] = [];
   const observations: ObservedControl[] = [];
   const bootstrapFrames = new Set<string>();
-  let tasksListComplete = false;
+  let catalogComplete = false;
   const deferredServerFrames: SocketMessage[] = [];
 
   let createCorrelation: string | null = null;
@@ -207,8 +208,11 @@ async function installDraftRaceProxy(
     const consumeServerFrame = (message: SocketMessage) => {
       const frame = parseControlFrame(message);
       if (frame?.type) bootstrapFrames.add(frame.type);
-      if (frame?.type === "tasks_list" && frame.complete === true)
-        tasksListComplete = true;
+      if (
+        frame?.type === "tasks_resume" ||
+        (frame?.type === "tasks_list" && frame.complete === true)
+      )
+        catalogComplete = true;
       recordControl("server-received", frame);
       if (
         frame?.type === "task_write_result" &&
@@ -396,7 +400,7 @@ async function installDraftRaceProxy(
         "agents_list",
         "server_status",
         "notices_list",
-      ].every((type) => bootstrapFrames.has(type)) && tasksListComplete,
+      ].every((type) => bootstrapFrames.has(type)) && catalogComplete,
     createdTid: (correlationId) =>
       taskCreated.find((task) => task.correlationId === correlationId)?.tid ??
       null,
@@ -1637,8 +1641,8 @@ test("reconnect preserves New Task text after the empty create commits without a
       });
       server.onMessage((data) => {
         const frame = parseControlFrame(data);
-        if (reconnecting && frame?.type === "tasks_list") {
-          const list = JSON.parse(data.toString()) as TasksListMessage;
+        if (reconnecting && frame?.type === "tasks_resume") {
+          const list = JSON.parse(data.toString()) as TasksResumeMessage;
           snapshot ??= list.tasks.find(({ tid }) => tid === created?.tid);
         }
         if (

@@ -925,18 +925,16 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
     expect(reconnected.tasks.get(2)?.historyRequests).toEqual(["resume"]);
   });
 
-  it("drops the stash when task_deleted precedes the task's list row", () => {
-    const { uuid, reconnected } = stashTask(2);
+  it("drops the stash when task_deleted precedes the final list packet", () => {
+    const { reconnected } = stashTask(2);
     reconnected.applyControl(
       tasksListFixture([taskListEntry({ tid: 1, title: "Root" })], false),
     );
 
     reconnected.applyControl({ type: "task_deleted", catalog_rev: 1, tid: 2 });
-    reconnected.applyControl(
-      tasksListFixture([taskListEntry({ tid: 2, title: "Fresh row" })], true),
-    );
-    expect(reconnected.tasks.get(2)?.uuid).not.toBe(uuid);
-    expect(reconnected.tasks.get(2)?.resume).toBeUndefined();
+    expect(reconnected.hasStashedHistory(2)).toBe(false);
+    reconnected.applyControl(tasksListFixture([], true));
+    expect(reconnected.tasks.has(2)).toBe(false);
   });
 
   it("drops the stash when task_reload precedes the task's list row", () => {

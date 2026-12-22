@@ -293,7 +293,11 @@ startingTest(
         const server = socket.connectToServer();
         server.onMessage((data) => {
           const frame = JSON.parse(data.toString());
-          if (holdHistory && frame.type === "tasks_list" && frame.history_tid)
+          if (
+            holdHistory &&
+            (frame.type === "tasks_list" || frame.type === "tasks_resume") &&
+            frame.history_tid
+          )
             pushedTid = frame.history_tid;
           if (
             holdHistory &&
@@ -737,7 +741,11 @@ startingTest(
             returnCommitted = frame.text;
           if (frame.type === "draft_updated" && frame.op === "set" && snapshot)
             recoveredSave = frame.text;
-          if (frame.type === "tasks_list" && !hold && returnCommitted)
+          if (
+            (frame.type === "tasks_list" || frame.type === "tasks_resume") &&
+            !hold &&
+            returnCommitted
+          )
             snapshot ??= frame.tasks.find(
               ({ tid }: { tid: number }) => tid === currentTaskTid(page),
             )?.draft;
@@ -898,7 +906,10 @@ startingTest(
         });
         server.onMessage((data) => {
           const frame = JSON.parse(data.toString());
-          if (frame.type === "tasks_list" && epoch > 1) {
+          if (
+            (frame.type === "tasks_list" || frame.type === "tasks_resume") &&
+            epoch > 1
+          ) {
             const task = frame.tasks.find(
               (candidate: { tid: number }) => candidate.tid === tid,
             );

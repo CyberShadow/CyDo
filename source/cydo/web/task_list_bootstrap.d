@@ -9,7 +9,8 @@ import cydo.foundation.client : Client;
 import ae.sys.timing : TimerTask, setTimeout;
 import ae.sys.data : Data;
 
-import cydo.protocol : TaskCatalogRow, TaskStatus;
+import cydo.foundation.json : toJson;
+import cydo.protocol : TaskCatalogRow, TasksResumeMessage, TaskStatus;
 import cydo.web.client_hub : ClientHub;
 import cydo.web.snapshots : TaskListPlacement, buildTasksList, planTaskListPackets;
 
@@ -44,6 +45,28 @@ final class TaskListBootstrap
 		this.finish = finish;
 		this.revision = revision;
 		this.epoch = epoch;
+	}
+
+	void resume(long baseRev, long rev, int[] deleted, TaskCatalogRow[] rows,
+		MonoTime buildStart, void delegate() observeImportables)
+	{
+		auto historyTid = pushHistory !is null
+			&& rows.canFind!(row => row.tid == focusTid && row.status != TaskStatus.importable) ? focusTid : 0;
+		auto jsonStart = MonoTime.currTime;
+		auto payload = toJson(TasksResumeMessage("tasks_resume", epoch, baseRev, rev,
+			draftImagesSeq(), rows, deleted, historyTid));
+		auto jsonUs = (MonoTime.currTime - jsonStart).total!"usecs";
+		hub.sendTo(ws, Data(payload.representation));
+		infof("task-list-resume base=%d rev=%d rows=%d deleted=%d build_us=%d json_us=%d bytes=%d",
+			baseRev, rev, rows.length, deleted.length,
+			(jsonStart - buildStart).total!"usecs", jsonUs, payload.length);
+		if (historyTid)
+			pushHistory(ws, historyTid);
+		pending = setTimeout({
+			pending = null;
+			observeImportables();
+			finish();
+		}, 0.msecs);
 	}
 
 	void step()

@@ -65,6 +65,7 @@ export type {
   TaskDetails,
   TaskDetailsMessage,
   TasksListMessage,
+  TasksResumeMessage,
   TaskStatus,
   TaskStateMessage,
   TaskTypesListMessage,

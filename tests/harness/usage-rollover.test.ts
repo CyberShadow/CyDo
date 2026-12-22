@@ -681,7 +681,8 @@ ${readFileSync(path, "utf8")}`,
       .slice(0, client.frames.indexOf(init))
       .flatMap((frame) => {
         if (!("type" in frame)) return [];
-        if (frame.type === "tasks_list") return frame.tasks;
+        if (frame.type === "tasks_list" || frame.type === "tasks_resume")
+          return frame.tasks;
         if ((frame.type === "task_updated" || frame.type === "task_catalog_updated")) return [frame.task];
         return [];
       })

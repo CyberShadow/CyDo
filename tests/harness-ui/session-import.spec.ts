@@ -1384,7 +1384,7 @@ test(
         });
         server.onMessage((payload) => {
           const frame = JSON.parse(payload.toString());
-          if (reconnecting && frame.type === "tasks_list" && frame.history_tid)
+          if (reconnecting && frame.type === "tasks_resume" && frame.history_tid)
             pushedTids.push(frame.history_tid);
           if (
             reconnecting &&

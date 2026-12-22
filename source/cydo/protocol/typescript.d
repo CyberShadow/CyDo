@@ -276,7 +276,7 @@ template collectDependencies(Structs...)
 alias TaskEnvelopes = AliasSeq!(TaskEventEnvelope, TaskEventSeqEnvelope,
 	UnconfirmedUserEventEnvelope, SequencedUserReceipt);
 alias ServerControlMessages = AliasSeq!(
-	TaskCreatedMessage, TasksListMessage, TaskUpdatedMessage, TaskCatalogUpdatedMessage, TaskDetailsMessage, TaskPromptsMessage,
+	TaskCreatedMessage, TasksListMessage, TasksResumeMessage, TaskUpdatedMessage, TaskCatalogUpdatedMessage, TaskDetailsMessage, TaskPromptsMessage,
 	TaskSettingsMessage, TaskReloadMessage, FocusHintMessage, TitleUpdateMessage,
 	TaskHistoryStartMessage, TaskHistoryResumeMessage, TaskHistoryEndMessage, WorkspacesListMessage,
 	TaskTypesListMessage, ProjectTaskTypesListMessage, AgentsListMessage,
@@ -315,7 +315,7 @@ alias EmittedEnums = AliasSeq!(Filter!(isDependencyEnum, allProtocolEnums),
 	DraftSaveTrigger, DraftOperation);
 
 alias NonWireProtocolDecls = AliasSeq!(
-	TSType, WireSemantics, ProtocolRules, Description, TranslatedEventHead, TranslatedEvent, Base,
+	TSType, WireSemantics, ProtocolRules, CatalogBase, Description, TranslatedEventHead, TranslatedEvent, Base,
 	TaskPromptOutcome, WorkspaceRouteSegment, AskString, AskExtraFields,
 	PermissionAllow, PermissionDeny, QuestionResult, AnswerResult, BatchResultEnvelope);
 

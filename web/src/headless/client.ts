@@ -54,6 +54,7 @@ export class WaitTimeoutError extends Error {
 interface ConnectOptions {
   focus?: number;
   focusHistory?: boolean;
+  catalogResume?: boolean;
 }
 export class HarnessClient {
   private readonly model = new TaskModel();
@@ -65,6 +66,14 @@ export class HarnessClient {
       this.protocolGate?.isOpen === true &&
       this.socket?.readyState === WebSocket.OPEN
     );
+  }
+
+  get catalogCheckpoint() {
+    return this.model.catalogSync.checkpoint;
+  }
+
+  get catalogImageFloor() {
+    return this.model.catalogSync.draftImageFloor;
   }
 
   get agentUsage() {
@@ -132,12 +141,22 @@ export class HarnessClient {
     });
   }
 
-  private connect({ focus, focusHistory }: ConnectOptions) {
+  private connect({
+    focus,
+    focusHistory,
+    catalogResume = true,
+  }: ConnectOptions) {
+    const base = catalogResume ? this.catalogCheckpoint : undefined;
+    this.catalogRevision = new CatalogRevision(base);
     const url = new URL(`ws://127.0.0.1:3940${serverEndpoints.ws}`);
     if (focus !== undefined) {
       url.searchParams.set("focus", String(focus));
       if (focusHistory && !this.model.hasStashedHistory(focus))
         url.searchParams.set("focus_history", "1");
+    }
+    if (base) {
+      url.searchParams.set("catalog_epoch", base.epoch);
+      url.searchParams.set("catalog_rev", String(base.rev));
     }
     const socket = openNodeWebSocket(url.href);
     this.socket = socket;
@@ -223,7 +242,10 @@ export class HarnessClient {
   }
 
   private control(msg: TaskControlFrame) {
-    if (msg.type === "tasks_list" && msg.history_tid !== undefined)
+    if (
+      (msg.type === "tasks_list" || msg.type === "tasks_resume") &&
+      msg.history_tid !== undefined
+    )
       this.historyRequests.expect(msg.history_tid);
     this.historyRequests.receive(msg);
     if (this.historyRequests.drops(msg)) return;
@@ -265,8 +287,16 @@ export class HarnessClient {
       }
     }
     this.catalogRevision.observe(msg);
+    const stashed =
+      msg.type === "tasks_resume" ? this.model.stashedHistoryTids() : undefined;
     this.model.applyControl(msg);
     switch (msg.type) {
+      case "tasks_resume": {
+        for (const entry of msg.tasks) this.observeTaskSnapshot(entry.tid);
+        for (const tid of stashed!) this.observeTaskSnapshot(tid);
+        this.ready = true;
+        break;
+      }
       case "tasks_list":
         for (const entry of msg.tasks) this.observeTaskSnapshot(entry.tid);
         this.ready ||= msg.complete;
@@ -1039,7 +1069,6 @@ export class HarnessClient {
     for (const diagnostic of this.model.unknownAgentData())
       this.priorDiagnostics.add(diagnostic);
     this.model.disconnect();
-    this.catalogRevision = new CatalogRevision();
     this.historyRequests = this.createHistoryRequests();
     this.ready = false;
     this.close();

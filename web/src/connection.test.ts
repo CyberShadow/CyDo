@@ -535,6 +535,40 @@ describe("Connection client behavior", () => {
     expect(ws.close).not.toHaveBeenCalled();
   });
 
+  it("invalidates the reconnect offer when synchronous frame dispatch throws", async () => {
+    vi.useFakeTimers();
+    pageHidden = true;
+    const checkpoint = { epoch: "test", rev: 0 };
+    let offer: typeof checkpoint | undefined = checkpoint;
+    const conn = new Connection(undefined, undefined, () => offer);
+    conn.onFrameFailure = () => {
+      offer = undefined;
+    };
+    conn.onControlMessage = (message) => {
+      if (message.type === "workspaces_list")
+        throw new Error("Cannot apply workspaces");
+    };
+    const onError = vi.fn();
+    conn.onClientError = onError;
+
+    conn.connect();
+    const first = completeHandshake(MockWebSocket.instances[0]!);
+    expect(new URL(first.url).searchParams.get("catalog_rev")).toBe("0");
+    first.emitMessage(
+      JSON.stringify({ type: "workspaces_list", workspaces: [] }),
+    );
+    expect(onError).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("workspaces_list"),
+    );
+    await first.emitClose();
+    await vi.runOnlyPendingTimersAsync();
+
+    const reconnect = new URL(MockWebSocket.instances[1]!.url);
+    expect(reconnect.searchParams.has("catalog_epoch")).toBe(false);
+    expect(reconnect.searchParams.has("catalog_rev")).toBe(false);
+    conn.disconnect();
+  });
+
   it("reports connected before dispatching a matching handshake", () => {
     const conn = new Connection();
     const received: string[] = [];

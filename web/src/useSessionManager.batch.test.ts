@@ -69,8 +69,10 @@ vi.mock("preact-iso", () => ({
 }));
 
 vi.mock("./connection", () => ({
-  Connection: function () {
-    connection = new MockConnection();
+  Connection: function (
+    ...[, , catalogBase]: ConstructorParameters<typeof Connection>
+  ) {
+    connection = new MockConnection(catalogBase);
     return connection;
   },
 }));
@@ -85,6 +87,7 @@ const MockConnection = vi.hoisted(
       >;
       onControlMessage!: NonNullable<Connection["onControlMessage"]>;
       onStatusChange!: NonNullable<Connection["onStatusChange"]>;
+      onSessionEnded!: NonNullable<Connection["onSessionEnded"]>;
 
       readonly requestTaskTypes = vi.fn<Connection["requestTaskTypes"]>();
       readonly writeComposer = vi.fn<Connection["writeComposer"]>(() => true);
@@ -108,7 +111,18 @@ const MockConnection = vi.hoisted(
         () => true,
       );
 
+      offeredBase: ReturnType<
+        NonNullable<ConstructorParameters<typeof Connection>[2]>
+      >;
+
+      constructor(
+        private readonly catalogBase: ConstructorParameters<
+          typeof Connection
+        >[2],
+      ) {}
+
       connect() {
+        this.offeredBase = this.catalogBase?.();
         this.onStatusChange("connected");
       }
 
@@ -140,7 +154,7 @@ function deliver({ event, seq, ts, refs }: ReplayEvent) {
 
 function deliverEventPatch(
   boundary: HistoryBoundary | null,
-  base: number,
+  base: number | null,
   seq: number,
   ambiguous = false,
 ) {
@@ -405,6 +419,151 @@ describe("task event batches", () => {
       }
     },
   );
+
+  it.each([undefined, "server draft"] as const)(
+    "reuses a catalog-only row on empty resume with draft %s",
+    async (draft) => {
+      await mountColdManager();
+      const checkpoint = tasksListFixture([listedTask("claude", draft)], true);
+      await flush(() => {
+        connection.onControlMessage(checkpoint);
+      });
+      const row = currentTask();
+      await act(() => {
+        connection.onStatusChange("disconnected");
+        connection.onStatusChange("connected");
+        connection.onStatusChange("disconnected");
+        connection.onStatusChange("connected");
+      });
+      await flush(() => {
+        connection.onControlMessage({
+          type: "tasks_resume",
+          catalog_epoch: checkpoint.catalog_epoch!,
+          base_rev: checkpoint.catalog_rev!,
+          catalog_rev: checkpoint.catalog_rev!,
+          draft_images_seq: checkpoint.draft_images_seq,
+          tasks: [],
+          deleted: [],
+        });
+      });
+      expect(currentTask()).toBe(row);
+      await act(() => {
+        manager.ordinaryDraftStore.edit(row.uuid, draft ?? "");
+      });
+      expect(manager.readComposerForTest?.(tid)).toMatchObject({
+        local: draft ?? "",
+      });
+    },
+  );
+
+  it.each(["catalog", "unrelated"] as const)(
+    "requires a full catalog after a buffered %s handler fails",
+    async (failure) => {
+      const dropped = taskUpdateFixture({ ...listedTask(), title: "Dropped" });
+      const later = { ...listedTask(), tid: tid + 1, title: "Later revision" };
+      const stale = { ...listedTask(), tid: tid + 2 };
+      await flush(() => {
+        connection.onControlMessage(taskUpdateFixture(stale));
+      });
+
+      await expect(
+        flush(() => {
+          if (failure === "catalog") {
+            connection.onControlMessage(tasksListFixture([listedTask()], true));
+          } else {
+            deliverEventPatch(null, null, 0);
+          }
+          connection.onControlMessage({ ...dropped, catalog_rev: 2 });
+        }),
+      ).rejects.toThrow(
+        failure === "catalog"
+          ? "Tasks list arrived after completion"
+          : "Boundary patch requires a base",
+      );
+      await flush(() => {
+        connection.onControlMessage({
+          ...taskUpdateFixture(later),
+          catalog_rev: 3,
+        });
+      });
+      expect(currentTask().title).toBeUndefined();
+      expect(manager.getByTid(later.tid)?.title).toBe(later.title);
+
+      await act(() => {
+        connection.disconnect();
+        connection.connect();
+      });
+      expect(connection.offeredBase).toBeUndefined();
+      await flush(() => {
+        connection.onControlMessage({
+          ...tasksListFixture(
+            [{ ...listedTask(), title: "Dropped" }, later],
+            true,
+          ),
+          catalog_rev: 3,
+        });
+      });
+      expect(currentTask().title).toBe("Dropped");
+      expect(manager.getByTid(later.tid)?.title).toBe(later.title);
+      expect(manager.getByTid(stale.tid)).toBeUndefined();
+      await act(() => {
+        connection.disconnect();
+        connection.connect();
+      });
+      expect(connection.offeredBase).toEqual({ epoch: "test", rev: 3 });
+    },
+  );
+
+  it("recovers offline text and retires a deleted composer on the resume cut", async () => {
+    await mountColdManager();
+    const deleted = tid + 1;
+    const checkpoint = tasksListFixture(
+      [listedTask(), { ...listedTask(), tid: deleted, draft: "Removed draft" }],
+      true,
+    );
+    await flush(() => {
+      connection.onControlMessage(checkpoint);
+    });
+    const uuid = currentTask().uuid;
+    await act(() => {
+      connection.onStatusChange("disconnected");
+      manager.ordinaryDraftStore.edit(uuid, "Typed while offline");
+      connection.onStatusChange("connected");
+    });
+    await flush(() => {
+      connection.onControlMessage({ type: "workspaces_list", workspaces: [] });
+    });
+    expect(manager.readComposerForTest?.(deleted)?.local).toBe("Removed draft");
+    await flush(() => {
+      connection.onControlMessage({
+        type: "tasks_resume",
+        catalog_epoch: checkpoint.catalog_epoch!,
+        base_rev: checkpoint.catalog_rev!,
+        catalog_rev: checkpoint.catalog_rev! + 1,
+        draft_images_seq: checkpoint.draft_images_seq,
+        tasks: [],
+        deleted: [deleted],
+      });
+    });
+    expect(manager.getByTid(deleted)).toBeUndefined();
+    expect(manager.readComposerForTest?.(deleted)).toBeUndefined();
+    expect(manager.readComposerForTest?.(tid)).toMatchObject({
+      local: "Typed while offline",
+    });
+  });
+
+  it("clears retained rows and buffered work when the session ends", async () => {
+    await act(() => {
+      connection.onStatusChange("disconnected");
+      connection.onStatusChange("connected");
+      connection.onControlMessage(tasksListFixture([listedTask()], false));
+      connection.onSessionEnded();
+    });
+    expect(manager.signedOut).toBe(true);
+    expect(manager.getByTid(tid)).toBeUndefined();
+    expect(manager.store.index("sidebar").size).toBe(0);
+    expect(frames.size).toBe(0);
+  });
 
   it("reports a correlated Resume error and waits for server task state", async () => {
     await flush(() => {
@@ -1014,6 +1173,175 @@ describe("task event batches", () => {
   function endHistory() {
     connection.onControlMessage({ type: "task_history_end", tid });
   }
+
+  it.each([
+    "title update",
+    "session init",
+    "history graft",
+    "task reload",
+    "turn result",
+    "process exit",
+  ] as const)(
+    "matches a cold catalog after empty resume following %s",
+    async (change) => {
+      const pending = change === "title update";
+      const replay = change === "session init" || change === "history graft";
+      const canonical = {
+        ...listedTask("claude", pending ? "Pending draft text" : undefined),
+        agent_name: "configured-agent",
+        ...(pending && {
+          status: "pending" as const,
+          alive: false,
+          isProcessing: false,
+        }),
+      };
+      const focused = { ...listedTask(), tid: tid + 1 };
+      const baseline = tasksListFixture(
+        [{ ...canonical, title: pending ? "Old title" : undefined }, focused],
+        true,
+      );
+      if (replay) {
+        path = `/source/project/task/${tid}`;
+        vi.stubGlobal("location", { pathname: path });
+      }
+      await mountColdManager();
+      if (replay) await publishServerStatus(3);
+      await flush(() => {
+        connection.onControlMessage(
+          replay ? { ...baseline, history_tid: tid } : baseline,
+        );
+      });
+
+      if (pending) {
+        await flush(() => {
+          connection.onControlMessage({ type: "title_update", tid, title: "" });
+        });
+      } else if (replay) {
+        await act(() => {
+          manager.retainHistory(new Set([tid]));
+        });
+        await flush(() => {
+          startHistory(2);
+          deliverFixtureEvent(
+            connection.onTaskMessage,
+            tid,
+            {
+              type: "session/init",
+              session_id: "recorded-session",
+              model: "claude",
+              cwd: "/source/project",
+              tools: [],
+              agent_version: "1.0.0",
+              permission_mode: "default",
+              agent: "claude",
+              agent_name: "recorded-agent",
+            },
+            0,
+          );
+          deliverHistoryUser("retained history", 1);
+          if (change === "history graft") endHistory();
+        });
+        expect(currentTask().historyLoaded).toBe(change === "history graft");
+        if (change === "history graft") {
+          // A catalog row can refresh the configuration after history loads.
+          await flush(() => {
+            connection.onControlMessage(taskUpdateFixture(canonical));
+          });
+        }
+      } else {
+        await flush(() => {
+          if (change === "task reload") {
+            connection.onControlMessage({
+              type: "task_reload",
+              tid,
+              reason: "history_lineage",
+            });
+          } else if (change === "turn result") {
+            connection.onTaskMessage(
+              tid,
+              {
+                type: "turn/result",
+                subtype: "success",
+                is_error: false,
+                num_turns: 1,
+                duration_ms: 1,
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+              undefined,
+              undefined,
+              { rowBase: null },
+            );
+          } else {
+            connection.onTaskMessage(tid, { type: "process/exit", code: 0 });
+          }
+        });
+      }
+
+      path = `/source/project/task/${focused.tid}`;
+      vi.stubGlobal("location", { pathname: path });
+      await act(() => {
+        connection.disconnect();
+        connection.connect();
+        render(h(Probe, {}), root);
+      });
+      const base = connection.offeredBase!;
+      expect(base).toEqual({
+        epoch: baseline.catalog_epoch,
+        rev: change === "history graft" ? 1 : baseline.catalog_rev,
+      });
+      await publishServerStatus(3);
+      await flush(() => {
+        connection.onControlMessage({
+          type: "tasks_resume",
+          catalog_epoch: base.epoch,
+          base_rev: base.rev,
+          catalog_rev: base.rev,
+          draft_images_seq: baseline.draft_images_seq,
+          tasks: [],
+          deleted: [],
+        });
+      });
+      if (change === "history graft") {
+        await flush(() => {
+          connection.onControlMessage({
+            type: "task_history_resume",
+            tid,
+            outline: [],
+            epoch: "test-epoch",
+            generation: 1,
+            from_length: 2,
+            history_length: 2,
+          });
+          endHistory();
+        });
+        expect(currentTask().messages).toContainEqual(
+          expect.objectContaining({ uuid: "retained history" }),
+        );
+      }
+      const readCatalog = () => ({
+        title: currentTask().title,
+        agentName: currentTask().agentName,
+        processing: currentTask().isProcessing,
+        lifecycle: [
+          currentTask().alive,
+          currentTask().ending,
+          currentTask().canKill,
+          currentTask().needsAttention,
+          currentTask().hasPendingQuestion,
+        ],
+        sidebar: sidebarRow(currentTask()),
+      });
+      const resumed = readCatalog();
+
+      await mountColdManager();
+      await flush(() => {
+        connection.onControlMessage(
+          tasksListFixture([canonical, focused], true),
+        );
+      });
+      expect(resumed).toEqual(readCatalog());
+    },
+  );
 
   describe("with a held catalog packet", () => {
     const sidebar = vi.fn(() =>

@@ -56,6 +56,7 @@ export function applyAgentUsage(
 
 export const controlDisposition = {
   tasks_list: "task",
+  tasks_resume: "task",
   task_created: "task",
   task_updated: "task",
   task_catalog_updated: "task",
@@ -111,6 +112,7 @@ type TaskControlType = {
 }[keyof typeof controlDisposition];
 export const subscriberOnlyControl = {
   tasks_list: false,
+  tasks_resume: false,
   task_created: false,
   task_updated: false,
   task_catalog_updated: false,
@@ -144,6 +146,7 @@ type TaskControl = Extract<
     type: Exclude<
       TaskControlType,
       | "tasks_list"
+      | "tasks_resume"
       | "task_created"
       | "task_catalog_updated"
       | "task_updated"

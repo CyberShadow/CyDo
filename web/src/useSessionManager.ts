@@ -475,6 +475,8 @@ function mintCompositionId(): CompositionId {
   return `composition:${crypto.randomUUID()}`;
 }
 
+type DraftCatalogFields = Pick<TaskState, "title" | "entryPoint" | "agentName">;
+
 type ComposerStoreEntry = { model: ComposerModel };
 
 const noDraftEffects: readonly DraftEffect[] = [];
@@ -1387,6 +1389,18 @@ export function useTaskManager(
   );
   const [draftStore] = useState(createDraftStore);
   const [reconnectingComposers] = useState(() => new Set<number>());
+  const [hiddenDeleteTids] = useState(() => new Set<number>());
+  const [projectedCatalog] = useState(
+    () => new Map<number, DraftCatalogFields>(),
+  );
+  const rememberDraftCatalog = useCallback(
+    (task: TaskState) => {
+      const { tid, title, entryPoint, agentName } = task;
+      if (tid !== null && !projectedCatalog.has(tid))
+        projectedCatalog.set(tid, { title, entryPoint, agentName });
+    },
+    [projectedCatalog],
+  );
   const requestedProjectTypesRef = useRef(new Map<string, number>());
   const createRuntimeRef = useRef(
     new Map<
@@ -1447,19 +1461,24 @@ export function useTaskManager(
 
   const removeTaskIdentity = useCallback(
     (tid: number) => {
+      projectedCatalog.delete(tid);
+      hiddenDeleteTids.delete(tid);
       const uuid = tidToUuid.get(tid);
       if (uuid === undefined) return;
       removeTask(uuid);
       ordinaryDraftStore.retire(uuid);
       tidToUuid.delete(tid);
     },
-    [ordinaryDraftStore, removeTask],
+    [hiddenDeleteTids, ordinaryDraftStore, projectedCatalog, removeTask],
   );
 
   const removeAbsentTasks = useCallback(
     (tids: number[]) => {
       const uuids: string[] = [];
       for (const tid of tids) {
+        projectedCatalog.delete(tid);
+        hiddenDeleteTids.delete(tid);
+        stashedHistoryRef.current.delete(tid);
         const uuid = tidToUuid.get(tid);
         if (uuid === undefined) continue;
         tidToUuid.delete(tid);
@@ -1468,7 +1487,7 @@ export function useTaskManager(
       }
       removeTasks(uuids);
     },
-    [ordinaryDraftStore, removeTasks],
+    [hiddenDeleteTids, ordinaryDraftStore, projectedCatalog, removeTasks],
   );
 
   const drainControlledEntryRef = useRef<(editorId: EditorId) => void>(() => {
@@ -1592,9 +1611,12 @@ export function useTaskManager(
         form,
         composers.current.get(tid)?.model.local ?? "",
       );
-      if (updated !== task) commitTask(updated.uuid, updated);
+      if (updated !== task) {
+        rememberDraftCatalog(task!);
+        commitTask(updated.uuid, updated);
+      }
     },
-    [commitTask],
+    [commitTask, rememberDraftCatalog],
   );
 
   const registerHistoryRequest = useCallback(
@@ -1917,33 +1939,21 @@ export function useTaskManager(
       const existing = composers.current.get(key);
       if (existing) return existing;
       const tid = typeof key === "number" ? key : undefined;
-      const retained =
-        tid !== undefined &&
-        task &&
-        catalogSync.checkpoint &&
-        !catalogSync.isConfirmed(tid);
       const entry = {
         model: {
           ...makeComposer(tid),
           local: task?.serverDraft ?? "",
-          base: retained ? serverComposer(task) : undefined,
         },
       };
       composers.current.set(key, entry);
       return entry;
     },
-    [catalogSync],
+    [],
   );
 
   const dispatchComposer = useCallback(
     (key: EditorId | number, event: ComposerEvent, publishTask = true) => {
-      const entry =
-        composers.current.get(key) ??
-        (typeof key === "number" && findByTid(key)
-          ? ensureComposer(key, findByTid(key))
-          : undefined);
-      if (!entry)
-        throw new Error("Composer dispatch requires an editor or task");
+      const entry = composers.current.get(key)!;
       const connected = event.type === "recover" || composerConnected(key);
       const previous = entry.model;
       const { model, effects, prepended } = reduceComposer(
@@ -1989,6 +1999,7 @@ export function useTaskManager(
               : projectedTitle(model.local)
             : task.title;
           const ordinaryDraftPresent = !controlled && model.local !== "";
+          if (task.title !== title) rememberDraftCatalog(task);
           if (
             task.pendingSeals !== pending ||
             task.composerSendBlocked !== blocked ||
@@ -2014,11 +2025,11 @@ export function useTaskManager(
     [
       commitTask,
       composerSendBlocked,
+      draftStore,
       composerConnected,
       reconnectingComposers,
-      draftStore,
-      ensureComposer,
       ordinaryDraftStore,
+      rememberDraftCatalog,
     ],
   );
 
@@ -2228,8 +2239,12 @@ export function useTaskManager(
 
           case "delete-task": {
             composers.current.delete(effect.tid);
+            reconnectingComposers.delete(effect.tid);
             const uuid = tidToUuid.get(effect.tid);
-            if (uuid !== undefined) unpublishTask(uuid);
+            if (uuid !== undefined) {
+              hiddenDeleteTids.add(effect.tid);
+              unpublishTask(uuid);
+            }
             const editor = getEditor(draftStore.state, effect.editorId);
             returnFromDeletedDraft(editor.project, effect.tid);
             connRef.current?.deleteTask(effect.tid);
@@ -2248,6 +2263,8 @@ export function useTaskManager(
       draftImageUploads,
       taskAttachmentView,
       draftStore,
+      hiddenDeleteTids,
+      reconnectingComposers,
       returnFromDeletedDraft,
       projectDraft,
       publishComposerReadiness,
@@ -2455,7 +2472,7 @@ export function useTaskManager(
   const handleDraftUpdatedMessage = useCallback(
     (msg: DraftUpdatedMessage) => {
       const task = findByTid(msg.tid);
-      if (!task || tombstoneTidToEditorRef.current.has(msg.tid)) return;
+      if (!task || hiddenDeleteTids.has(msg.tid)) return;
       const previous = composers.current.get(msg.tid)?.model;
       const updated = applyTaskControl(task, msg);
       // The draft frame can carry the composer image list as well as a receipt.
@@ -2476,6 +2493,7 @@ export function useTaskManager(
         !hasDraftTitle(editor.desired.title)
           ? projectedTitle(model.local)
           : updated.title;
+      if (updated.title !== title) rememberDraftCatalog(updated);
       commitTask(task.uuid, {
         ...updated,
         title,
@@ -2501,6 +2519,8 @@ export function useTaskManager(
       dispatchComposer,
       draftStore,
       ordinaryDraftStore,
+      rememberDraftCatalog,
+      hiddenDeleteTids,
     ],
   );
 
@@ -2600,7 +2620,22 @@ export function useTaskManager(
           tombstoneEditorId,
           observation,
         );
-        if (!released) return null;
+        if (!released) {
+          if (row) {
+            const hidden = taskStateFromCatalogRow(
+              row,
+              existing,
+              tidToUuid.get(tid),
+              draftImagesSeq,
+            );
+            bindTaskUuid(tid, hidden.uuid);
+            projectedCatalog.delete(tid);
+            hiddenDeleteTids.add(tid);
+            // The row is part of the checkpoint even while deletion hides it.
+            commitTask(hidden.uuid, hidden, "if-present");
+          }
+          return null;
+        }
         effects.push(...released);
       }
       if (!row && !existing) return null;
@@ -2608,7 +2643,12 @@ export function useTaskManager(
         row && row.status !== "importable"
           ? stashedHistoryRef.current.get(tid)
           : undefined;
-      if (row) stashedHistoryRef.current.delete(tid);
+      const wasHidden = hiddenDeleteTids.has(tid);
+      if (row) {
+        stashedHistoryRef.current.delete(tid);
+        projectedCatalog.delete(tid);
+        hiddenDeleteTids.delete(tid);
+      }
       let updated = row
         ? taskStateFromCatalogRow(
             row,
@@ -2622,6 +2662,7 @@ export function useTaskManager(
       const retainedComposer = composers.current.get(tid)?.model;
       if (
         initialCatalog &&
+        !wasHidden &&
         updated === existing &&
         retainedComposer &&
         composerIsClean(retainedComposer) &&
@@ -2681,12 +2722,13 @@ export function useTaskManager(
           });
       }
       bindTaskUuid(tid, updated.uuid);
+      const hadComposer = composers.current.has(tid);
       const entryModel = ensureComposer(tid, updated);
       const base = serverComposer(updated);
       const model = row
         ? dispatchComposer(
             tid,
-            composerConnected(tid)
+            !hadComposer || composerConnected(tid)
               ? { type: "entry", entry: base }
               : { type: "recover", snapshot: base },
             false,
@@ -2722,6 +2764,7 @@ export function useTaskManager(
     [
       applyDraftEvent,
       bindTaskUuid,
+      commitTask,
       ensureHistory,
       composerSendBlocked,
       composerConnected,
@@ -2730,6 +2773,8 @@ export function useTaskManager(
       releaseTombstonedActivity,
       invalidateTaskPrompts,
       updateTaskSettings,
+      projectedCatalog,
+      hiddenDeleteTids,
     ],
   );
 
@@ -3089,13 +3134,23 @@ export function useTaskManager(
           }
           break;
         }
-        case "tasks_list": {
+        case "tasks_list":
+        case "tasks_resume": {
+          const resume = msg.type === "tasks_resume";
+          const complete = resume || msg.complete;
           const ingestStart = performance.now();
           const epoch = openConnectionEpochRef.current;
           if (!isCurrentOpenEpoch(epoch))
             throw new Error("Tasks list arrived outside an open connection");
-          if (typeof msg.complete !== "boolean" || !Array.isArray(msg.tasks))
-            throw new Error("Invalid tasks list packet");
+          if (
+            (!resume && typeof msg.complete !== "boolean") ||
+            !Array.isArray(msg.tasks)
+          )
+            throw new Error(
+              resume
+                ? "Invalid tasks resume packet"
+                : "Invalid tasks list packet",
+            );
 
           const packetTids = new Set<number>();
           for (const rawEntry of msg.tasks as unknown[]) {
@@ -3125,7 +3180,8 @@ export function useTaskManager(
             packetTids.add(tid);
           }
           const receiving = catalogSync.phase === "receiving";
-          catalogSync.list(packetTids);
+          if (resume) removeAbsentTasks(msg.deleted);
+          else catalogSync.list(packetTids);
 
           const updates = new Map<string, TaskState>();
           const effects: DraftEffect[] = [];
@@ -3155,24 +3211,78 @@ export function useTaskManager(
             updates.set(updated.uuid, updated);
             effects.push(...result.effects);
           }
-          commitTasks(updates, firstInsert, !msg.complete && receiving);
+          if (resume) {
+            // Recover only the socket-scoped parts of retained rows. Untouched
+            // catalog-only rows keep their object and index identities.
+            const recoverTids = new Set([
+              ...stashedHistoryRef.current.keys(),
+              ...projectedCatalog.keys(),
+              ...hiddenDeleteTids,
+              ...reconnectingComposers,
+            ]);
+            for (const tid of recoverTids) {
+              if (packetTids.has(tid)) continue;
+              const uuid = tidToUuid.get(tid);
+              if (uuid === undefined) continue;
+              const task = liveStates.get(uuid)!;
+              let updated = task;
+              const projected = projectedCatalog.get(tid);
+              if (projected && !controlledOwnerByTidRef.current.has(tid)) {
+                updated = { ...updated, ...projected };
+                projectedCatalog.delete(tid);
+              }
+              const entry = ensureComposer(tid, updated);
+              if (hiddenDeleteTids.has(tid))
+                entry.model.base = serverComposer(updated);
+              const model = reconnectingComposers.has(tid)
+                ? dispatchComposer(
+                    tid,
+                    { type: "recover", snapshot: serverComposer(updated) },
+                    false,
+                  )
+                : entry.model;
+              const blocked = composerSendBlocked(tid, model, true);
+              const ordinary =
+                !controlledOwnerByTidRef.current.has(tid) && model.local !== "";
+              if (
+                blocked !== updated.composerSendBlocked ||
+                ordinary !== updated.ordinaryDraftPresent
+              )
+                updated = {
+                  ...updated,
+                  composerSendBlocked: blocked,
+                  ordinaryDraftPresent: ordinary,
+                };
+              const stash = stashedHistoryRef.current.get(tid);
+              if (stash) {
+                updated = seedRetainedTask(updated, stash);
+                updated = ensureHistory(updated, "") ?? updated;
+              }
+              const wasHidden = hiddenDeleteTids.delete(tid);
+              if (updated !== task || wasHidden) {
+                firstInsert = false;
+                updates.set(uuid, updated);
+              }
+            }
+          }
+          commitTasks(updates, firstInsert, !complete && receiving);
           executeDraftEffects(effects);
-          if (msg.complete) {
-            removeAbsentTasks(
-              catalogSync.completeList(
-                msg.catalog_epoch!,
-                msg.catalog_rev!,
-                tidToUuid.keys(),
-              ),
-            );
+          if (complete) {
+            if (resume) {
+              catalogSync.completeResume(msg);
+            } else {
+              removeAbsentTasks(catalogSync.staleListTids(tidToUuid.keys()));
+              catalogSync.completeList(msg.catalog_epoch!, msg.catalog_rev!);
+            }
             store.releaseIndexes();
             reconnectingComposers.clear();
             stashedHistoryRef.current.clear();
             tasksListEpochRef.current = epoch;
             setTasksListEpoch(epoch);
           }
-          performance.measure("cydo:tasks-list:ingest", { start: ingestStart });
-          if (msg.complete) performance.mark("cydo:tasks-list:complete");
+          const kind = resume ? "tasks-resume" : "tasks-list";
+          performance.measure(`cydo:${kind}:ingest`, { start: ingestStart });
+          if (complete) performance.mark(`cydo:${kind}:complete`);
           break;
         }
         case "task_settings": {
@@ -3321,6 +3431,8 @@ export function useTaskManager(
           break;
         case "title_update": {
           const { tid, title } = msg;
+          const projected = projectedCatalog.get(tid);
+          if (projected) projected.title = title || undefined;
           const t = findByTid(tid);
           if (t) {
             const updated = applyTaskControl(t, msg);
@@ -3347,6 +3459,7 @@ export function useTaskManager(
         }
         case "task_deleted": {
           const { tid } = msg;
+          if (catalogSync.checkpoint && !catalogSync.isConfirmed(tid)) break;
           const task = findByTid(tid);
           if (task?.historyRequests.length)
             deletedHistoryRequestsRef.current.set(tid, {
@@ -3441,7 +3554,7 @@ export function useTaskManager(
         }
         case "draft_images_updated": {
           const task = findByTid(msg.tid);
-          if (!task) break;
+          if (!task || hiddenDeleteTids.has(msg.tid)) break;
           commitTask(task.uuid, applyTaskControl(task, msg), "if-present");
           dispatchComposer(msg.tid, {
             type: "images",
@@ -3588,7 +3701,10 @@ export function useTaskManager(
       removeTaskIdentity,
       removeAbsentTasks,
       catalogSync,
+      projectedCatalog,
+      hiddenDeleteTids,
       reconnectingComposers,
+      composerSendBlocked,
       endUnsendDelivery,
       settleUnsend,
       draftImageUploads,
@@ -3621,6 +3737,7 @@ export function useTaskManager(
     const conn = new Connection(
       localBuildId,
       (tid) => !stashedHistoryRef.current.has(tid),
+      () => catalogSync.offer,
     );
     const invalidateCatalogBase = () => {
       catalogSync.invalidate();
@@ -3730,7 +3847,7 @@ export function useTaskManager(
             store.releaseIndexes();
           if (msg.type === "draft_updated") historyTids.add(msg.tid);
           else if ("tid" in msg && msg.tid >= 0) historyTids.add(msg.tid);
-          if (msg.type === "tasks_list") {
+          if (msg.type === "tasks_list" || msg.type === "tasks_resume") {
             for (const entry of msg.tasks) {
               historyTids.add(entry.tid);
               confirmed = catalogSync.confirm(entry.tid) || confirmed;
@@ -3869,6 +3986,8 @@ export function useTaskManager(
       buffer = [];
       openConnectionEpochRef.current = null;
       catalogSync.clear();
+      projectedCatalog.clear();
+      hiddenDeleteTids.clear();
       reconnectingComposers.clear();
       store.releaseIndexes();
       clearTasks();
@@ -3936,6 +4055,7 @@ export function useTaskManager(
     conn.onStatusChange = (status) => {
       setConnectionStatus(status);
       if (status === "disconnected") {
+        const disconnectStart = performance.now();
         connectionEpochRef.current++;
         openConnectionEpochRef.current = null;
         cancelPendingFlush();
@@ -3943,6 +4063,8 @@ export function useTaskManager(
         for (const tid of unsendRequestsRef.current.keys())
           endUnsendDelivery(tid);
         for (const owner of writeOwnersRef.current.values()) {
+          if (findByTid(owner.tid)?.composerSendBlocked)
+            reconnectingComposers.add(owner.tid);
           if (owner.kind === "mcp" || owner.kind === "disk_cleanup")
             owner.onResult("Connection closed");
           if (owner.kind === "prompt-answer") owner.onSettled();
@@ -4013,7 +4135,12 @@ export function useTaskManager(
           }
           if (retainCatalog) {
             const row = catalogOnlyState(task);
-            if (row !== task) updates.set(row.uuid, row);
+            const saved =
+              projectedCatalog.size && task.tid !== null
+                ? projectedCatalog.get(task.tid)
+                : undefined;
+            if (saved) updates.set(row.uuid, { ...row, ...saved });
+            else if (row !== task) updates.set(row.uuid, row);
           }
         }
         // Buffered frames are dropped with the closed epoch, but their stash
@@ -4029,6 +4156,8 @@ export function useTaskManager(
         } else {
           clearTasks();
           tidToUuid.clear();
+          projectedCatalog.clear();
+          hiddenDeleteTids.clear();
           workspacesRef.current = [];
           setWorkspaces([]);
         }
@@ -4051,6 +4180,9 @@ export function useTaskManager(
         setProjectTypeInfo(new Map());
         setTasksListEpoch(null);
         setAgentUsage({});
+        performance.measure("cydo:catalog-disconnect", {
+          start: disconnectStart,
+        });
       } else {
         clearReloadAttempt();
         setLocalNotices((prev) => {
@@ -4106,7 +4238,10 @@ export function useTaskManager(
     };
     conn.onControlMessage = (msg) => {
       if (!isCurrentOpenEpoch(openConnectionEpochRef.current)) return;
-      if (msg.type === "tasks_list" && msg.history_tid !== undefined)
+      if (
+        (msg.type === "tasks_list" || msg.type === "tasks_resume") &&
+        msg.history_tid !== undefined
+      )
         historyChannelRef.current.expect(
           msg.history_tid,
           "",
@@ -4139,6 +4274,8 @@ export function useTaskManager(
       draftImageUploads?.dispose();
       stashedHistoryRef.current.clear();
       catalogSync.clear();
+      projectedCatalog.clear();
+      hiddenDeleteTids.clear();
       reconnectingComposers.clear();
       clearTasks();
       ordinaryDraftStore.clear();
@@ -4147,6 +4284,8 @@ export function useTaskManager(
     };
   }, [
     catalogSync,
+    projectedCatalog,
+    hiddenDeleteTids,
     reconnectingComposers,
     clearTasks,
     commitTasks,
@@ -4446,6 +4585,7 @@ export function useTaskManager(
       if (
         activeTid === null ||
         !connected ||
+        !isCatalogTaskConfirmed(activeTid) ||
         !routeDraftProject?.projectPath ||
         !workspaceAcceptsTasks(routeDraftProject.workspace) ||
         ownedRouteEditorId !== undefined ||
@@ -4707,6 +4847,7 @@ export function useTaskManager(
         (tid, ids) => {
           connRef.current?.removeDraftImages(tid, ids);
         },
+        catalogSync.draftImageFloor,
       );
     };
     reconcile();
@@ -4721,6 +4862,7 @@ export function useTaskManager(
     tasksListEpoch,
     getPublishedTask,
     isCurrentOpenEpoch,
+    catalogSync,
     draftImageUploads,
   ]);
 
@@ -5112,10 +5254,17 @@ export function useTaskManager(
     [publishComposerReadiness],
   );
 
-  const setArchived = useCallback((tid: number, archived: boolean) => {
-    if (findByTid(tid)?.paused) return;
-    connRef.current?.setArchived(tid, archived);
-  }, []);
+  const setArchived = useCallback(
+    (tid: number, archived: boolean) => {
+      if (
+        (catalogSync.checkpoint && !catalogSync.isConfirmed(tid)) ||
+        findByTid(tid)?.paused
+      )
+        return;
+      connRef.current?.setArchived(tid, archived);
+    },
+    [catalogSync],
+  );
 
   const editAskUserDraft = useCallback(
     (tid: number, toolUseId: string, draft: AskUserQuestionDraft) => {

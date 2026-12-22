@@ -160,10 +160,13 @@ export function createDraftImageUploads(upload: DraftImageUploader) {
       listFor: (tid: number) => DraftImageList | undefined,
       epoch: number,
       requestRemoval: (tid: number, ids: string[]) => void,
+      seqFloor = 0,
     ) {
       for (const [tid, task] of records) {
-        const list = listFor(tid);
-        if (!list) continue;
+        const observed = listFor(tid);
+        if (!observed) continue;
+        const list =
+          observed.seq < seqFloor ? { ...observed, seq: seqFloor } : observed;
         const listed = new Set(list.images.map(({ id }) => id));
         const remove: string[] = [];
         for (const [id, { state }] of task) {

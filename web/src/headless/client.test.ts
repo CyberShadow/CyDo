@@ -240,7 +240,9 @@ it("waits for a complete task list on the new socket", async () => {
   const reconnect = client.reconnect().then(completed);
   expect(sockets).toHaveLength(2);
   const newSocket = completeHandshake(sockets[1]!);
-  expect(newSocket.url).toBe(oldSocket.url);
+  expect(newSocket.url).toBe(
+    oldSocket.url + "?catalog_epoch=test&catalog_rev=0",
+  );
 
   newSocket.receive(tasksListFixture([], false));
   await vi.advanceTimersByTimeAsync(50);

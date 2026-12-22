@@ -1,6 +1,6 @@
 module cydo.web.snapshots;
 
-import std.algorithm : find, sort;
+import std.algorithm : find, max, sort;
 import std.conv : to;
 import std.exception : enforce;
 import std.file : exists, readText;
@@ -195,6 +195,24 @@ struct TaskListPlacement
 
 alias TaskListBuckets = int[][4];
 
+bool[int] taskListFocusClosure(int focusTid,
+	int delegate(int) parentOf, int[] delegate(int) childrenOf)
+{
+	bool[int] closure;
+	for (auto tid = focusTid; tid > 0;)
+	{
+		auto parent = parentOf(tid);
+		if (parent < 0)
+			break;
+		closure[tid] = true;
+		tid = parent;
+	}
+	if (focusTid in closure)
+		foreach (tid; childrenOf(focusTid))
+			closure[tid] = true;
+	return closure;
+}
+
 TaskListBuckets planTaskListPackets(TaskListPlacement[] entries, int focusTid = 0)
 {
 	size_t[int] indexByTid;
@@ -254,15 +272,9 @@ TaskListBuckets planTaskListPackets(TaskListPlacement[] entries, int focusTid = 
 	foreach (tid; tids)
 		validateAcyclic(tid);
 
-	bool[int] focusClosure;
-	if (focusTid in indexByTid)
-	{
-		for (auto tid = focusTid; tid in indexByTid; tid = entries[indexByTid[tid]].parent_tid)
-			focusClosure[tid] = true;
-		if (auto children = focusTid in childrenByParent)
-			foreach (tid; *children)
-				focusClosure[tid] = true;
-	}
+	auto focusClosure = taskListFocusClosure(focusTid,
+		tid => tid in indexByTid ? max(0, entries[indexByTid[tid]].parent_tid) : -1,
+		tid => childrenByParent.get(tid, null));
 
 	TaskListBuckets buckets;
 	bool[int] emitted;

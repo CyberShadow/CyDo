@@ -99,7 +99,7 @@ import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, re
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : WsRequestType, WsMessage, RequestHistory, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, ImportUnavailableReason;
-import cydo.protocol : CydoMeta, KillScope, ProjectInfo, RawHistorySource, TaskReloadReason, TaskStateMessage, WorkspaceInfo;
+import cydo.protocol : CatalogBase, CydoMeta, KillScope, ProjectInfo, RawHistorySource, TaskReloadReason, TaskStateMessage, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
 	HistoryBoundary, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
@@ -1231,7 +1231,7 @@ class App
 	}
 
 	package(cydo.server) void onWebSocketAccepted(Client ws, string frontendBuildId = "",
-		WebSocketFeed feed = WebSocketFeed.app, int focusTid = 0, bool focusHistory = false)
+		WebSocketFeed feed = WebSocketFeed.app, int focusTid = 0, bool focusHistory = false, Nullable!CatalogBase catalogBase = Nullable!CatalogBase.init)
 	{
 		if (feed == WebSocketFeed.attention)
 			return taskList.openAttentionFeed(clientHub, ws);
@@ -1243,7 +1243,7 @@ class App
 		clientHub.reply(ws, Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
 		taskTypeSubscriptions.serve(ws, "", "");
 		clientHub.reply(ws, Data(buildAgentsList(runtimeState.snapshotAgentEntries(), config.default_agent).representation));
-		taskList.startBootstrap(ws, focusTid, clientHub, focusHistory ? (Client client, int tid) => handleRequestHistory(client, RequestHistory(tid: tid, max_events: config.ui.history.initial_events)) : null);
+		taskList.startBootstrap(ws, focusTid, clientHub, focusHistory ? (Client client, int tid) => handleRequestHistory(client, RequestHistory(tid: tid, max_events: config.ui.history.initial_events)) : null, catalogBase);
 		clientHub.reply(ws, Data(notices.listMessage().representation));
 		if (discoveryService.scanInProgress)
 			clientHub.reply(ws, Data(toJson(ScanStatusMessage("scan_status", true)).representation));

@@ -9,11 +9,84 @@ import {
 } from "../../scripts/claude-inspect/inventory.mjs";
 import claudeReview from "../data/claude-protocol-review.json";
 import { configureTreeSitterAssets } from "../../web/src/lib/treeSitterRuntime";
+import { fieldsOfClass } from "../../web/src/taskStateFields";
 import { HarnessClient } from "../../web/src/headless/client";
 import { closeSnapshots } from "../../web/src/headless/snapshot";
 import { extractResultText } from "../../web/src/toolResultFields";
 import { parseTestAgent, type AgentType } from "./agent";
 import { withBackend, type TestBackend } from "./backend";
+
+const catalogFields = fieldsOfClass("catalog");
+
+async function verifyResumedCatalog(client: HarnessClient) {
+  const bootstraps = client.frames.filter(
+    (frame) =>
+      "type" in frame &&
+      (frame.type === "tasks_resume" ||
+        (frame.type === "tasks_list" && frame.complete)),
+  );
+  if (
+    !bootstraps.some(
+      (frame) => "type" in frame && frame.type === "tasks_resume",
+    )
+  )
+    return;
+  const latest = bootstraps.at(-1);
+  assert.ok(latest && "type" in latest);
+  assert.equal(
+    client.catalogImageFloor,
+    latest.type === "tasks_resume" ? latest.draft_images_seq : undefined,
+  );
+
+  const cold = new HarnessClient({ catalogResume: false });
+  try {
+    await cold.waitForTaskList();
+    await client.waitFor(
+      "resumed and cold catalogs at the same checkpoint",
+      () => {
+        cold.assertHealthy();
+        const checkpoint = client.catalogCheckpoint;
+        const coldCheckpoint = cold.catalogCheckpoint;
+        if (
+          !checkpoint ||
+          !coldCheckpoint ||
+          checkpoint.epoch !== coldCheckpoint.epoch ||
+          checkpoint.rev !== coldCheckpoint.rev
+        )
+          return false;
+        assert.deepEqual(
+          new Set(client.tasks.keys()),
+          new Set(cold.tasks.keys()),
+        );
+        for (const [tid, row] of client.tasks) {
+          const expected = cold.tasks.get(tid)!;
+          for (const field of catalogFields) {
+            if (field === "childCount" || field === "serverDraftImages")
+              continue;
+            assert.deepEqual(
+              row[field],
+              expected[field],
+              `task ${tid} field ${field}`,
+            );
+          }
+          // seq is sampled from a global counter on send, outside the row revision.
+          assert.deepEqual(
+            row.serverDraftImages.images,
+            expected.serverDraftImages.images,
+            `task ${tid} draft images`,
+          );
+          assert.ok(
+            row.serverDraftImages.seq <= expected.serverDraftImages.seq,
+            `task ${tid} draft image sequence is ahead of the cold row`,
+          );
+        }
+        return true;
+      },
+    );
+  } finally {
+    cold.close();
+  }
+}
 
 type AgentRestriction = [AgentType, ...AgentType[]];
 
@@ -236,6 +309,7 @@ export async function runHarness(file: string) {
         await body({ client: connection, agentType, backend });
         await connection.waitForHistory();
         connection.assertHealthy();
+        await verifyResumedCatalog(connection);
         return connection;
       } finally {
         connection.close();

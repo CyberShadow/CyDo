@@ -974,6 +974,606 @@ describe("submission acknowledgement routing", () => {
     return normal;
   }
 
+  function reconnectCatalog(
+    connection: MockSocket,
+    rows: TaskSnapshotFixture[],
+    fallback: boolean,
+    deleted: number[] = [],
+    baseRev = 0,
+  ) {
+    connection.onStatusChange?.("connected");
+    connection.onControlMessage?.(workspaceCatalog());
+    const full = tasksListFixture(rows, true);
+    connection.onControlMessage?.(
+      fallback
+        ? { ...full, catalog_rev: baseRev + deleted.length }
+        : {
+            type: "tasks_resume",
+            catalog_epoch: full.catalog_epoch!,
+            base_rev: baseRev,
+            catalog_rev: baseRev + deleted.length,
+            draft_images_seq: full.draft_images_seq,
+            tasks: [],
+            deleted,
+          },
+    );
+  }
+
+  it.each([
+    "idle",
+    "server draft",
+    "cleared offline",
+    "edited offline",
+    "pending seal",
+    "outbox",
+    "draft frame",
+    "image frame",
+    "second disconnect",
+  ] as const)(
+    "recovers the same %s composer on an empty resume and a full list",
+    async (scenario) => {
+      await compareCatalogPaths(async (fallback) => {
+        await bootstrapProject();
+        const connection = testState.connection!;
+        const tid = 42;
+        const row = {
+          ...activeSnapshot(tid),
+          draft:
+            scenario === "server draft" || scenario === "cleared offline"
+              ? "Saved draft"
+              : undefined,
+          outbox:
+            scenario === "outbox"
+              ? [
+                  {
+                    id: "queued",
+                    state: "queued" as const,
+                    text: "Earlier prompt",
+                    images: [],
+                  },
+                ]
+              : undefined,
+        };
+        await act(() => connection.onControlMessage?.(tasksList([row])));
+        const uuid = manager!.getByTid(tid)!.uuid;
+        await act(() => {
+          if (scenario === "pending seal") {
+            manager!.ordinaryDraftStore.edit(uuid, "Interrupted submission");
+            expect(manager!.send(uuid, "Interrupted submission")).toBe(true);
+          }
+          if (scenario === "cleared offline") {
+            manager!.ordinaryDraftStore.edit(uuid, "");
+          }
+          connection.onStatusChange?.("disconnected");
+          if (scenario === "edited offline")
+            manager!.ordinaryDraftStore.edit(uuid, "Unsaved offline edit");
+        });
+        await act(() => {
+          reconnectCatalog(connection, [row], fallback);
+          switch (scenario) {
+            case "draft frame":
+              connection.onControlMessage?.({
+                type: "draft_updated",
+                tid,
+                rev: 1,
+                op: "set",
+                text: "Peer edit",
+              });
+              break;
+            case "image frame":
+              connection.onControlMessage?.({
+                type: "draft_images_updated",
+                tid,
+                draft_images: { seq: 1, images: [storedDraftImage] },
+              });
+              break;
+            case "second disconnect":
+              connection.onStatusChange?.("disconnected");
+              reconnectCatalog(connection, [row], fallback);
+              break;
+          }
+        });
+        const local = manager!.ordinaryDraftStore.read(uuid) ?? "";
+        if (scenario === "cleared offline") expect(local).toBe("");
+        if (scenario === "edited offline")
+          expect(local).toBe("Unsaved offline edit");
+        if (scenario === "pending seal")
+          expect(local).toBe("Interrupted submission");
+        await act(() => {
+          manager!.ordinaryDraftStore.edit(uuid, local);
+        });
+        const recovered = catalogTask(tid);
+        const {
+          base,
+          interrupted,
+          local: modelLocal,
+          op,
+          saveTrigger,
+          tid: modelTid,
+        } = recovered.model!;
+        return {
+          ...recovered,
+          model: {
+            base,
+            interrupted,
+            local: modelLocal,
+            op,
+            saveTrigger,
+            tid: modelTid,
+          },
+        };
+      });
+    },
+  );
+
+  describe.each(["empty resume", "focused resume", "full list"] as const)(
+    "%s after a catalog row arrives without its follow-up",
+    (recovery) => {
+      it.each([
+        { change: "peer draft set", text: "Peer draft", rev: 2 },
+        { change: "own draft save", text: "Saved edit", rev: 2 },
+        { change: "sent seal", text: "", rev: 2 },
+        { change: "recall", text: "Queued prompt\n\nOriginal draft", rev: 2 },
+        { change: "return", text: "Queued prompt\n\nOriginal draft", rev: 2 },
+        { change: "image add", text: "Original draft", rev: 1 },
+        { change: "image remove", text: "Original draft", rev: 1 },
+        { change: "title", text: "Original draft", rev: 1 },
+      ] as const)("recovers a $change", async ({ change, text, rev }) => {
+        await bootstrapProject();
+        const connection = testState.connection!;
+        const tid = 42;
+        const queued = {
+          id: "queued-item",
+          state: "queued" as const,
+          text: "Queued prompt",
+          images: [],
+        };
+        const before: TaskSnapshotFixture = {
+          ...activeSnapshot(tid),
+          isProcessing: false,
+          draft: "Original draft",
+          draft_rev: 1,
+          title: "Original title",
+          outbox: change === "recall" || change === "return" ? [queued] : [],
+          draft_images:
+            change === "image remove"
+              ? { seq: 1, images: [storedDraftImage] }
+              : { seq: 0, images: [] },
+        };
+        const after: TaskSnapshotFixture = {
+          ...before,
+          draft: text,
+          draft_rev: rev,
+          title: change === "title" ? "Renamed task" : before.title,
+          outbox: [],
+          draft_images:
+            change === "image add"
+              ? { seq: 1, images: [storedDraftImage] }
+              : change === "image remove"
+                ? { seq: 2, images: [] }
+                : before.draft_images,
+        };
+        testState.route.tid = String(tid);
+        await renderManager();
+        await act(() => {
+          deliverTaskList(connection.onControlMessage, [before]);
+        });
+        const uuid = manager!.getByTid(tid)!.uuid;
+
+        await act(() => {
+          switch (change) {
+            case "own draft save":
+              manager!.ordinaryDraftStore.edit(uuid, text);
+              manager!.saveDraft(tid, "edit");
+              break;
+            case "sent seal":
+              expect(manager!.send(uuid, before.draft!)).toBe(true);
+              break;
+            case "recall":
+              manager!.recallOutboxItem(tid, queued.id);
+              break;
+            case "title":
+              manager!.setTaskTitle(tid, after.title!, vi.fn());
+              break;
+          }
+        });
+        expect(
+          connection.writeComposer.mock.calls.map(([write]) => write),
+        ).toEqual(
+          change === "own draft save"
+            ? [
+                expect.objectContaining({
+                  type: "set_draft",
+                  base_rev: 1,
+                  content: text,
+                }),
+              ]
+            : change === "sent seal"
+              ? [
+                  expect.objectContaining({
+                    type: "seal_draft",
+                    base_rev: 1,
+                    text: before.draft,
+                  }),
+                ]
+              : [],
+        );
+
+        let catalogRev = 1;
+        const publishRow = (
+          snapshot: TaskSnapshotFixture,
+          revision: number,
+        ) => {
+          const { task, draft_images_seq } = taskUpdateFixture(snapshot);
+          connection.onControlMessage?.({
+            type: "task_catalog_updated",
+            catalog_rev: revision,
+            draft_images_seq,
+            task,
+          });
+        };
+        await act(() => {
+          if (change === "sent seal") {
+            const seal = connection.writeComposer.mock.lastCall![0];
+            if (seal.type !== "seal_draft") throw new Error("Expected a seal");
+            const outbox = [{ ...queued, id: seal.item_id, text: seal.text }];
+            publishRow({ ...after, outbox }, catalogRev++);
+            connection.onControlMessage?.({
+              type: "draft_updated",
+              tid,
+              rev,
+              op: "seal",
+              text,
+              outbox,
+              correlation_id: seal.correlation_id,
+            });
+            connection.onControlMessage?.({
+              type: "task_write_result",
+              tid,
+              correlation_id: requireWriteId(seal.correlation_id),
+            });
+            const sending = [{ ...outbox[0]!, state: "sending" as const }];
+            publishRow({ ...after, outbox: sending }, catalogRev++);
+            connection.onControlMessage?.({
+              type: "draft_updated",
+              tid,
+              rev,
+              op: "drain",
+              text,
+              outbox: sending,
+            });
+          }
+          publishRow(after, catalogRev);
+          connection.onStatusChange?.("disconnected");
+        });
+
+        if (recovery === "empty resume") {
+          testState.route.tid = null;
+          await renderManager();
+        }
+        const full = tasksListFixture([after], true);
+        await act(() => {
+          connection.onStatusChange?.("connected");
+          connection.onControlMessage?.(serverStatus());
+          connection.onControlMessage?.(workspaceCatalog());
+          connection.onControlMessage?.(
+            recovery === "full list"
+              ? { ...full, catalog_rev: catalogRev, history_tid: tid }
+              : {
+                  type: "tasks_resume",
+                  catalog_epoch: full.catalog_epoch!,
+                  base_rev: catalogRev,
+                  catalog_rev: catalogRev,
+                  draft_images_seq: full.draft_images_seq,
+                  tasks: recovery === "focused resume" ? full.tasks : [],
+                  history_tid: recovery === "focused resume" ? tid : undefined,
+                  deleted: [],
+                },
+          );
+        });
+        await flushAnimationFrames();
+
+        expect(manager!.ordinaryDraftStore.read(uuid) ?? "").toBe(text);
+        expect(manager!.getByTid(tid)).toMatchObject({
+          title: after.title,
+          outbox: [],
+          serverDraftImages: after.draft_images,
+          composerSendBlocked: false,
+        });
+        expect(connection.writeComposer).toHaveBeenCalledTimes(
+          change === "own draft save" || change === "sent seal" ? 1 : 0,
+        );
+        expect(connection.recallOutboxItem).toHaveBeenCalledTimes(
+          change === "recall" ? 1 : 0,
+        );
+        expect(connection.setTaskTitle).toHaveBeenCalledTimes(
+          change === "title" ? 1 : 0,
+        );
+
+        await act(() => {
+          manager!.ordinaryDraftStore.edit(uuid, "Next edit");
+          manager!.saveDraft(tid, "edit");
+        });
+        expect(connection.writeComposer).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            type: "set_draft",
+            tid,
+            content: "Next edit",
+            base_rev: rev,
+          }),
+        );
+      });
+    },
+  );
+
+  it("unblocks a clean composer after an interrupted title write and empty resume", async () => {
+    await bootstrapProject();
+    const connection = testState.connection!;
+    const tid = 42;
+    const row = activeSnapshot(tid);
+    await act(() => {
+      connection.onControlMessage?.(tasksList([row]));
+      manager!.setTaskTitle(tid, "Title awaiting confirmation", vi.fn());
+    });
+    expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(true);
+    await act(() => {
+      connection.onStatusChange?.("disconnected");
+      reconnectCatalog(connection, [row], false);
+    });
+    expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(false);
+  });
+
+  it("holds an offline edit through the reopened socket until the resume confirms it", async () => {
+    await bootstrapProject();
+    const connection = testState.connection!;
+    const tid = 42;
+    const row = activeSnapshot(tid);
+    await act(() => {
+      connection.onControlMessage?.(tasksList([row]));
+    });
+    const uuid = manager!.getByTid(tid)!.uuid;
+    await act(() => {
+      connection.onStatusChange?.("disconnected");
+      manager!.ordinaryDraftStore.edit(uuid, "Typed while offline");
+      manager!.saveDraft(tid, "edit");
+      expect(connection.writeComposer).not.toHaveBeenCalled();
+      connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(workspaceCatalog());
+      manager!.saveDraft(tid, "edit");
+      expect(manager!.isCatalogTaskConfirmed(tid)).toBe(false);
+      expect(connection.writeComposer).not.toHaveBeenCalled();
+      connection.onControlMessage?.({
+        type: "draft_updated",
+        tid,
+        rev: 1,
+        op: "set",
+        text: "Peer edit",
+      });
+      expect(connection.writeComposer).not.toHaveBeenCalled();
+
+      const full = tasksListFixture([row], true);
+      connection.onControlMessage?.({
+        type: "tasks_resume",
+        catalog_epoch: full.catalog_epoch!,
+        base_rev: full.catalog_rev!,
+        catalog_rev: full.catalog_rev! + 1,
+        draft_images_seq: full.draft_images_seq,
+        tasks: [],
+        deleted: [],
+      });
+    });
+    expect(manager!.isCatalogTaskConfirmed(tid)).toBe(true);
+    expect(connection.writeComposer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: "set_draft", tid, base_rev: 1 }),
+    );
+  });
+
+  it.each([
+    { deleted: false, fallback: false },
+    { deleted: true, fallback: false },
+    { deleted: false, fallback: true },
+    { deleted: true, fallback: true },
+  ])(
+    "reconciles an unacknowledged controlled deletion (deleted: $deleted, fallback: $fallback)",
+    async ({ deleted, fallback }) => {
+      const view = await prepareEditableDraft();
+      const connection = testState.connection!;
+      const tid = 71;
+      const task = manager!.getByTid(tid)!;
+      const row = {
+        ...persistedSnapshot(tid, task.serverDraft),
+        draft_rev: task.draftRev,
+      };
+      await act(() => {
+        connection.onControlMessage?.(tasksList([row]));
+        view.onTextChange("");
+      });
+      expect(connection.deleteTask).toHaveBeenCalledWith(tid);
+      expect(manager!.getByTid(tid)).toBeUndefined();
+      const latest = {
+        ...row,
+        draft: "Last write before the deletion",
+        draft_rev: row.draft_rev + 1,
+      };
+      await act(() => {
+        connection.onControlMessage?.({
+          ...taskUpdateFixture(latest),
+          catalog_rev: 1,
+        });
+      });
+      expect(manager!.getByTid(tid)).toBeUndefined();
+      await act(() => {
+        connection.onStatusChange?.("disconnected");
+        reconnectCatalog(
+          connection,
+          deleted ? [] : [latest],
+          fallback,
+          deleted ? [tid] : [],
+          1,
+        );
+      });
+      if (deleted) {
+        expect(manager!.getByTid(tid)).toBeUndefined();
+        expect(manager!.readComposerForTest?.(tid)).toBeUndefined();
+      } else {
+        expect(manager!.getByTid(tid)?.serverDraft).toBe(latest.draft);
+        expect(manager!.readComposerForTest?.(tid)?.local).toBe(latest.draft);
+      }
+    },
+  );
+
+  it.each([
+    { deleted: false, fallback: false },
+    { deleted: true, fallback: false },
+    { deleted: false, fallback: true },
+    { deleted: true, fallback: true },
+  ])(
+    "checkpoints a never-shown draft while its deletion is pending (deleted: $deleted, fallback: $fallback)",
+    async ({ deleted, fallback }) => {
+      const correlationId = await prepareCreatingDraft();
+      const connection = testState.connection!;
+      const tid = 72;
+      const view = (await renderManager()).draftView;
+      if (view?.kind !== "resolved")
+        throw new Error("Unbound editor did not resolve");
+      const row = {
+        ...persistedSnapshot(tid, ""),
+        title: "Created before clear",
+      };
+      await act(() => {
+        connection.onControlMessage?.(tasksList([]));
+        view.onTextChange("");
+        connection.onControlMessage?.(
+          taskCreatedMessage({
+            agent_name: "agent",
+            tid,
+            workspace: "source",
+            project_path: "/source-project",
+            correlation_id: correlationId,
+          }),
+        );
+        connection.onControlMessage?.({
+          ...taskUpdateFixture(row),
+          catalog_rev: 1,
+        });
+      });
+      expect(connection.deleteTask).toHaveBeenCalledWith(tid);
+      expect(manager!.getByTid(tid)).toBeUndefined();
+      await act(() => {
+        connection.onStatusChange?.("disconnected");
+        reconnectCatalog(
+          connection,
+          deleted ? [] : [row],
+          fallback,
+          deleted ? [tid] : [],
+          1,
+        );
+      });
+
+      if (deleted) {
+        expect(manager!.getByTid(tid)).toBeUndefined();
+        expect(manager!.readComposerForTest?.(tid)).toBeUndefined();
+      } else {
+        expect(manager!.getByTid(tid)?.title).toBe(row.title);
+        expect(manager!.readComposerForTest?.(tid)?.local).toBe("");
+      }
+    },
+  );
+
+  it("recovers a controlled text edit without retaining its projected catalog title", async () => {
+    await compareCatalogPaths(async (fallback) => {
+      const view = await prepareEditableDraft();
+      const connection = testState.connection!;
+      const tid = 71;
+      const task = manager!.getByTid(tid)!;
+      const row = {
+        ...persistedSnapshot(tid, task.serverDraft),
+        title: "Server title",
+        draft_rev: task.draftRev,
+      };
+      await act(() => {
+        connection.onControlMessage?.(tasksList([row]));
+        view.onTextChange("Unsent controlled edit");
+      });
+      expect(manager!.getByTid(tid)?.title).toBe("Unsent controlled edit");
+      testState.route.tid = null;
+      await act(() => {
+        connection.onStatusChange?.("disconnected");
+        expect(manager!.getByTid(tid)?.title).toBe("Server title");
+        reconnectCatalog(connection, [row], fallback);
+      });
+      expect(manager!.getByTid(tid)?.title).toBe("Server title");
+      expect(manager!.readComposerForTest?.(tid)?.local).toBe(
+        "Unsent controlled edit",
+      );
+      return catalogTask(tid);
+    });
+  });
+
+  it.each(["entry point", "agent"] as const)(
+    "restores the saved %s when a controlled selection has no acknowledgement",
+    async (field) => {
+      await compareCatalogPaths(async (fallback) => {
+        await prepareEditableDraft();
+        const connection = testState.connection!;
+        const tid = 71;
+        const task = manager!.getByTid(tid)!;
+        const row = {
+          ...persistedSnapshot(tid, task.serverDraft),
+          draft_rev: task.draftRev,
+        };
+        await act(() => {
+          connection.onControlMessage?.(tasksList([row]));
+          const entries = projectTaskTypes("entry", "blank");
+          connection.onControlMessage?.({
+            ...entries,
+            entry_points: [
+              ...entries.entry_points,
+              ...projectTaskTypes("alternate-entry", "alternate-type")
+                .entry_points,
+            ],
+          });
+          connection.onControlMessage?.({
+            type: "agents_list",
+            agents: ["agent", "alternate"].map((name) =>
+              agentInfoEntry({
+                name,
+                driver: "claude",
+                supports_steering: true,
+                availability: "available",
+              }),
+            ),
+            default_agent: "agent",
+          });
+        });
+        const view = (await renderManager()).draftView;
+        if (view?.kind !== "resolved")
+          throw new Error("Controlled draft did not resolve");
+        await act(() => {
+          if (field === "entry point")
+            view.onEntryPointChange("alternate-entry");
+          else view.onAgentChange("alternate");
+        });
+        const edited = (await renderManager()).draftView;
+        expect(edited).toMatchObject(
+          field === "entry point"
+            ? { entryPoint: "alternate-entry" }
+            : { agent: "alternate" },
+        );
+        testState.route.tid = null;
+        await act(() => {
+          connection.onStatusChange?.("disconnected");
+          reconnectCatalog(connection, [row], fallback);
+        });
+        expect(manager!.getByTid(tid)).toMatchObject({
+          entryPoint: row.entry_point,
+          agentName: row.agent_name,
+        });
+        return catalogTask(tid);
+      });
+    },
+  );
+
   it("initializes the same fresh catalog tasks and composers on both publication paths", async () => {
     const queued = {
       id: "queued",
@@ -6596,6 +7196,31 @@ describe("submission acknowledgement routing", () => {
         tid,
         [image.id],
       );
+    });
+
+    it("settles an upload and removal that make no catalog row change", async () => {
+      const { connection, finishUpload } = await startUpload();
+      await act(() => connection.onStatusChange?.("disconnected"));
+      await act(() => {
+        finishUpload({ image, seq: stored.seq });
+      });
+      expect(publishedView().pending).toEqual([pending]);
+
+      await act(() => {
+        connection.onStatusChange?.("connected");
+        connection.onControlMessage?.(workspaceCatalog());
+        connection.onControlMessage?.({
+          type: "tasks_resume",
+          catalog_epoch: "test-epoch",
+          base_rev: 0,
+          catalog_rev: 0,
+          draft_images_seq: 2,
+          tasks: [],
+          deleted: [],
+        });
+      });
+      expect(publishedView().pending).toEqual([]);
+      expect(manager!.getByTid(tid)?.serverDraftImages).toEqual(empty);
     });
 
     it("keeps an in-flight upload pending through reconnect", async () => {

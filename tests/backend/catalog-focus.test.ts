@@ -40,7 +40,7 @@ harnessTest(
 
     const cursor = client.frames.length;
     client.disconnect();
-    await client.reconnect();
+    await client.reconnect({ catalogResume: false });
     const ordinary = firstList(client, cursor).tasks.map(({ tid }) => tid);
     assert.ok(ordinary.includes(root));
     assert.ok(!ordinary.includes(parent) && !ordinary.includes(focus));
@@ -92,7 +92,11 @@ harnessTest(
       const next = focused.frames.length;
       const nextRequest = focused.sentFrames.length;
       focused.disconnect();
-      await focused.reconnect({ focus: root, focusHistory: true });
+      await focused.reconnect({
+        focus: root,
+        focusHistory: true,
+        catalogResume: false,
+      });
       const refocusPacket = firstList(focused, next);
       assert.equal(refocusPacket.history_tid, root);
       const refocused = refocusPacket.tasks.map(({ tid }) => tid);

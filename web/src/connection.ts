@@ -1,3 +1,4 @@
+import type { CatalogCheckpoint } from "./catalogSync";
 import { CatalogRevision } from "./catalogRevision";
 import { parseTaskId, readBrowserRoute } from "./routing";
 import { serverEndpoints } from "./serverEndpoints";
@@ -49,6 +50,8 @@ export class Connection {
   constructor(
     private readonly frontendBuildId = "",
     private readonly wantsFocusHistory: (tid: number) => boolean = () => false,
+    private readonly catalogBase: () => CatalogCheckpoint | undefined = () =>
+      undefined,
   ) {}
 
   private status: ConnectionStatus = "connecting";
@@ -124,6 +127,11 @@ export class Connection {
       if (this.wantsFocusHistory(focus))
         url.searchParams.set("focus_history", "1");
     }
+    const base = this.catalogBase();
+    if (base) {
+      url.searchParams.set("catalog_epoch", base.epoch);
+      url.searchParams.set("catalog_rev", String(base.rev));
+    }
     const attempt = Array.from(
       crypto.getRandomValues(new Uint8Array(16)),
       (byte) => byte.toString(16).padStart(2, "0"),
@@ -136,7 +144,7 @@ export class Connection {
 
     type RawFrame = string | ArrayBuffer;
     let firstTaskListSeen = false;
-    const catalogRevision = new CatalogRevision();
+    const catalogRevision = new CatalogRevision(base);
     let gatePaused = false;
     let queuedFrames: RawFrame[] = [];
     let firstAnimationFrame: number | null = null;
@@ -246,16 +254,21 @@ export class Connection {
           {
             onControlMessage: (message) => {
               catalogRevision.observe(message);
-              if (message.type === "tasks_list") {
-                performance.measure("cydo:tasks-list:decode", {
+              if (
+                message.type === "tasks_list" ||
+                message.type === "tasks_resume"
+              ) {
+                const kind =
+                  message.type === "tasks_list" ? "tasks-list" : "tasks-resume";
+                performance.measure(`cydo:${kind}:decode`, {
                   start: decodeStart,
                   end: parseStart,
                 });
-                performance.measure("cydo:tasks-list:parse", {
+                performance.measure(`cydo:${kind}:parse`, {
                   start: parseStart,
                   end: parseEnd,
                 });
-                if (!firstTaskListSeen) {
+                if (message.type === "tasks_list" && !firstTaskListSeen) {
                   firstTaskListSeen = true;
                   if (!document.hidden) {
                     gatePaused = true;

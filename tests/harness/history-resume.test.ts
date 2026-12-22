@@ -647,7 +647,7 @@ harnessTest(
     const sentOffset = client.sentFrames.length;
     await client.reconnect();
     const seeded = client.tasks.get(tid)!;
-    assert.notEqual(seeded.uuid, old.uuid);
+    assert.equal(seeded.uuid, old.uuid);
     assert.deepEqual(seeded.messages, []);
     assert.equal(seeded.historyCheckpoint, undefined);
     assert.equal(

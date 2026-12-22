@@ -158,6 +158,9 @@ vi.mock("./connection", () => ({
     disconnect() {}
     requestTaskTypes() {}
     requestTaskSettings() {}
+    writeComposer() {
+      return true;
+    }
     requestHistory() {
       return true;
     }
@@ -2586,6 +2589,34 @@ describe("project routes", () => {
     browse_only: true,
   };
 
+  const serverStatus = {
+    type: "server_status",
+    protocol_fingerprint: PROTOCOL_FINGERPRINT,
+    dev_mode: false,
+    build_id: "",
+    ui: {
+      config_editor: {
+        enabled: false,
+        config_path: "/config/config.yaml",
+        workspace: "",
+        project_path: "",
+        files: [],
+      },
+      performance: {
+        rendered_tasks: {
+          target: 4,
+          unrender_after_ms: 300_000,
+          idle_delay_ms: 2_000,
+        },
+      },
+      history: { initial_events: 100 },
+      usage: { coloring: "pace", remaining: false },
+      sidebar: { order: "oldest_first", sort: "creation" },
+    },
+    heic_conversion: { available: false },
+    auth_enabled: false,
+  } satisfies ControlMessage;
+
   it("updates the composer and Resume in place on an unscoped task route", async () => {
     const root = mountRoute("/task/7");
     const receive = liveManager.receive!;
@@ -2593,33 +2624,7 @@ describe("project routes", () => {
       receive({ type: "workspaces_list", workspaces: [] });
     });
     await actStep(() => {
-      receive({
-        type: "server_status",
-        protocol_fingerprint: PROTOCOL_FINGERPRINT,
-        dev_mode: false,
-        build_id: "",
-        ui: {
-          config_editor: {
-            enabled: false,
-            config_path: "/config/config.yaml",
-            workspace: "",
-            project_path: "",
-            files: [],
-          },
-          performance: {
-            rendered_tasks: {
-              target: 4,
-              unrender_after_ms: 300_000,
-              idle_delay_ms: 2_000,
-            },
-          },
-          history: { initial_events: 100 },
-          usage: { coloring: "pace", remaining: false },
-          sidebar: { order: "oldest_first", sort: "creation" },
-        },
-        heic_conversion: { available: false },
-        auth_enabled: false,
-      });
+      receive(serverStatus);
     });
     const composer = () => root.querySelector(".input-textarea");
     const resume = () =>
@@ -2697,51 +2702,130 @@ describe("project routes", () => {
     expect(location.pathname).toBe("/task/7");
   });
 
-  it("shows retained task titles while the pane waits for the reconnect row", async () => {
-    state.realSidebar = true;
-    const root = mountRoute("/task/7");
-    const receive = liveManager.receive!;
-    const task = { ...stoppedTask, title: "Kept on reconnect" };
-    await actStep(() => {
-      receive({ type: "workspaces_list", workspaces: [] });
-      deliverTaskList(receive, [task]);
-    });
-    await actPoll({
-      description: "task pane before disconnect",
-      ready: () => root.querySelector(".session-body") !== null,
-    });
+  it.each(["list", "resume"] as const)(
+    "shows retained task titles while the pane waits for the reconnect %s",
+    async (kind) => {
+      state.realSidebar = true;
+      const root = mountRoute("/task/7");
+      const receive = liveManager.receive!;
+      const task = { ...stoppedTask, title: "Kept on reconnect" };
+      await actStep(() => {
+        receive(serverStatus);
+        receive({ type: "workspaces_list", workspaces: [] });
+        deliverTaskList(receive, [task]);
+      });
+      await actPoll({
+        steps: 100,
+        description: "task pane before disconnect",
+        ready: () => root.querySelector(".session-body") !== null,
+      });
 
-    await actStep(() => {
-      liveManager.setStatus!("disconnected");
-    });
-    expect(root.querySelector(".sidebar-list")?.textContent).toContain(
-      task.title,
-    );
-    await actStep(() => {
-      liveManager.setStatus!("connected");
-      receive({ type: "workspaces_list", workspaces: [] });
-    });
-    await actPoll({
-      description: "workspaces applied before any catalog frame",
-      ready: () => liveManager.manager?.connected === true,
-    });
-    expect(root.querySelector(".sidebar-list")?.textContent).toContain(
-      task.title,
-    );
-    expect(root.textContent).toContain("Loading…");
-    expect(root.querySelector(".session-empty")).not.toBeNull();
-    expect(root.querySelector(".session-body")).toBeNull();
+      await actPoll({
+        steps: 100,
+        description: "original history requested",
+        ready: () =>
+          liveManager.manager?.getByTid(task.tid)?.historyRequests.length === 1,
+      });
+      const history = {
+        tid: task.tid,
+        outline: [],
+        history_length: 1,
+        epoch: "test-epoch",
+        generation: 1,
+      };
+      await actStep(() => {
+        receive({
+          type: "task_history_start",
+          ...history,
+          total: 1,
+          window_start: 0,
+          user_before_window: false,
+        });
+        liveManager.receiveTaskMessage!(
+          task.tid,
+          {
+            type: "item/started",
+            item_type: "user_message",
+            item_id: "retained-prompt",
+            content: [{ type: "text", text: "Prompt in the reconnect stash" }],
+          },
+          0,
+          undefined,
+          { base: null },
+        );
+        receive({ type: "task_history_end", tid: task.tid });
+      });
+      await actPoll({
+        steps: 100,
+        description: "original transcript loaded",
+        ready: () => root.textContent.includes("Prompt in the reconnect stash"),
+      });
+      const uuid = liveManager.manager!.getByTid(task.tid)!.uuid;
+      await actStep(() => {
+        liveManager.setStatus!("disconnected");
+        liveManager.manager!.ordinaryDraftStore.edit(
+          uuid,
+          "Typed while offline",
+        );
+      });
+      expect(root.querySelector(".sidebar-list")?.textContent).toContain(
+        task.title,
+      );
+      await actStep(() => {
+        liveManager.setStatus!("connected");
+        receive(serverStatus);
+        receive({ type: "workspaces_list", workspaces: [] });
+      });
+      await actPoll({
+        steps: 100,
+        description: "workspaces applied before any catalog frame",
+        ready: () => liveManager.manager?.connected === true,
+      });
+      expect(root.querySelector(".sidebar-list")?.textContent).toContain(
+        task.title,
+      );
+      expect(root.textContent).toContain("Loading…");
+      expect(root.querySelector(".session-empty")).not.toBeNull();
+      expect(root.querySelector(".session-body")).toBeNull();
 
-    await actStep(() => {
-      deliverTaskList(receive, [task], false);
-    });
-    await actPoll({
-      description: "first reconnect packet confirms the task",
-      ready: () => root.querySelector(".session-body") !== null,
-    });
-    expect(root.textContent).not.toContain("Loading task…");
-    expect(liveManager.manager?.tasksLoaded).toBe(false);
-  });
+      await actStep(() => {
+        if (kind === "list") {
+          deliverTaskList(receive, [task], false);
+        } else {
+          const base = tasksListFixture([task], true);
+          receive({
+            type: "tasks_resume",
+            catalog_epoch: base.catalog_epoch!,
+            base_rev: base.catalog_rev!,
+            catalog_rev: base.catalog_rev!,
+            draft_images_seq: base.draft_images_seq,
+            tasks: base.tasks,
+            deleted: [],
+          });
+        }
+      });
+      await actPoll({
+        steps: 100,
+        description: "first reconnect packet confirms the task",
+        ready: () => root.querySelector(".session-body") !== null,
+      });
+      expect(root.textContent).not.toContain("Loading task…");
+      expect(liveManager.manager?.tasksLoaded).toBe(kind === "resume");
+      expect(root.querySelector(".welcome-prompt")).toBeNull();
+      expect(liveManager.manager?.ordinaryDraftStore.read(uuid)).toBe(
+        "Typed while offline",
+      );
+      await actStep(() => {
+        receive({ type: "task_history_resume", ...history, from_length: 1 });
+        receive({ type: "task_history_end", tid: task.tid });
+      });
+      await actPoll({
+        steps: 100,
+        description: "validated transcript is visible",
+        ready: () => root.textContent.includes("Prompt in the reconnect stash"),
+      });
+    },
+  );
 
   it("shows a never-accepted task with a sealed item as starting", async () => {
     const root = mountRoute("/task/7");

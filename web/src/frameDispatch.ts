@@ -51,6 +51,7 @@ const controlMessageTypes = {
   focus_hint: true,
   scan_status: true,
   tasks_list: true,
+  tasks_resume: true,
   history_operations: true,
 } satisfies Record<ControlMessage["type"], true>;
 
@@ -439,9 +440,18 @@ export function dispatchServerFrame(
   );
   const accept = (frame: Record<string, unknown> | null = raw) =>
     gate?.accept(frame) ?? true;
-  if (raw.type === "tasks_list") {
+  if (raw.type === "tasks_list" || raw.type === "tasks_resume") {
     if (
-      typeof raw.complete !== "boolean" ||
+      (raw.type === "tasks_list"
+        ? typeof raw.complete !== "boolean"
+        : !Array.isArray(raw.deleted) ||
+          raw.deleted.some(
+            (tid: unknown) =>
+              typeof tid !== "number" || !Number.isSafeInteger(tid) || tid <= 0,
+          ) ||
+          typeof raw.draft_images_seq !== "number" ||
+          !Number.isSafeInteger(raw.draft_images_seq) ||
+          raw.draft_images_seq < 0) ||
       !Array.isArray(raw.tasks) ||
       (raw.history_tid !== undefined &&
         (typeof raw.history_tid !== "number" ||
@@ -455,7 +465,11 @@ export function dispatchServerFrame(
               row.tid === raw.history_tid,
           )))
     )
-      throw new Error("Invalid tasks list message");
+      throw new Error(
+        raw.type === "tasks_list"
+          ? "Invalid tasks list message"
+          : "Invalid tasks resume message",
+      );
     if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
   } else if (raw.type === "history_operations") {
     if (typeof tid !== "number" || !isHistoryOperations(raw.history_operations))

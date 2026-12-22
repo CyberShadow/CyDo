@@ -120,9 +120,9 @@ harnessTest(
     );
     const received = client.frames.slice(receivedAt);
     const packet = received.find(
-      (frame) => "type" in frame && frame.type === "tasks_list",
+      (frame) => "type" in frame && frame.type === "tasks_resume",
     );
-    assert.ok(packet && "type" in packet && packet.type === "tasks_list");
+    assert.ok(packet && "type" in packet && packet.type === "tasks_resume");
     assert.equal(packet.history_tid, undefined);
     const history = received.flatMap((frame) =>
       "type" in frame &&

@@ -170,6 +170,10 @@ export class TaskModel {
     }));
   }
 
+  stashedHistoryTids() {
+    return [...this.stashedHistory.keys()];
+  }
+
   hasStashedHistory(tid: number) {
     return this.stashedHistory.has(tid);
   }
@@ -230,9 +234,15 @@ export class TaskModel {
       this.stashedHistory.delete(invalidatedTid);
     switch (msg.type) {
       case "tasks_list":
-        this.catalogSync.list(msg.tasks.map(({ tid }) => tid));
+      case "tasks_resume":
+        if (msg.type === "tasks_list") {
+          this.catalogSync.list(msg.tasks.map(({ tid }) => tid));
+        } else {
+          for (const tid of msg.deleted) this.removeTask(tid);
+        }
         msg.tasks.forEach((entry) => {
           this.snapshot(entry, msg.draft_images_seq);
+          this.catalogSync.confirm(entry.tid);
           if (entry.tid === msg.history_tid) {
             if (this.initialHistoryBudget === undefined)
               throw new Error("Focus history requires server status");
@@ -243,26 +253,39 @@ export class TaskModel {
             );
           }
         });
-        if (msg.complete) {
-          for (const tid of this.catalogSync.completeList(
-            msg.catalog_epoch!,
-            msg.catalog_rev!,
-            this.tasks.keys(),
-          ))
+        if (msg.type === "tasks_resume") {
+          for (const [tid, stash] of this.stashedHistory) {
+            const task = this.tasks.get(tid);
+            if (task) this.set(tid, seedRetainedTask(task, stash));
+          }
+          this.stashedHistory.clear();
+          this.catalogSync.completeResume(msg);
+        } else if (msg.complete) {
+          for (const tid of this.catalogSync.staleListTids(this.tasks.keys()))
             this.removeTask(tid);
+          this.catalogSync.completeList(msg.catalog_epoch!, msg.catalog_rev!);
           this.stashedHistory.clear();
         }
         break;
       case "task_catalog_updated":
-        this.snapshot(msg.task, msg.draft_images_seq);
-        break;
       case "task_updated":
-        this.snapshot(msg.task, msg.draft_images_seq, msg.details);
+        this.snapshot(
+          msg.task,
+          msg.draft_images_seq,
+          msg.type === "task_updated" ? msg.details : undefined,
+        );
+        this.catalogSync.confirm(msg.task.tid);
         break;
       case "task_created":
         this.set(msg.tid, taskStateFromCreated(msg));
+        this.catalogSync.confirm(msg.tid);
         break;
       case "task_deleted":
+        if (
+          this.catalogSync.checkpoint &&
+          !this.catalogSync.isConfirmed(msg.tid)
+        )
+          break;
         this.diskCleanupWrites.delete(msg.tid);
         this.removeTask(msg.tid);
         break;

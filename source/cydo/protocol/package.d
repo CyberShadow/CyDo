@@ -15,10 +15,10 @@ struct WireSemantics
 	string text;
 }
 
-enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=attention query parameter, an optional single positive integer focus query parameter, and an optional single attempt query parameter of 1–64 ASCII letters, digits, underscores, or hyphens; a single focus_history=1 is allowed with focus. Malformed or duplicate feed, focus, focus_history, or attempt values are rejected with HTTP 400. After authentication, supplied attempt IDs are recorded for /_/api/websocket-attempt. Application sockets receive server_status first. Application clients using the frame gate open it only if protocol_fingerprint matches their own; on mismatch they block frame processing. Attention sockets start with attention_snapshot and disconnect on any inbound data. The browser app uses the server's build_id, when available, to decide whether to reload.";
+enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=attention query parameter, an optional single positive integer focus query parameter, and an optional single attempt query parameter of 1–64 ASCII letters, digits, underscores, or hyphens; a single focus_history=1 is allowed with focus. Application sockets may offer catalog_epoch (the 32 lowercase hexadecimal digits of the server epoch) and catalog_rev (a nonnegative decimal integer) together, at most once each. Malformed, duplicate or partial catalog offers and any catalog offer on the attention feed are rejected with HTTP 400, as are malformed or duplicate feed, focus, focus_history, or attempt values. After authentication, supplied attempt IDs are recorded for /_/api/websocket-attempt. Application sockets receive server_status first. Application clients using the frame gate open it only if protocol_fingerprint matches their own; on mismatch they block frame processing. Attention sockets start with attention_snapshot and disconnect on any inbound data. The browser app uses the server's build_id, when available, to decide whether to reload.";
 
 @WireSemantics(protocolHandshakeRule)
-@WireSemantics("On the application feed, server_status is followed by workspaces_list, unscoped task_types_list, agents_list, and the first tasks_list packet. The server invokes any announced focus replay before sending initial notices; replay frames follow ordinary history readiness and may arrive before or after the notices. The server then sends notices_list, scan_status if a scan is running, and agent_usage snapshots, before the deferred tasks_list packets. Broadcasts can interleave with these initial snapshots, and task_updated can introduce a tid before its catalog row arrives.")
+@WireSemantics("On the application feed, server_status is followed by workspaces_list, unscoped task_types_list, agents_list, and either tasks_resume for an accepted catalog offer or the first tasks_list packet otherwise. The server invokes any announced focus replay before sending initial notices; replay frames follow ordinary history readiness and may arrive before or after the notices. The server then sends notices_list, scan_status if a scan is running, and agent_usage snapshots, before any deferred tasks_list packets. Broadcasts can interleave with these initial snapshots, and task_updated can introduce a tid before its catalog row arrives.")
 @WireSemantics("A frame without type is a task envelope carrying event or unconfirmedUserEvent, with seq when sequenced.")
 @WireSemantics("Browser requests are WsMessage objects whose type is a WsRequestType. If decoding the request frame or its nested payloads fails, the connection closes without a reply. Handlers validate user-entered content, such as JSON in the raw-event editor, and return the existing error reply on the same connection. A request targeting an importable task can receive an import-first error.")
 struct ProtocolRules {}
@@ -2321,7 +2321,27 @@ struct TasksListMessage
 	@JSONOptional int history_tid;
 }
 
-@WireSemantics("Full task row and details upsert. During initial catalog delivery, task_updated can introduce a tid before its tasks_list row arrives; the later row carries the same or newer state. When a change also produces title_update, draft_updated, or draft_images_updated, its catalog update is sent first.")
+struct CatalogBase
+{
+	string epoch;
+	long rev;
+}
+
+@WireSemantics("Replaces the tasks_list sequence when the server accepts the offered catalog_epoch and catalog_rev. Carries the current row of every task changed after base_rev and every tid deleted after it, plus the focus closure whether or not it changed. Applying it to the catalog at base_rev gives the catalog at catalog_rev. Updates pending before server_status are published before the new socket joins and reach it through its bootstrap. Deltas with revisions up to catalog_rev can precede the resume after the socket joins; later ones follow it. A refused offer gets the ordinary tasks_list sequence, which is authoritative for membership.")
+@WireSemantics("child_count is 0. draft_images_seq applies to every task's draft image list, including tasks without a row here. history_tid has the meaning documented on tasks_list. Import availability is observed after this frame, and changes follow as task_updated.")
+struct TasksResumeMessage
+{
+	string type = "tasks_resume";
+	string catalog_epoch;
+	long base_rev;
+	long catalog_rev;
+	long draft_images_seq;
+	TaskCatalogRow[] tasks;
+	int[] deleted;
+	@JSONOptional int history_tid;
+}
+
+@WireSemantics("Full task row and details upsert. During a full-list bootstrap, task_updated can introduce a tid before its tasks_list row arrives; the later row carries the same or newer state. When a change also produces title_update, draft_updated, or draft_images_updated, its catalog update is sent first.")
 @WireSemantics("Every catalog delta has a strictly increasing catalog_rev per socket. Row or stored details changes and deletions advance the revision.")
 struct TaskUpdatedMessage
 {
@@ -2383,6 +2403,7 @@ struct TaskCatalogRow
 	@WireSemantics("The driver's native session or thread identifier used to resume the native session, such as a Claude session UUID. Omitted until assigned by the agent.")
 	@JSONOptional string agent_session_id;
 	TaskStatus status;
+	@WireSemantics("Loading hint meaningful only in tasks_list packets.")
 	@JSONName("child_count") size_t childCount;
 	@JSONOptional int parent_tid;
 	@JSONOptional string relation_type;

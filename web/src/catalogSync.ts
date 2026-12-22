@@ -1,4 +1,4 @@
-import type { ControlMessage } from "./protocol";
+import type { ControlMessage, TasksResumeMessage } from "./protocol";
 
 export type CatalogCheckpoint = Readonly<{ epoch: string; rev: number }>;
 
@@ -7,9 +7,9 @@ export class CatalogSync {
   private listed = new Set<number>();
   phase: "awaiting" | "receiving" | "complete" = "awaiting";
   checkpoint: CatalogCheckpoint | undefined;
-
   private frameFailed = false;
   private baseInvalidated = false;
+  draftImageFloor: number | undefined;
 
   get offer() {
     return this.baseInvalidated ? undefined : this.checkpoint;
@@ -22,6 +22,7 @@ export class CatalogSync {
 
   resetConnection() {
     this.frameFailed = false;
+    this.draftImageFloor = undefined;
     this.confirmed.clear();
     this.listed.clear();
     this.phase = "awaiting";
@@ -54,14 +55,22 @@ export class CatalogSync {
     this.phase = "receiving";
   }
 
-  completeList(
-    epoch: string,
-    rev: number,
-    retained: Iterable<number>,
-  ): number[] {
-    const stale = this.checkpoint
+  staleListTids(retained: Iterable<number>): number[] {
+    return this.checkpoint
       ? Array.from(retained).filter((tid) => !this.listed.has(tid))
       : [];
+  }
+
+  completeList(epoch: string, rev: number) {
+    this.complete(epoch, rev);
+  }
+
+  completeResume(message: TasksResumeMessage) {
+    this.draftImageFloor = message.draft_images_seq;
+    this.complete(message.catalog_epoch, message.catalog_rev);
+  }
+
+  private complete(epoch: string, rev: number) {
     if (!this.frameFailed) {
       this.checkpoint = { epoch, rev };
       this.baseInvalidated = false;
@@ -69,7 +78,6 @@ export class CatalogSync {
     this.phase = "complete";
     this.confirmed.clear();
     this.listed.clear();
-    return stale;
   }
 
   applied(message: ControlMessage) {
