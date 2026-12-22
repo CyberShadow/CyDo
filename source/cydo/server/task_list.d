@@ -12,7 +12,7 @@ import cydo.agent.session : AgentSession, InputState;
 
 import cydo.agent.contract : Agent;
 import cydo.domain.tasks.model : TaskData;
-import cydo.protocol : CatalogBase, TaskActionRefusals, TaskCreatedMessage, TaskLiveModel,
+import cydo.protocol : CatalogConnect, CatalogKey, CatalogKeyMessage, TaskActionRefusals, TaskCreatedMessage, TaskLiveModel,
 	TaskCatalogRow, TaskDetails, TaskDetailsMessage, TaskStatus;
 import cydo.web.catalog_publisher : CatalogPublisher, CatalogPublisherHost;
 public import cydo.web.catalog_store : TaskLaunchAvailability;
@@ -217,8 +217,15 @@ final class TaskList
 		return scopes;
 	}
 
+	/// Sends the catalog key before the socket can receive any catalog frame.
+	void joinClient(Client ws, ClientHub hub, CatalogKey key)
+	{
+		hub.reply(ws, Data(toJson(CatalogKeyMessage("catalog_key", key.keyId, key.key)).representation));
+		hub.add(ws);
+	}
+
 	void startBootstrap(Client ws, int focusTid, ClientHub hub, void delegate(Client, int) pushHistory,
-		Nullable!CatalogBase catalogBase = Nullable!CatalogBase.init)
+		CatalogConnect catalog)
 	{
 		import core.time : MonoTime;
 		import std.logger : infof;
@@ -227,10 +234,12 @@ final class TaskList
 			&buildStoredTaskListRows, host.draftImageSequence, { bootstraps.remove(ws); },
 			() => publisher.rev, publisher.epoch, pushHistory);
 		bootstraps[ws] = bootstrap;
-		if (!catalogBase.isNull)
+		if (!catalog.base.isNull && catalog.offeredKeyId.length && catalog.offeredKeyId != catalog.key.keyId)
+			infof("task-list-resume refused=key base=%d", catalog.base.get.rev);
+		else if (!catalog.base.isNull)
 		{
 			auto buildStart = MonoTime.currTime;
-			auto base = catalogBase.get;
+			auto base = catalog.base.get;
 			auto changes = publisher.changesSince(base.epoch, base.rev);
 			if (changes.refusal == CatalogStore.Refusal.none)
 			{
@@ -404,6 +413,7 @@ unittest
 
 version (unittest) private final class TaskListFixture
 {
+	import cydo.protocol : CatalogBase, CatalogKey;
 	import cydo.domain.tasks.model : TaskTable;
 	import cydo.foundation.client : TestClient;
 	import std.file : exists;
@@ -456,13 +466,18 @@ version (unittest) private final class TaskListFixture
 		tasks.bindObserver(list.publisher);
 	}
 
+	static CatalogConnect connect(CatalogBase base)
+	{
+		return CatalogConnect(Nullable!CatalogBase(base));
+	}
+
 	// Match the App's status reply and the join that follows it.
-	TestClient join()
+	TestClient join(CatalogKey key = CatalogKey.init)
 	{
 		import ae.net.asockets : DisconnectType;
 		auto client = new TestClient;
 		hub.reply(client, Data(`{"type":"server_status"}`.representation));
-		hub.add(client);
+		list.joinClient(client, hub, key);
 		client.handleDisconnect = (string, DisconnectType) {
 			hub.remove(client);
 			list.cancelBootstrap(client);
@@ -598,7 +613,8 @@ unittest
 {
 	import ae.net.asockets : socketManager;
 	import cydo.foundation.json : jsonParse;
-	import cydo.protocol : TaskCatalogUpdatedMessage, TasksResumeMessage;
+	import cydo.protocol : CatalogBase, TaskCatalogUpdatedMessage, TasksResumeMessage;
+	import std.algorithm : startsWith;
 
 	auto fixture = new TaskListFixture;
 	foreach (tid; 1 .. 4)
@@ -611,7 +627,9 @@ unittest
 
 	fixture.tasks[1].title = "Before server_status";
 	auto client = fixture.join();
-	assert(client.sent == [`{"type":"server_status"}`]);
+	assert(client.sent.length == 2 && client.sent[0] == `{"type":"server_status"}`);
+	// The key precedes every catalog frame on the socket, pending deltas included.
+	assert(client.sent[1].startsWith(`{"type":"catalog_key"`));
 	assert(fixture.socket.sent.length == 1);
 	auto before = jsonParse!TaskCatalogUpdatedMessage(fixture.socket.sent[0]);
 	assert(before.task.tid == 1 && before.task.title == "Before server_status");
@@ -619,14 +637,15 @@ unittest
 	fixture.tasks[2].title = "After join";
 	int historyTid;
 	fixture.list.startBootstrap(client, 2, fixture.hub, (Client target, int tid) {
-		assert(target is client && client.sent.length == 3);
+		assert(target is client && client.sent.length == 4);
 		historyTid = tid;
-	}, Nullable!CatalogBase(base));
-	assert(client.sent.length == 3 && historyTid == 2);
-	auto after = jsonParse!TaskCatalogUpdatedMessage(client.sent[1]);
+	}, fixture.connect(base));
+	assert(client.sent.length == 4 && historyTid == 2);
+	// The resume cut publishes the pending mark.
+	auto after = jsonParse!TaskCatalogUpdatedMessage(client.sent[2]);
 	assert(after.type == "task_catalog_updated" && after.task.tid == 2);
 	assert(after.catalog_rev > before.catalog_rev);
-	auto resume = jsonParse!TasksResumeMessage(client.sent[2]);
+	auto resume = jsonParse!TasksResumeMessage(client.sent[3]);
 	assert(resume.type == "tasks_resume" && resume.history_tid == 2);
 	assert(resume.catalog_epoch == base.epoch && resume.base_rev == base.rev);
 	assert(resume.catalog_rev == after.catalog_rev && resume.draft_images_seq == 17);
@@ -641,9 +660,36 @@ unittest
 
 	fixture.tasks[2].title = "After resume";
 	socketManager.loop();
-	assert(client.sent.length == 4);
-	auto later = jsonParse!TaskCatalogUpdatedMessage(client.sent[3]);
+	assert(client.sent.length == 5);
+	auto later = jsonParse!TaskCatalogUpdatedMessage(client.sent[4]);
 	assert(later.catalog_rev > resume.catalog_rev && later.task.title == "After resume");
+}
+
+@("The catalog key precedes the reply and a foreign key ID is refused")
+unittest
+{
+	import cydo.foundation.json : jsonParse;
+	import cydo.protocol : CatalogBase, CatalogKey, TasksListMessage, TasksResumeMessage;
+
+	auto fixture = new TaskListFixture;
+	fixture.tasks[1] = TaskData(1, "main", "/repo");
+	fixture.seed();
+	auto publisher = fixture.list.publisher;
+	auto base = CatalogBase(publisher.epoch, publisher.rev);
+	auto key = CatalogKey("0123456789abcdef", "a2V5");
+
+	foreach (offered; ["", key.keyId, "fedcba9876543210"])
+	{
+		auto client = fixture.join(key);
+		fixture.list.startBootstrap(client, 0, fixture.hub, null,
+			CatalogConnect(Nullable!CatalogBase(base), offered, key));
+		assert(client.sent[1] == `{"type":"catalog_key","key_id":"0123456789abcdef","key":"a2V5"}`);
+		if (offered == "fedcba9876543210")
+			assert(jsonParse!TasksListMessage(client.sent[2]).type == "tasks_list");
+		else
+			assert(jsonParse!TasksResumeMessage(client.sent[2]).type == "tasks_resume");
+		client.disconnect();
+	}
 }
 
 @("A resume observes vanished import availability only while connected")
@@ -651,7 +697,7 @@ unittest
 {
 	import ae.net.asockets : socketManager;
 	import cydo.foundation.json : jsonParse;
-	import cydo.protocol : TasksResumeMessage, TaskUpdatedMessage;
+	import cydo.protocol : CatalogBase, TasksResumeMessage, TaskUpdatedMessage;
 	import cydo.foundation.testing : TestDir;
 	import std.file : remove, write;
 	import std.path : buildPath;
@@ -672,9 +718,9 @@ unittest
 
 		remove(path);
 		auto client = fixture.join();
-		fixture.list.startBootstrap(client, 0, fixture.hub, null, Nullable!CatalogBase(base));
-		assert(client.sent.length == 2 && fixture.socket.sent.length == 0);
-		auto resume = jsonParse!TasksResumeMessage(client.sent[1]);
+		fixture.list.startBootstrap(client, 0, fixture.hub, null, fixture.connect(base));
+		assert(client.sent.length == 3 && fixture.socket.sent.length == 0);
+		auto resume = jsonParse!TasksResumeMessage(client.sent[2]);
 		assert(resume.type == "tasks_resume" && resume.catalog_rev == base.rev);
 		assert(resume.tasks.length == 0 && resume.deleted.length == 0);
 		if (disconnect)
@@ -683,14 +729,14 @@ unittest
 
 		if (disconnect)
 		{
-			assert(fixture.socket.sent.length == 0 && client.sent.length == 2);
+			assert(fixture.socket.sent.length == 0 && client.sent.length == 3);
 			assert(publisher.rev == base.rev);
 		}
 		else
 		{
-			assert(fixture.socket.sent.length == 1 && client.sent.length == 3);
-			assert(client.sent[2] == fixture.socket.sent[0]);
-			auto update = jsonParse!TaskUpdatedMessage(client.sent[2]);
+			assert(fixture.socket.sent.length == 1 && client.sent.length == 4);
+			assert(client.sent[3] == fixture.socket.sent[0]);
+			auto update = jsonParse!TaskUpdatedMessage(client.sent[3]);
 			assert(update.type == "task_updated" && update.catalog_rev > resume.catalog_rev);
 			assert(update.task.tid == 1 && update.task.browse_only);
 			assert(update.details.import_workspaces.get.length == 0);
@@ -703,7 +749,7 @@ unittest
 {
 	import ae.net.asockets : socketManager;
 	import cydo.foundation.json : JSONPartial, jsonParse;
-	import cydo.protocol : TaskCatalogUpdatedMessage, TaskDeletedMessage, TasksListMessage,
+	import cydo.protocol : CatalogBase, TaskCatalogUpdatedMessage, TaskDeletedMessage, TasksListMessage,
 		TasksResumeMessage, TaskUpdatedMessage;
 	import std.algorithm : sort;
 	import std.random : Mt19937, uniform;
@@ -800,7 +846,7 @@ unittest
 		mutate();
 		auto client = fixture.join();
 		mutate();
-		fixture.list.startBootstrap(client, 0, fixture.hub, null, Nullable!CatalogBase(offered.base));
+		fixture.list.startBootstrap(client, 0, fixture.hub, null, fixture.connect(offered.base));
 		const resumed = jsonParse!FrameHeader(client.sent[$ - 1]).type == "tasks_resume";
 		if (round < 2)
 			assert(!resumed, "A base below the tombstone floor must get a list");
@@ -826,6 +872,9 @@ unittest
 
 				switch (jsonParse!FrameHeader(frame).type)
 				{
+				case "catalog_key":
+					assert(cursor == 1, "The key must precede every catalog frame");
+					break;
 				case "task_catalog_updated":
 					auto update = jsonParse!TaskCatalogUpdatedMessage(frame);
 					delta(update.catalog_rev);

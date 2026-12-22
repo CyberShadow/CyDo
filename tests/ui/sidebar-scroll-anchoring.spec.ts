@@ -70,6 +70,10 @@ test("oldest-first sidebar anchors task updates and reveals selections", async (
   await page.addStyleTag({ content: ".sidebar-list { max-height: 93px; }" });
   await expect(selected).toHaveClass(/\bactive\b/);
   await expect(changing).toHaveCount(0);
+  // The load can be warm, from the peer's cache, and list the focused task
+  // early: wait for the other rows before positioning any.
+  await expect(witness).toHaveCount(1);
+  await expect(page.locator(".sidebar-loading-item")).toHaveCount(0);
 
   await test.step("anchor newer task updates with the selection visible or scrolled away", async () => {
     for (const row of [selected, witness]) {

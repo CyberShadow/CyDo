@@ -1128,3 +1128,13 @@ it.each(["removed attachment", "stale revision"] as const)(
     }
   },
 );
+
+it("keeps the catalog key out of its raw frames before and after the handshake", () => {
+  const key = { type: "catalog_key", key_id: "0123456789abcdef", key: "a2V5" };
+  const client = new HarnessClient();
+  sockets[0]!.receive(key);
+  completeHandshake(sockets[0]!);
+  sockets[0]!.receive(key);
+
+  expect(client.rawFrames).toEqual([matchingServerStatus]);
+});

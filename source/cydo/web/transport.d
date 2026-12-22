@@ -33,7 +33,7 @@ version (unittest) import cydo.foundation.platform.local_endpoint : LocalEndpoin
 import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : McpContentItem, McpContentResult, WaitTaskRequest;
-import cydo.protocol : CatalogBase, TaskStatus, GitCommitSubjectsRequest;
+import cydo.protocol : CatalogBase, CatalogConnect, TaskStatus, GitCommitSubjectsRequest;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.usage.capacity_evidence : UtcOffset, parseUtcOffsets;
 import cydo.protocol : DraftImage, DraftImageUploadResponse, WebSocketAttemptStatus;
@@ -145,7 +145,7 @@ enum WebSocketFeed { app, attention }
 struct WebSocketCallbacks
 {
 	ClientHub hub;
-	void delegate(Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid, bool focusHistory, Nullable!CatalogBase catalogBase) onAccepted;
+	void delegate(Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid, bool focusHistory, CatalogConnect catalog) onAccepted;
 	void delegate(Client ws, string text) onMessage;
 	void delegate(Client ws, string reason, DisconnectType type) onDisconnected;
 }
@@ -587,7 +587,7 @@ class TransportAdapter
 		WebSocketFeed feed;
 		int focusTid;
 		bool focusHistory;
-		Nullable!CatalogBase catalogBase;
+		CatalogConnect catalog;
 		string frontendBuildId;
 		WebSocketAdapter ws;
 		try
@@ -622,7 +622,14 @@ class TransportAdapter
 					|| !epochs[0].all!(c => isDigit(c) || (c >= 'a' && c <= 'f'))
 					|| !revisions[0].length || !revisions[0].all!isDigit)
 					throw new Exception("Invalid WebSocket catalog base");
-				catalogBase = Nullable!CatalogBase(CatalogBase(epochs[0], to!long(revisions[0])));
+				catalog.base = Nullable!CatalogBase(CatalogBase(epochs[0], to!long(revisions[0])));
+			}
+			foreach (value; parameters.valuesOf("catalog_key"))
+			{
+				if (catalog.base.isNull || catalog.offeredKeyId.length || value.length != 16
+					|| !value.all!(c => isDigit(c) || (c >= 'a' && c <= 'f')))
+					throw new Exception("Invalid WebSocket catalog_key");
+				catalog.offeredKeyId = value;
 			}
 			auto buildId = parameters.get("build_id", "");
 			if (buildId.length <= 64 && buildId.representation.all!(c => isAlphaNum(c) || c == '_' || c == '-'))
@@ -651,7 +658,8 @@ class TransportAdapter
 			auth_.register(ws, session.get);
 		ws.sendBinary = true;
 		auto client = websocketCallbacks_.hub.register(ws);
-		websocketCallbacks_.onAccepted(client, frontendBuildId, feed, focusTid, focusHistory, catalogBase);
+		catalog.key = auth_.catalogKey(session.isNull ? "" : session.get);
+		websocketCallbacks_.onAccepted(client, frontendBuildId, feed, focusTid, focusHistory, catalog);
 		if (feed == WebSocketFeed.attention)
 			ws.handleReadData = (Data data) {
 				ws.disconnect("Unexpected data on attention feed", DisconnectType.requested);
@@ -2019,13 +2027,14 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 	WebSocketTestObserver observer = WebSocketTestObserver.init, int* acceptedFocusTid = null,
 	RawSourceLookupStatus rawSourceStatus = RawSourceLookupStatus.ok,
 	LiveFileWrite liveFileWrite = null, string ifMatch = null, string ifNoneMatch = null, string clientMessage = null,
-	bool* acceptedFocusHistory = null, Nullable!CatalogBase* acceptedCatalogBase = null)
+	bool* acceptedFocusHistory = null, Nullable!CatalogBase* acceptedCatalogBase = null,
+	CatalogConnect* acceptedCatalog = null)
 {
 	import std.file : mkdir, mkdirRecurse, rmdirRecurse, write;
 	import cydo.foundation.testing : TestDir;
 
 	const upgrade = webSocketUpgrade || resource == webSocketResource || acceptedBuildId !is null || acceptedFocusTid !is null || acceptedFocusHistory !is null
-		|| acceptedCatalogBase !is null;
+		|| acceptedCatalogBase !is null || acceptedCatalog !is null;
 	assert(upgrade || (observer.onAccepted is null && observer.onDisconnected is null
 		&& observer.onMessage is null && clientMessage is null),
 		"A WebSocket observer requires an upgrade request");
@@ -2057,7 +2066,7 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 	void delegate() finishLogout;
 	void delegate() finishDisconnect;
 	auto callbacks = WebSocketCallbacks(observer.hub is null ? new ClientHub : observer.hub);
-	callbacks.onAccepted = (Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid, bool focusHistory, Nullable!CatalogBase catalogBase) {
+	callbacks.onAccepted = (Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid, bool focusHistory, CatalogConnect catalog) {
 		accepted++;
 		if (observer.onAccepted !is null)
 			observer.onAccepted(ws, frontendBuildId);
@@ -2070,7 +2079,9 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 		if (acceptedFocusHistory !is null)
 			*acceptedFocusHistory = focusHistory;
 		if (acceptedCatalogBase !is null)
-			*acceptedCatalogBase = catalogBase;
+			*acceptedCatalogBase = catalog.base;
+		if (acceptedCatalog !is null)
+			*acceptedCatalog = catalog;
 	};
 	callbacks.onMessage = (Client ws, string text) {
 		assert(observer.onMessage !is null, "Unexpected client message in the WebSocket request fixture");
@@ -2358,6 +2369,9 @@ unittest
 		epochParam ~ "&catalog_rev=%201", epochParam ~ "&catalog_rev=9223372036854775808",
 		offer ~ "&%63atalog_epoch=" ~ epoch, offer ~ "&%63atalog_rev=0",
 		"feed=attention&" ~ offer,
+		"catalog_key=0123456789abcdef", offer ~ "&catalog_key", offer ~ "&catalog_key=",
+		offer ~ "&catalog_key=0123456789abcde", offer ~ "&catalog_key=0123456789abcdeF",
+		offer ~ "&catalog_key=0123456789abcdef&catalog_key=0123456789abcdef",
 	])
 	{
 		auto accepted = Nullable!CatalogBase(CatalogBase("untouched", -1));
@@ -2378,6 +2392,50 @@ unittest
 	}
 }
 
+@("An upgrade carries the offered key ID and the catalog key of its own session")
+unittest
+{
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => password == "correct");
+	auto first = sessionCookie(auth.post("/_/auth/login", "password=correct"));
+	auto second = sessionCookie(auth.post("/_/auth/login", "password=correct"));
+
+	CatalogConnect connect(string cookie, string query = "")
+	{
+		CatalogConnect catalog;
+		auto response = requestOverUnixSocket(true, webSocketResource ~ query, auth.host, auth.origin,
+			"GET", auth.gate, cookie, webSocketUpgrade: true, acceptedCatalog: &catalog);
+		assert(response.status == HttpStatusCode.SwitchingProtocols);
+		return catalog;
+	}
+
+	auto offer = connect(first, "?catalog_epoch=0123456789abcdef0123456789abcdef&catalog_rev=3"
+		~ "&catalog_key=fedcba9876543210");
+	assert(offer.offeredKeyId == "fedcba9876543210" && offer.base.get.rev == 3);
+	auto again = connect(first);
+	assert(again.offeredKeyId is null);
+	assert(again.key == offer.key);
+	auto other = connect(second);
+	assert(other.key.keyId != offer.key.keyId && other.key.key != offer.key.key);
+}
+
+@("A new server process derives different catalog keys for the same session")
+unittest
+{
+	import std.algorithm : all;
+	import std.ascii : isDigit;
+	import std.base64 : Base64;
+
+	auto gate = new AuthGate(false, null, Nullable!PasswordCredential.init);
+	auto key = gate.catalogKey("session");
+	assert(key == gate.catalogKey("session"));
+	assert(key.keyId.length == 16 && key.keyId.all!(c => isDigit(c) || (c >= 'a' && c <= 'f')));
+	assert(Base64.decode(key.key).length == 32);
+
+	auto restarted = new AuthGate(false, null, Nullable!PasswordCredential.init)
+		.catalogKey("session");
+	assert(restarted.keyId != key.keyId && restarted.key != key.key);
+}
+
 version (unittest) private enum webSocketAttemptProbe = "/_/api/websocket-attempt";
 
 @("Record an authenticated WebSocket attempt for the attempt probe")
@@ -2393,7 +2451,7 @@ unittest
 	auto probeConnector = localEndpointConnector(socketPath);
 	IConnection connection = wsConnector.getConnection();
 	auto callbacks = WebSocketCallbacks(new ClientHub);
-	callbacks.onAccepted = (Client ws, string buildId, WebSocketFeed feed, int focusTid, bool focusHistory, Nullable!CatalogBase catalogBase) {};
+	callbacks.onAccepted = (Client ws, string buildId, WebSocketFeed feed, int focusTid, bool focusHistory, CatalogConnect catalog) {};
 	callbacks.onDisconnected = (Client ws, string reason, DisconnectType type) {};
 	auto adapter = new TransportAdapter("", callbacks, null, null, McpCallbacks.init, auth.gate);
 	adapter.startHttpServer(null, null);
@@ -2518,7 +2576,7 @@ unittest
 		int accepted;
 		int disconnected;
 		auto callbacks = WebSocketCallbacks(new ClientHub);
-		callbacks.onAccepted = (Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid, bool focusHistory, Nullable!CatalogBase catalogBase) {
+		callbacks.onAccepted = (Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid, bool focusHistory, CatalogConnect catalog) {
 			assert(feed == WebSocketFeed.attention);
 			assert(frontendBuildId == "frontend-test");
 			accepted++;

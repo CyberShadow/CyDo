@@ -201,6 +201,43 @@ describe("Connection client behavior", () => {
     vi.restoreAllMocks();
   });
 
+  it("delivers the catalog key only after the handshake and never reports it", () => {
+    const logged = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "warn"),
+      vi.spyOn(console, "error"),
+    ];
+    const conn = new Connection();
+    const onCatalogKey = vi.fn();
+    const onFrameFailure = vi.fn();
+    const onControlMessage = vi.fn();
+    conn.onCatalogKey = onCatalogKey;
+    conn.onFrameFailure = onFrameFailure;
+    conn.onControlMessage = onControlMessage;
+    conn.connect();
+    const ws = MockWebSocket.instances[0]!;
+    const key = JSON.stringify({
+      type: "catalog_key",
+      key_id: "0123456789abcdef",
+      key: "c2VjcmV0",
+    });
+
+    ws.emitOpen();
+    ws.emitMessage(key);
+    expect(onCatalogKey).not.toHaveBeenCalled();
+    ws.emitMessage(JSON.stringify(matchingServerStatus));
+    ws.emitMessage(key);
+
+    expect(onCatalogKey).toHaveBeenCalledTimes(1);
+    expect(onFrameFailure).not.toHaveBeenCalled();
+    expect(onControlMessage).toHaveBeenCalledTimes(1);
+    expect(
+      logged.filter((spy) => JSON.stringify(spy.mock.calls).includes("c2Vj"))
+        .length,
+    ).toBe(0);
+    for (const spy of logged) spy.mockRestore();
+  });
+
   it("reports the frontend build ID in the websocket handshake", () => {
     const conn = new Connection("build+branch & revision");
     conn.connect();
@@ -227,6 +264,18 @@ describe("Connection client behavior", () => {
       conn.disconnect();
     }
     expect(waits.map((wait) => wait?.since)).toEqual([0, 5000]);
+  });
+
+  it("says nothing of a saved-catalog read after a disconnect", () => {
+    vi.useFakeTimers();
+    const conn = new Connection();
+    const onWaitChange = vi.fn();
+    conn.onWaitChange = onWaitChange;
+    conn.awaitSavedCatalog();
+    conn.disconnect();
+    onWaitChange.mockClear();
+    vi.advanceTimersByTime(5000);
+    expect(onWaitChange).not.toHaveBeenCalled();
   });
 
   describe("connection wait", () => {

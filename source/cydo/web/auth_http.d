@@ -17,7 +17,7 @@ import cydo.auth.credential : PasswordCredential, verifyPassword;
 import cydo.auth.rate_limit : LoginRateLimiter;
 import cydo.auth.sessions : SessionStore;
 import cydo.foundation.json : toJson;
-import cydo.protocol : AuthMethod;
+import cydo.protocol : AuthMethod, CatalogKey;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.protocol : serverPathPrefix;
 import cydo.web.endpoints : Endpoint, EndpointKind;
@@ -56,6 +56,8 @@ final class AuthGate
 	private string[WebSocketAdapter] sockets;
 	private TimerTask sweepTimer;
 	private MonoTime delegate() linkClock;
+	/// Root of the per-session catalog cache keys. Never leaves memory.
+	private immutable(ubyte)[32] catalogSecret;
 	private struct LoginLink
 	{
 		string next;
@@ -67,10 +69,14 @@ final class AuthGate
 		Verifier verify = null, MonoTime delegate() linkClock = null,
 		long delegate() lifetime = null)
 	{
+		import ae.sys.osrng : genRandom;
 		import std.digest : LetterCase, toHexString;
 		import std.digest.sha : sha256Of;
 		import std.path : absolutePath;
 
+		ubyte[32] secret;
+		genRandom(secret[]);
+		catalogSecret = secret;
 		this.enabled = enabled;
 		if (!enabled)
 			return;
@@ -86,6 +92,28 @@ final class AuthGate
 		limiter = LoginRateLimiter(() => MonoTime.currTime());
 		this.credential = credential;
 		sessions.revokeOtherEpochs(epoch);
+	}
+
+	/**
+	 * The catalog cache key of one session. With authentication disabled the
+	 * session hash is empty, and every local client gets the same key.
+	 */
+	CatalogKey catalogKey(string sessionHash) const
+	{
+		import std.base64 : Base64;
+		import std.digest : LetterCase, toHexString;
+		import std.digest.hmac : hmac;
+		import std.digest.sha : SHA256;
+		import std.string : representation;
+
+		auto derive(string label)
+		{
+			return hmac!SHA256((label ~ "\0" ~ sessionHash).representation, catalogSecret[]);
+		}
+
+		auto id = derive("catalog-key-id");
+		auto key = derive("catalog-key");
+		return CatalogKey(toHexString!(LetterCase.lower)(id[0 .. 8]).idup, Base64.encode(key[]).idup);
 	}
 
 	bool setCredential(Nullable!PasswordCredential value)

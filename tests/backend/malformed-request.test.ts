@@ -9,6 +9,7 @@ const backendLog = "/tmp/cydo-malformed-request-backend.log";
 // The server sends its initial snapshots independently of the request.
 const bootstrapTypes = new Set([
   "server_status",
+  "catalog_key",
   "workspaces_list",
   "task_types_list",
   "agents_list",

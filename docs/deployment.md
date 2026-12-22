@@ -75,6 +75,37 @@ a [drop-in](#environment-and-logs).
 `CYDO_AUTH_USER` and `CYDO_AUTH_PASS` have been removed. Setting either one,
 even to an empty value, prevents startup. Use `cydo passwd` instead.
 
+## Browser storage
+
+To show the task list sooner after a reload, the browser keeps a copy of it in
+IndexedDB (database `cydo-catalog`): each task's sidebar row, including its
+title, project path and saved composer draft. Transcripts are not stored. A
+snapshot of the rows is compressed and encrypted with AES-256-GCM. Next to it, a
+second record holds the unarchived top-level tasks of that snapshot and the
+number of children of each top-level task, compressed and encrypted the same
+way; a page without an opened task shows these first. Later changes are appended
+to a journal, encrypted but not compressed.
+
+Some of the copy is visible in plaintext: the server's epoch, revision numbers,
+the key ID, the number of journal entries and the size of each record.
+
+The server derives the key from a random secret it keeps in memory and from the
+sign-in session, and sends it over the authenticated connection. The browser
+keeps it in memory only. A page opened after you have signed out, signed out
+everywhere or changed the password, after the session expired or was revoked,
+or after the server restarted cannot read the cached task data. A page that was
+already open may still hold the key in memory. With authentication disabled,
+any local client gets the key.
+
+Signing out and finding the session ended also try to delete the copy. Signing
+out does not wait for the deletion to finish. After you sign out, the encrypted
+copy may stay on disk, unreadable to newly opened pages, until the next sign-in
+in that browser overwrites it: the browser may refuse storage access, or another
+tab may be using the database at that moment. A tab that has not yet noticed the
+sign-out may still write a copy under its old key, and so may one that signed
+out before receiving a key. Such a copy can replace a newer session's cache.
+Each case costs one full download of the task list.
+
 ## HTML and SVG previews
 
 CyDo renders agent-written HTML and SVG from a separate hostname that never

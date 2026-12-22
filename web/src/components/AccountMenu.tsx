@@ -1,3 +1,4 @@
+import { purgeCatalogForLogout } from "../catalogCache";
 import { serverEndpoints } from "../serverEndpoints";
 import { useOverlay } from "../overlay";
 import {
@@ -100,12 +101,20 @@ function AccountMenuPanel({
   const overlayRef = useOverlay();
   return (
     <div class="account-menu-panel" id={id} ref={overlayRef}>
-      <form method="post" action={serverEndpoints.authLogout}>
+      <form
+        method="post"
+        action={serverEndpoints.authLogout}
+        onSubmit={purgeCatalogForLogout}
+      >
         <button class="btn account-menu-item" type="submit">
           Log out
         </button>
       </form>
-      <form method="post" action={serverEndpoints.authLogoutAll}>
+      <form
+        method="post"
+        action={serverEndpoints.authLogoutAll}
+        onSubmit={purgeCatalogForLogout}
+      >
         <button class="btn account-menu-item" type="submit">
           Log out everywhere
         </button>

@@ -28,6 +28,10 @@ Cases listed under "Must be handled" are real and in scope.
   backend speaks it, and it changes freely, without compatibility or changelog
   entries. The protocol fingerprint check rejects a mismatched frontend.
 - **Only CyDo writes its database.** A hand-edited database is out of scope.
+- **Only CyDo's frontend writes its browser storage.** Hand-edited cache
+  records are out of scope.
+- **One origin serves one CyDo instance.** Two instances behind the same
+  scheme, host and port would share one browser cache.
 - **Typed prompts never imitate CyDo framing.** CyDo assumes the user never
   manually types a message that looks like a CyDo-framed system message (e.g.
   `[SYSTEM: Question from task 1 (qid=1)] …`). CyDo treats such text as the

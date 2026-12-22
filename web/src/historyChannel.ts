@@ -27,6 +27,7 @@ export class HistoryChannel {
     this.expect(tid, workspace);
   }
 
+  /** Returns whether the reply to this request is still to come. */
   expect(tid: number, workspace: string, retainForVisit = false) {
     const entry: HistoryChannelEntry = this.entries.get(tid) ?? {
       requests: [],
@@ -43,6 +44,7 @@ export class HistoryChannel {
     entry.requests.push(request);
     if (retainForVisit) entry.retainedVisit = request;
     this.entries.set(tid, entry);
+    return () => entry.requests.includes(request);
   }
 
   failedVisit(tid: number): boolean {

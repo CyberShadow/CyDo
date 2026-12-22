@@ -45,6 +45,7 @@ const controlMessageTypes = {
   draft_updated: true,
   draft_images_updated: true,
   server_status: true,
+  catalog_key: true,
   task_deleted: true,
   notices_list: true,
   agent_usage: true,

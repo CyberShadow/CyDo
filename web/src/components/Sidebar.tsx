@@ -381,6 +381,8 @@ interface Props {
   activeWorkspace?: string | null;
   activeProjectPath?: string | null;
   tasksLoading: boolean;
+  /** The list holds only the focus group of a warm load. */
+  loadingOtherTasks?: boolean;
   activeTaskId: string | null;
   /**
    * The selection change in this render came from a backend focus_hint.
@@ -413,6 +415,7 @@ export const Sidebar = memo(function Sidebar({
   activeWorkspace = null,
   activeProjectPath = null,
   tasksLoading,
+  loadingOtherTasks,
   activeTaskId,
   automaticSelection,
   drawerOpen,
@@ -732,6 +735,11 @@ export const Sidebar = memo(function Sidebar({
               <span class="task-type-icon task-type-icon-plus" />
               <span class="sidebar-label">New Task</span>
             </a>
+          )}
+          {loadingOtherTasks && (
+            <div class="sidebar-loading-item">
+              <span class="sidebar-loading-label">(loading other tasks…)</span>
+            </div>
           )}
           {(newestFirst ? flatItems : [...flatItems].reverse()).map((item) => {
             if (item.kind === "loading") {

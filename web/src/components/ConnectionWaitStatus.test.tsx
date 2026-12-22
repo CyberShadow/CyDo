@@ -39,6 +39,7 @@ function advance(ms: number) {
 it.each([
   [null, "Connecting…"],
   ["connecting", "Connecting…"],
+  ["reading", "Reading the saved task list…"],
   ["unreachable", "Server not reachable, retrying…"],
   ["opening", "Server is up, opening the live connection…"],
   ["delayed", "Server is up, opening the live connection…"],
@@ -69,6 +70,11 @@ it("keeps counting when the wall clock steps back", () => {
 
 it.each([
   ["connecting", "Connecting…", "Connecting… 3s"],
+  [
+    "reading",
+    "Reading the saved task list…",
+    "Reading the saved task list… 3s",
+  ],
   [
     "unreachable",
     "Server not reachable, retrying…",

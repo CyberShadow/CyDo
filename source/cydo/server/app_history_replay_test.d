@@ -1775,7 +1775,7 @@ unittest
 {
 	import std.algorithm : canFind, filter, map;
 	import std.array : array;
-	import cydo.protocol : TasksListMessage;
+	import cydo.protocol : CatalogConnect, TasksListMessage;
 	import cydo.workflow.history.file_load : FileHistoryRead;
 	import cydo.workflow.history.pipeline : FileHistoryDone;
 
@@ -1791,7 +1791,8 @@ unittest
 	registerTestWebSocket(test.app, focused);
 	scope (exit) test.disconnect(focused);
 	test.app.taskList.startBootstrap(focused.client, test.tid, test.app.clientHub,
-		(Client socket, int tid) => test.app.handleRequestHistory(socket, RequestHistory(tid: tid)));
+		(Client socket, int tid) => test.app.handleRequestHistory(socket, RequestHistory(tid: tid)),
+		CatalogConnect());
 	auto packet = jsonParse!TasksListMessage(focused.sent
 		.filter!(frame => jsonParse!TestPublicationProbe(frame).type == "tasks_list").front);
 	assert(packet.history_tid == test.tid && reads.length == 1);

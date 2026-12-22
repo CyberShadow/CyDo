@@ -382,6 +382,7 @@ function AppContent() {
     connectionWait,
     signedOut,
     tasksLoaded,
+    loadingOtherTasks,
     canActivateSuggestion,
     send,
     interrupt,
@@ -963,6 +964,7 @@ function AppContent() {
                     activeWorkspace={activeWorkspace}
                     activeProjectPath={activeProjectPath}
                     tasksLoading={tasksLoading}
+                    loadingOtherTasks={loadingOtherTasks}
                     activeTaskId={activeTaskId}
                     automaticSelection={automaticSelection}
                     drawerOpen={sidebarOpen}

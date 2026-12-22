@@ -101,7 +101,7 @@ import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, re
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : WsRequestType, WsMessage, RequestHistory, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, ImportUnavailableReason;
-import cydo.protocol : CatalogBase, CydoMeta, KillScope, McpStatusSnapshot, ProjectInfo, RawHistorySource, TaskReloadReason, TaskStateMessage, WorkspaceInfo;
+import cydo.protocol : CatalogConnect, CydoMeta, KillScope, McpStatusSnapshot, ProjectInfo, RawHistorySource, TaskReloadReason, TaskStateMessage, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
 	HistoryBoundary, SessionRateLimitEvent, TaskActionRefusals, TaskResourceKind,
@@ -1219,7 +1219,7 @@ class App : CatalogObserver
 	}
 
 	package(cydo.server) void onWebSocketAccepted(Client ws, string frontendBuildId = "",
-		WebSocketFeed feed = WebSocketFeed.app, int focusTid = 0, bool focusHistory = false, Nullable!CatalogBase catalogBase = Nullable!CatalogBase.init)
+		WebSocketFeed feed = WebSocketFeed.app, int focusTid = 0, bool focusHistory = false, CatalogConnect catalog = CatalogConnect.init)
 	{
 		if (feed == WebSocketFeed.attention)
 			return taskList.openAttentionFeed(clientHub, ws);
@@ -1227,11 +1227,11 @@ class App : CatalogObserver
 		draftSync.connectionOpened(ws, frontendBuildId);
 		auto usageSnapshots = planUsageService.snapshotMessages();
 		clientHub.reply(ws, Data(runtimeState.serverStatusMessage().representation));
-		clientHub.add(ws);
+		taskList.joinClient(ws, clientHub, catalog.key);
 		clientHub.reply(ws, Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
 		taskTypeSubscriptions.serve(ws, "", "");
 		clientHub.reply(ws, Data(buildAgentsList(runtimeState.snapshotAgentEntries(), config.default_agent).representation));
-		taskList.startBootstrap(ws, focusTid, clientHub, focusHistory ? (Client client, int tid) => handleRequestHistory(client, RequestHistory(tid: tid, max_events: config.ui.history.initial_events)) : null, catalogBase);
+		taskList.startBootstrap(ws, focusTid, clientHub, focusHistory ? (Client client, int tid) => handleRequestHistory(client, RequestHistory(tid: tid, max_events: config.ui.history.initial_events)) : null, catalog);
 		clientHub.reply(ws, Data(notices.listMessage().representation));
 		if (discoveryService.scanInProgress)
 			clientHub.reply(ws, Data(toJson(ScanStatusMessage("scan_status", true)).representation));

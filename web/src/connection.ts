@@ -9,6 +9,7 @@ import {
 import type {
   AgentDialogCancelTimeoutRequest,
   AgentDialogResponseRequest,
+  CatalogKeyMessage,
   LocateQuestionEventRequest,
   QuestionEventRef,
   RemoveDraftImagesRequest,
@@ -46,13 +47,15 @@ export type ConnectionStatus = "connecting" | "connected" | "disconnected";
 export type { DraftSaveTrigger } from "./protocol";
 
 /**
- * What the page knows while it has no live connection. "unreachable" means a
- * reconnect probe failed and no dial is pending. "opening" and "delayed"
+ * What the page knows while it has no live connection. "reading" means the
+ * first dial has waited noticeably long for the saved task list. "unreachable"
+ * means a reconnect probe failed and no dial is pending. "opening" and "delayed"
  * follow an HTTP answer from the server; "delayed" adds that the server had not
  * seen the WebSocket attempt some seconds after it was started.
  */
 export type ConnectionStage =
   | "connecting"
+  | "reading"
   | "unreachable"
   | "opening"
   | "delayed";
@@ -67,6 +70,8 @@ export interface ConnectionWait {
 }
 
 const WEBSOCKET_DELAY_CHECK_MS = 3000;
+/** A read of the saved task list that ends sooner is not mentioned. */
+const CATALOG_READ_SHOWN_AFTER_MS = 1000;
 
 let pageLoadClaimed = false;
 
@@ -80,13 +85,19 @@ function initialWaitStart(): number {
   return since;
 }
 
+/** A catalog base; keyId names the key of one that comes from the cache. */
+export type CatalogOffer = CatalogCheckpoint & { keyId?: string };
+
 export class Connection {
   constructor(
     private readonly frontendBuildId = "",
     private readonly wantsFocusHistory: (tid: number) => boolean = () => false,
-    private readonly catalogBase: () => CatalogCheckpoint | undefined = () =>
+    private readonly catalogBase: () => CatalogOffer | undefined = () =>
       undefined,
   ) {}
+
+  /** The task the current socket asked the server to focus, or 0. */
+  focusTid = 0;
 
   private status: ConnectionStatus = "connecting";
   private wait: ConnectionWait | null = {
@@ -97,11 +108,15 @@ export class Connection {
   private probeDelay = RECONNECT_PROBE_INITIAL_MS;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private delayCheckTimer: ReturnType<typeof setTimeout> | undefined;
+  private catalogReadTimer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
   private socketGeneration = 0;
   private teardownRawFrameGate: (() => void) | null = null;
 
   onFrameFailure: (() => void) | null = null;
+  onCatalogKey: ((message: CatalogKeyMessage) => void) | null = null;
+  /** A catalog frame of a full bootstrap, up to and including its completion. */
+  onBootstrapFrame: ((frame: string | ArrayBuffer) => void) | null = null;
 
   onTaskMessage:
     | ((
@@ -148,8 +163,18 @@ export class Connection {
     return `${oneLine.slice(0, 240)}...`;
   }
 
+  /** The first dial waits for the saved task list; connect() ends the wait. */
+  awaitSavedCatalog() {
+    this.onWaitChange?.(this.wait);
+    this.catalogReadTimer = setTimeout(() => {
+      this.setStage("reading");
+    }, CATALOG_READ_SHOWN_AFTER_MS);
+  }
+
   connect() {
     this.cancelDelayCheck();
+    clearTimeout(this.catalogReadTimer);
+    if (this.wait?.stage === "reading") this.setStage("connecting");
     this.teardownRawFrameGate?.();
     this.teardownRawFrameGate = null;
     const generation = ++this.socketGeneration;
@@ -159,7 +184,9 @@ export class Connection {
     if (this.frontendBuildId)
       url.searchParams.set("build_id", this.frontendBuildId);
     const focus = parseTaskId(readBrowserRoute().tid);
+    this.focusTid = 0;
     if (focus !== null && focus > 0 && focus <= 2_147_483_647) {
+      this.focusTid = focus;
       url.searchParams.set("focus", String(focus));
       if (this.wantsFocusHistory(focus))
         url.searchParams.set("focus_history", "1");
@@ -168,6 +195,8 @@ export class Connection {
     if (base) {
       url.searchParams.set("catalog_epoch", base.epoch);
       url.searchParams.set("catalog_rev", String(base.rev));
+      if (base.keyId !== undefined)
+        url.searchParams.set("catalog_key", base.keyId);
     }
     const attempt = Array.from(
       crypto.getRandomValues(new Uint8Array(16)),
@@ -182,6 +211,7 @@ export class Connection {
 
     type RawFrame = string | ArrayBuffer;
     let firstTaskListSeen = false;
+    let collectingBootstrap = true;
     const catalogRevision = new CatalogRevision(base);
     let gatePaused = false;
     let queuedFrames: RawFrame[] = [];
@@ -286,11 +316,31 @@ export class Connection {
         const parseStart = performance.now();
         const raw = JSON.parse(text) as Record<string, unknown>;
         const parseEnd = performance.now();
+        // Kept out of dispatch, whose failures log the frame: the key must
+        // never be logged. Before the gate opens it is dropped.
+        if (raw.type === "catalog_key") {
+          if (protocolGate.isOpen)
+            this.onCatalogKey?.(raw as unknown as CatalogKeyMessage);
+          return;
+        }
         dispatchServerFrame(
           raw,
           {
             onControlMessage: (message) => {
               catalogRevision.observe(message);
+              if (message.type === "tasks_resume") collectingBootstrap = false;
+              else if (
+                collectingBootstrap &&
+                (message.type === "tasks_list" ||
+                  message.type === "task_updated" ||
+                  message.type === "task_catalog_updated" ||
+                  message.type === "task_deleted")
+              ) {
+                // Before dispatching, which can apply the completion at once.
+                this.onBootstrapFrame?.(data);
+                if (message.type === "tasks_list" && message.complete)
+                  collectingBootstrap = false;
+              }
               if (
                 message.type === "tasks_list" ||
                 message.type === "tasks_resume"
@@ -370,6 +420,17 @@ export class Connection {
       }
       dispatchFrame(data);
     };
+  }
+
+  /** Drop the current socket and dial again. */
+  restart() {
+    this.teardownRawFrameGate?.();
+    this.ws?.close();
+    if (this.status === "connected") {
+      this.status = "disconnected";
+      this.onStatusChange?.(this.status);
+    }
+    this.connect();
   }
 
   private dispatchControlMessage(message: ControlMessage) {
@@ -810,6 +871,7 @@ export class Connection {
   disconnect() {
     this.disposed = true;
     this.cancelDelayCheck();
+    clearTimeout(this.catalogReadTimer);
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

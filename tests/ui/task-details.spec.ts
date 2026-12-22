@@ -35,9 +35,9 @@ test("the composer saves a draft before an alive task receives details", async (
       let holding = false;
       serverSocket.onMessage((message) => {
         const frame = JSON.parse(message.toString()) as ControlMessage;
-        if (frame.type === "tasks_list")
+        if (frame.type === "tasks_list" || frame.type === "tasks_resume")
           aliveCatalogRow ||= frame.tasks.some(
-            (row) => row.tid === tid && row.alive
+            (row) => row.tid === tid && row.alive,
           );
         if (frame.type === "task_details" && frame.tid === tid && !release) {
           holding = true;
@@ -60,7 +60,7 @@ test("the composer saves a draft before an alive task receives details", async (
           savedDraft = frame.content;
         serverSocket.send(message);
       });
-    }
+    },
   );
 
   await page.goto(targetURL);

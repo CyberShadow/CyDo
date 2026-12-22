@@ -178,6 +178,8 @@ export class HarnessClient {
         const raw = JSON.parse(
           typeof data === "string" ? data : new TextDecoder().decode(data),
         ) as Record<string, unknown>;
+        // The browser cache key; this client keeps no cache.
+        if (raw.type === "catalog_key") return;
         this.rawReceived.push(raw);
         dispatchServerFrame(
           raw,

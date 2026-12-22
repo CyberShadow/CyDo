@@ -50,16 +50,44 @@ ui: {config_editor: true, sidebar: {order: oldest_first}}
     function receiveTask(task: TaskCatalogRow) {
       tasks.set(task.tid, task);
     }
+    type Delta = Extract<
+      ControlMessage,
+      { type: "task_updated" | "task_deleted" }
+    >;
+    function applyDelta(frame: Delta) {
+      if (frame.type === "task_updated") receiveTask(frame.task);
+      else tasks.delete(frame.tid);
+    }
     page.on("websocket", (socket) => {
       if (new URL(socket.url()).pathname !== "/_/ws") return;
+      // Deltas ahead of the socket's first catalog reply, which a list keeps.
+      const early: Delta[] = [];
+      let replied = false;
+      let listing = false;
       socket.on("framereceived", ({ payload }) => {
         const frame = JSON.parse(payload.toString()) as ControlMessage;
         if (frame.type === "tasks_list") {
+          // A full list replaces the rows collected before it.
+          if (!listing) {
+            tasks.clear();
+            early.splice(0).forEach(applyDelta);
+          }
+          listing = !frame.complete;
+          replied = true;
           frame.tasks.forEach(receiveTask);
           catalogComplete = frame.complete;
         }
-        if (frame.type === "task_updated") receiveTask(frame.task);
-        if (frame.type === "task_deleted") tasks.delete(frame.tid);
+        // A reload resumes from the cache: changes to the catalog seen so far.
+        if (frame.type === "tasks_resume") {
+          replied = true;
+          frame.tasks.forEach(receiveTask);
+          for (const tid of frame.deleted) tasks.delete(tid);
+          catalogComplete = true;
+        }
+        if (frame.type === "task_updated" || frame.type === "task_deleted") {
+          if (!replied) early.push(frame);
+          applyDelta(frame);
+        }
       });
     });
     page.on("request", (request) => {
@@ -88,7 +116,6 @@ ui: {config_editor: true, sidebar: {order: oldest_first}}
       await expect(page).toHaveURL("/");
     }
 
-    tasks.clear();
     catalogComplete = false;
     await page.reload();
     await expect.poll(() => catalogComplete).toBe(true);

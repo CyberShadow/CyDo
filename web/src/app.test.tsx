@@ -358,6 +358,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         requestDiskUsage: vi.fn(),
         requestDiskCleanup: vi.fn(),
         sendAgentDialogCancelTimeout: vi.fn(),
+        loadingOtherTasks: false,
       } satisfies ReturnType<typeof actual.useTaskManager>;
     },
   };

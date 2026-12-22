@@ -357,6 +357,7 @@ export class TaskModel {
       case "notices_list":
       case "task_settings":
       case "task_prompts":
+      case "catalog_key":
         break;
       case "error":
         if (msg.operation === "request_history") {

@@ -10,6 +10,7 @@ const OPENING = "Server is up, opening the live connection…";
 
 const STAGE_TEXT: Record<ConnectionStage, string> = {
   connecting: "Connecting…",
+  reading: "Reading the saved task list…",
   unreachable: "Server not reachable, retrying…",
   opening: OPENING,
   delayed: OPENING,

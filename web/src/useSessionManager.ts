@@ -1,4 +1,19 @@
-import { CatalogSync } from "./catalogSync";
+import {
+  discardCatalog,
+  importCatalogKey,
+  openCatalogDatabase,
+  purgeCatalog,
+  readCatalog,
+  decodeCatalog,
+  decodeRoots,
+  setLogoutPurgeTarget,
+  type CachedRoots,
+  type CatalogRead,
+} from "./catalogCache";
+import type { LiveManifest } from "./catalogCacheRules";
+import { CatalogSync, WarmLoad, type WarmResult } from "./catalogSync";
+import { CatalogWriter } from "./catalogWriter";
+import { DecodeGate } from "./decodeGate";
 import { configureEntryPoint } from "./settingsTarget";
 import {
   composerAcceptsPress,
@@ -101,6 +116,7 @@ import type {
   Notice,
   TaskCreatedMessage,
   TaskCatalogRow,
+  TasksResumeMessage,
   TaskDetails,
   UiConfig,
   HistoryUiConfig,
@@ -142,6 +158,8 @@ import {
   taskStateFromCatalogRow,
   catalogOnlyState,
   applyTaskDetails,
+  isHeldDuringWarmLoad,
+  isHistoryReload,
   type HistoryBoundaryEvent,
 } from "./taskFrames";
 import {
@@ -353,6 +371,8 @@ export interface TaskManager {
   connectionWait: ConnectionWait | null;
   signedOut: boolean;
   tasksLoaded: boolean;
+  /** Only the first rows of a warm load are in the sidebar. */
+  loadingOtherTasks: boolean;
   canActivateSuggestion: (uuid: string, fill: boolean) => boolean;
   send: (uuid: string, text: string, images?: readonly DraftImage[]) => boolean;
   recallOutboxItem: (tid: number, id: string) => void;
@@ -804,11 +824,7 @@ function liveCatalogTid(message: ControlMessage): number | undefined {
     case "draft_images_updated":
       return message.tid;
     case "task_reload":
-      // These reloads are part of answering a history request.
-      return message.reason === "history_lineage" ||
-        message.reason === "history_unavailable"
-        ? undefined
-        : message.tid;
+      return isHistoryReload(message) ? undefined : message.tid;
     default:
       return undefined;
   }
@@ -1409,6 +1425,8 @@ export function useTaskManager(
   );
   const tasksListEpochRef = useRef<number | null>(null);
   const [catalogSync] = useState(() => new CatalogSync());
+  // Only the first rows of a warm load are shown.
+  const [loadingOtherTasks, setLoadingOtherTasks] = useState(false);
   const [, setCatalogConfirmation] = useState(0);
   const isCatalogTaskConfirmed = useCallback(
     (tid: number) => catalogSync.isConfirmed(tid),
@@ -2808,6 +2826,44 @@ export function useTaskManager(
     ],
   );
 
+  const applyCatalogRows = useCallback(
+    (
+      rows: readonly TaskCatalogRow[],
+      draftImagesSeq: number,
+      historyTid: number | undefined,
+    ) => {
+      const updates = new Map<string, TaskState>();
+      const effects: DraftEffect[] = [];
+      let firstInsert = true;
+      for (const entry of rows) {
+        const result = applyTaskSnapshotEntry(
+          entry.tid,
+          entry,
+          undefined,
+          draftImagesSeq,
+          true,
+        );
+        if (result?.unchanged && entry.tid !== historyTid) continue;
+        firstInsert &&= result?.firstInsert === true;
+        if (!result) continue;
+        let updated = result.updated;
+        if (entry.tid === historyTid) {
+          const config = historyConfigRef.current;
+          if (!config) throw new Error("Focus history requires server status");
+          updated = registerHistoryRequest(
+            updated,
+            "replace",
+            config.initial_events,
+          );
+        }
+        updates.set(updated.uuid, updated);
+        effects.push(...result.effects);
+      }
+      return { updates, effects, firstInsert };
+    },
+    [applyTaskSnapshotEntry, registerHistoryRequest],
+  );
+
   const handleControlMessage = useCallback(
     (dirty: Set<string>, msg: Exclude<ControlMessage, DraftUpdatedMessage>) => {
       const invalidatedTid = stashInvalidatedBy(msg);
@@ -3211,34 +3267,13 @@ export function useTaskManager(
           if (resume) removeAbsentTasks(msg.deleted);
           else catalogSync.list(packetTids);
 
-          const updates = new Map<string, TaskState>();
-          const effects: DraftEffect[] = [];
-          let firstInsert = true;
-          for (const entry of msg.tasks) {
-            const result = applyTaskSnapshotEntry(
-              entry.tid,
-              entry,
-              undefined,
-              msg.draft_images_seq,
-              true,
-            );
-            if (result?.unchanged && entry.tid !== msg.history_tid) continue;
-            firstInsert &&= result?.firstInsert === true;
-            if (!result) continue;
-            let updated = result.updated;
-            if (entry.tid === msg.history_tid) {
-              const config = historyConfigRef.current;
-              if (!config)
-                throw new Error("Focus history requires server status");
-              updated = registerHistoryRequest(
-                updated,
-                "replace",
-                config.initial_events,
-              );
-            }
-            updates.set(updated.uuid, updated);
-            effects.push(...result.effects);
-          }
+          const applied = applyCatalogRows(
+            msg.tasks,
+            msg.draft_images_seq,
+            msg.history_tid,
+          );
+          const { updates, effects } = applied;
+          let { firstInsert } = applied;
           if (resume) {
             // Recover only the socket-scoped parts of retained rows. Untouched
             // catalog-only rows keep their object and index identities.
@@ -3739,6 +3774,7 @@ export function useTaskManager(
       updateTaskSettings,
       invalidatePanelCatalog,
       applyTaskSnapshotEntry,
+      applyCatalogRows,
       registerHistoryRequest,
       ensureHistory,
       requestHistory,
@@ -3762,13 +3798,33 @@ export function useTaskManager(
       localStorage.removeItem(legacyOutboxKey);
       localStorage.removeItem("cydo.outbox.accepted-draft-images.v1");
     }
+    let disposed = false;
+    // The cache offered by the first connection, until that connection ends.
+    let cached:
+      | { manifest: LiveManifest; read: Promise<CatalogRead> }
+      | undefined;
+    // The key of the cache this tab read, kept after that offer is dropped.
+    let readKeyId: string | undefined;
+    let database: IDBDatabase | undefined;
+    let writer: CatalogWriter | undefined;
+    let catalogKeyId: string | undefined;
+    let warm: WarmLoad<BufferedMsg> | undefined;
+    // Whether the replay that the last tasks_resume pushed is outstanding.
+    let pushedReplay: (() => boolean) | undefined;
     const conn = new Connection(
       localBuildId,
       (tid) => !stashedHistoryRef.current.has(tid),
-      () => catalogSync.offer,
+      () =>
+        catalogSync.offer ??
+        (cached && {
+          epoch: cached.manifest.epoch,
+          rev: cached.manifest.rev,
+          keyId: cached.manifest.keyId,
+        }),
     );
     const invalidateCatalogBase = () => {
       catalogSync.invalidate();
+      writer?.stop();
     };
     conn.onFrameFailure = invalidateCatalogBase;
     connRef.current = conn;
@@ -3803,7 +3859,13 @@ export function useTaskManager(
       | {
           kind: "control";
           msg: Exclude<ControlMessage, DraftUpdatedMessage>;
-        };
+          // The resume as received, when msg was folded with the cache.
+          received?: TasksResumeMessage;
+        }
+      | { kind: "cache"; rows: Map<number, TaskCatalogRow> }
+      | { kind: "roots"; roots: CachedRoots; load: WarmLoad<BufferedMsg> }
+      // What a resume that arrived before the cache is decoded shows at once.
+      | { kind: "early"; msg: TasksResumeMessage };
     type BufferedMsg = BufferedPayload & { epoch: number };
     let buffer: BufferedMsg[] = [];
     let flushId: number | null = null;
@@ -3835,22 +3897,100 @@ export function useTaskManager(
       }
     };
 
+    // Returns what to process now instead of `item` during a warm load, or
+    // undefined to process `item` itself.
+    const routeWarmLoad = (
+      load: WarmLoad<BufferedMsg>,
+      item: BufferedMsg,
+    ): BufferedMsg[] | undefined => {
+      const { epoch } = item;
+      const finish = ({ complete, resume }: WarmResult): BufferedMsg[] => {
+        warm = undefined;
+        const { manifest } = cached!;
+        writer!.restore(manifest.epoch, manifest.rev);
+        setLoadingOtherTasks(false);
+        return [
+          { kind: "control", msg: complete, received: resume, epoch },
+          ...load.held,
+        ];
+      };
+      if (item.kind === "cache") return finish(load.cached(item.rows));
+      if (item.kind === "roots") {
+        const early = load.cachedRoots(item.roots);
+        return early ? [{ kind: "early", msg: early, epoch }] : [];
+      }
+      if (item.kind === "control") {
+        const { msg } = item;
+        if (msg.type === "tasks_resume") {
+          const early = load.resumed(msg, conn.focusTid);
+          decodeGateRef.current?.resumed(
+            !conn.focusTid
+              ? () => !load.rootsShown
+              : msg.history_tid === undefined
+                ? null
+                : pushedReplay!,
+          );
+          return [{ kind: "early", msg: early, epoch }];
+        }
+        // A refused offer: the snapshot is not decoded and nothing from the
+        // cache is shown.
+        if (msg.type === "tasks_list") {
+          warm = undefined;
+          return [...load.held, item];
+        }
+        if (!isHeldDuringWarmLoad(msg)) return;
+      } else if (item.kind !== "draftUpdated") return;
+      load.held.push(item);
+      return [];
+    };
+
     const applyBufferedFrames = () => {
       flushId = null;
       if (flushTimerId !== null) {
         clearTimeout(flushTimerId);
         flushTimerId = null;
       }
-      const batch = buffer;
+      let batch = buffer;
       buffer = [];
       const dirty = new Set<string>();
       const historyTids = new Set<number>();
       let confirmed = false;
-      for (const item of batch) {
+      for (let index = 0; index < batch.length; index++) {
+        const item = batch[index]!;
         if (!isCurrentOpenEpoch(item.epoch)) continue;
+        // The roots of a refused offer can be queued behind its full list.
+        if (item.kind === "roots" && warm !== item.load) continue;
+        if (warm) {
+          const released = routeWarmLoad(warm, item);
+          if (released) {
+            // One by one: a warm load can release more items than a call
+            // takes arguments.
+            batch = batch
+              .slice(0, index)
+              .concat(released, batch.slice(index + 1));
+            index--;
+            continue;
+          }
+        }
         if ("tid" in item && deletedHistoryRequestsRef.current.has(item.tid))
           continue;
-        if (item.kind === "draftUpdated" || item.kind === "control") {
+        if (item.kind === "early") {
+          const { msg } = item;
+          const { updates, effects, firstInsert } = applyCatalogRows(
+            msg.tasks,
+            msg.draft_images_seq,
+            msg.history_tid,
+          );
+          commitTasks(updates, firstInsert, false);
+          executeDraftEffectsRef.current(effects);
+          for (const { tid } of msg.tasks) {
+            historyTids.add(tid);
+            catalogSync.confirm(tid);
+          }
+          setLoadingOtherTasks(true);
+        } else if (item.kind === "cache" || item.kind === "roots") {
+          throw new Error("Cached catalog outside a warm load");
+        } else if (item.kind === "draftUpdated" || item.kind === "control") {
           const { msg } = item;
           const receiving = catalogSync.phase === "receiving";
           const catalogTid = receiving ? liveCatalogTid(msg) : undefined;
@@ -3866,6 +4006,10 @@ export function useTaskManager(
           if (msg.type === "draft_updated") handleDraftUpdatedMessage(msg);
           else handleControlMessage(dirty, msg);
           catalogSync.applied(msg);
+          if (catalogSync.phase === "complete" && catalogSync.offer)
+            writer?.applied(
+              item.kind === "control" && item.received ? item.received : msg,
+            );
           if (
             (catalogTid !== undefined &&
               previousTask !== findByTid(catalogTid)) ||
@@ -3930,6 +4074,7 @@ export function useTaskManager(
         setCatalogConfirmation((version) => version + 1);
       publishDirtyTasks(dirty);
       detachUnretained(historyTids);
+      decodeGateRef.current?.check();
     };
 
     const flush = () => {
@@ -3983,10 +4128,13 @@ export function useTaskManager(
     // If the tab becomes hidden while a rAF is pending, it will never fire.
     // Flush immediately so notifications can still trigger.
     const onVisibilityChange = () => {
-      if (document.hidden && buffer.length > 0) {
+      if (!document.hidden) return;
+      if (buffer.length > 0) {
         cancelPendingFlush();
         flush();
       }
+      decodeGateRef.current?.check();
+      writer?.flush();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
@@ -4013,6 +4161,18 @@ export function useTaskManager(
       cancelPendingFlush();
       buffer = [];
       openConnectionEpochRef.current = null;
+      warm = undefined;
+      cached = undefined;
+      setLoadingOtherTasks(false);
+      writer?.endSession();
+      // The session can end before this page was sent its key, and the cache it
+      // read can be sealed for another one.
+      if (database)
+        void purgeCatalog(database, [catalogKeyId, readKeyId]).catch(
+          (error: unknown) => {
+            console.warn("Failed to purge the catalog cache", error);
+          },
+        );
       catalogSync.clear();
       projectedCatalog.clear();
       hiddenDeleteTids.clear();
@@ -4074,13 +4234,20 @@ export function useTaskManager(
           const op = composers.current.get(msg.tid)?.model.op;
           if (op && msg.correlation_id === op.correlation)
             handleDraftUpdatedMessage(msg);
-        } else if (
-          item.kind === "control" &&
-          item.msg.type === "task_created" &&
-          (correlationToEditorRef.current.has(item.msg.correlation_id) ||
-            settingsCreateRef.current?.correlation === item.msg.correlation_id)
-        )
-          handleControlMessage(new Set(), item.msg);
+        } else if (item.kind === "control") {
+          const { msg } = item;
+          if (
+            (msg.type === "task_write_result" &&
+              (writeOwnersRef.current.has(msg.correlation_id) ||
+                correlationToEditorRef.current.has(msg.correlation_id) ||
+                settingsCreateRef.current?.correlation ===
+                  msg.correlation_id)) ||
+            (msg.type === "task_created" &&
+              (correlationToEditorRef.current.has(msg.correlation_id) ||
+                settingsCreateRef.current?.correlation === msg.correlation_id))
+          )
+            handleControlMessage(new Set(), msg);
+        }
       }
     };
 
@@ -4088,10 +4255,15 @@ export function useTaskManager(
       setConnectionStatus(status);
       if (status === "disconnected") {
         const disconnectStart = performance.now();
+        // Held frames go with the socket, like buffered ones.
+        const dropped = [...(warm?.held ?? []), ...buffer];
+        warm = undefined;
+        cached = undefined;
+        setLoadingOtherTasks(false);
         connectionEpochRef.current++;
         openConnectionEpochRef.current = null;
         cancelPendingFlush();
-        applyAcknowledgements(buffer);
+        applyAcknowledgements(dropped);
         deletedHistoryRequestsRef.current.clear();
         for (const tid of unsendRequestsRef.current.keys())
           endUnsendDelivery(tid);
@@ -4176,9 +4348,10 @@ export function useTaskManager(
             else if (row !== task) updates.set(row.uuid, row);
           }
         }
-        // Buffered frames are dropped with the closed epoch, but their stash
-        // invalidations still apply because the reconnect stash crosses epochs.
-        for (const item of buffer) {
+        // Buffered and held frames are dropped with the closed epoch, but their
+        // stash invalidations still apply because the reconnect stash crosses
+        // epochs.
+        for (const item of dropped) {
           if (item.kind !== "control") continue;
           const tid = stashInvalidatedBy(item.msg);
           if (tid !== undefined) stashedHistoryRef.current.delete(tid);
@@ -4226,6 +4399,14 @@ export function useTaskManager(
         historyChannelRef.current = new HistoryChannel();
         openConnectionEpochRef.current = connectionEpochRef.current;
         catalogSync.resetConnection();
+        writer?.beginConnection();
+        warm = cached ? new WarmLoad() : undefined;
+        decodeGateRef.current = warm
+          ? new DecodeGate(
+              conn.focusTid,
+              () => parseTaskId(getActiveTaskId()) ?? 0,
+            )
+          : undefined;
         initialNoticeLoadRef.current = true;
       }
     };
@@ -4275,7 +4456,7 @@ export function useTaskManager(
         (msg.type === "tasks_list" || msg.type === "tasks_resume") &&
         msg.history_tid !== undefined
       )
-        historyChannelRef.current.expect(
+        pushedReplay = historyChannelRef.current.expect(
           msg.history_tid,
           "",
           getActiveTaskId() === String(msg.history_tid),
@@ -4294,8 +4475,100 @@ export function useTaskManager(
     conn.onClientError = (message) => {
       addToastRef.current("error", message);
     };
-    conn.connect();
+    conn.onBootstrapFrame = (frame) => {
+      writer?.collect(frame);
+    };
+    const setPurgeTarget = (db: IDBDatabase, keyId?: string) => {
+      setLogoutPurgeTarget({
+        db,
+        keyId,
+        stopWriting: () => {
+          writer!.endSession();
+        },
+      });
+    };
+    conn.onCatalogKey = (message) => {
+      catalogKeyId = message.key_id;
+      const key = importCatalogKey(message.key);
+      writer?.setKey(message.key_id, key);
+      if (database) setPurgeTarget(database, message.key_id);
+      // A foreign key ID is refused, and the cache is dropped unread.
+      const load = warm;
+      if (!load || cached!.manifest.keyId !== message.key_id) return;
+      const { read } = cached!;
+      const db = database!;
+      const gate = decodeGateRef.current!;
+      void Promise.all([read, key])
+        .then(async ([records, cryptoKey]) => {
+          // Nothing is decrypted for a connection or session that ended.
+          if (warm !== load) return;
+          if (!conn.focusTid) {
+            const roots = await decodeRoots(cryptoKey, records);
+            if (warm !== load) return;
+            enqueue({ kind: "roots", roots, load });
+          }
+          await gate.open;
+          if (warm !== load) return;
+          return decodeCatalog(cryptoKey, records);
+        })
+        .then(
+          (rows) => {
+            if (!rows) return;
+            if (warm === load) enqueue({ kind: "cache", rows });
+          },
+          async (error: unknown) => {
+            // A refused offer brings a full list, so the failure is moot.
+            await load.accepted;
+            if (warm !== load) return;
+            console.warn("Discarding an unreadable catalog cache", error);
+            // A read that failed leaves nothing to identify the cache by.
+            await read
+              .then((records) => discardCatalog(db, records))
+              .catch((failure: unknown) => {
+                console.warn("Failed to discard the catalog cache", failure);
+              });
+            // The server may already have resumed from this cache.
+            if (warm === load) conn.restart();
+          },
+        );
+    };
+
+    // The first connection waits for the cache's manifest, which holds the
+    // base to offer. The same transaction goes on reading the payload.
+    if (typeof indexedDB === "undefined") conn.connect();
+    else {
+      conn.awaitSavedCatalog();
+      void openCatalogDatabase().then((db) => {
+        if (disposed) return;
+        if (!db) {
+          conn.connect();
+          return;
+        }
+        database = db;
+        writer = new CatalogWriter(db);
+        setPurgeTarget(db);
+        let dialed = false;
+        const dial = () => {
+          if (disposed || dialed) return;
+          dialed = true;
+          conn.connect();
+        };
+        const read: Promise<CatalogRead> = readCatalog(db, (manifest) => {
+          if (manifest) {
+            cached = { manifest, read };
+            readKeyId = manifest.keyId;
+          }
+          dial();
+        });
+        read.catch((error: unknown) => {
+          console.warn("Failed to read the catalog cache", error);
+          dial();
+        });
+      });
+    }
     return () => {
+      disposed = true;
+      writer?.endSession();
       reconcileHistoryRef.current = undefined;
       cancelPendingFlush();
       document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -4330,6 +4603,7 @@ export function useTaskManager(
     handleDraftUpdatedMessage,
     handleControlMessage,
     handleUnconfirmedUserMessage,
+    applyCatalogRows,
     isCurrentOpenEpoch,
     publishDirtyTasks,
     ordinaryDraftStore,
@@ -4494,6 +4768,10 @@ export function useTaskManager(
       ? undefined
       : findByTid(activeHistoryTid);
   const activeHistoryUuid = activeHistoryTask?.uuid;
+  const decodeGateRef = useRef<DecodeGate | undefined>(undefined);
+  useEffect(() => {
+    decodeGateRef.current?.check();
+  }, [activeHistoryTid]);
   useEffect(() => {
     if (activeHistoryTid === null) return;
     return () => {
@@ -5768,6 +6046,7 @@ export function useTaskManager(
     connectionWait,
     signedOut,
     tasksLoaded,
+    loadingOtherTasks,
     settingsEntryPoint,
     createSettingsDraft,
     settingsCreatePending,

@@ -324,7 +324,13 @@ export function reduceComposer(
       break;
     case "refused": {
       const op = model.op;
-      if (op?.correlation !== event.correlation) break;
+      // A conflict is retried. Without a connection the write stays in flight,
+      // for the disconnect that follows to mark as interrupted.
+      if (
+        op?.correlation !== event.correlation ||
+        (!connected && event.error === "draft_conflict")
+      )
+        break;
       model = { ...model, op: undefined };
       if (
         event.error === "draft_conflict" &&

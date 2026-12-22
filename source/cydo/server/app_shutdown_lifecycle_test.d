@@ -1261,8 +1261,8 @@ unittest
 	app.seedCatalog();
 	runner.sessionForTaskLookups.clear();
 	app.onWebSocketAccepted(ws.client, "", WebSocketFeed.app, 999);
-	assert(ws.sent.length == 6);
-	assert(jsonParse!FrameHeader(ws.sent[5]).type == "notices_list");
+	assert(ws.sent.length == 7);
+	assert(jsonParse!FrameHeader(ws.sent[6]).type == "notices_list");
 	drainNextTicksAndDueTimers();
 	foreach (tid; [1, 2, 3, 4, 5, 6, 7])
 		assert(runner.sessionForTaskLookups[tid] == 16,
@@ -1271,18 +1271,19 @@ unittest
 		app.tasks[tid].title = "Catalog update";
 	app.taskList.publisher.flush();
 
-	assert(ws.sent.length == 12);
+	assert(ws.sent.length == 13);
 	assert(jsonParse!FrameHeader(ws.sent[0]).type == "server_status");
-	assert(jsonParse!FrameHeader(ws.sent[1]).type == "workspaces_list");
-	assert(jsonParse!FrameHeader(ws.sent[2]).type == "task_types_list");
-	assert(jsonParse!FrameHeader(ws.sent[3]).type == "agents_list");
+	assert(jsonParse!FrameHeader(ws.sent[1]).type == "catalog_key");
+	assert(jsonParse!FrameHeader(ws.sent[2]).type == "workspaces_list");
+	assert(jsonParse!FrameHeader(ws.sent[3]).type == "task_types_list");
+	assert(jsonParse!FrameHeader(ws.sent[4]).type == "agents_list");
 
 	int[] snapshotTids;
-	foreach (index; [4, 6, 7, 8])
+	foreach (index; [5, 7, 8, 9])
 	{
 		auto packet = jsonParse!TasksListMessage(ws.sent[index]);
 		assert(packet.type == "tasks_list");
-		assert(packet.complete == (index == 8));
+		assert(packet.complete == (index == 9));
 		foreach (entry; packet.tasks)
 		{
 			assert(!snapshotTids.canFind(entry.tid));
@@ -1292,23 +1293,23 @@ unittest
 		}
 	}
 	assert(snapshotTids == [1, 6, 4, 5, 7, 2, 3]);
-	auto earlyPacket = jsonParse!TasksListMessage(ws.sent[4]);
+	auto earlyPacket = jsonParse!TasksListMessage(ws.sent[5]);
 	assert(earlyPacket.tasks.length == 2);
 	assert(earlyPacket.tasks[0].tid == 1);
 	assert(earlyPacket.tasks[0].childCount == 1,
 		"Raw-archived same-scope children count in the early packet");
-	auto finalPacket = jsonParse!TasksListMessage(ws.sent[8]);
+	auto finalPacket = jsonParse!TasksListMessage(ws.sent[9]);
 	assert(finalPacket.tasks.length == 2);
 	assert(finalPacket.tasks[0].tid == 2 && finalPacket.tasks[0].archived);
 	assert(finalPacket.tasks[1].tid == 3 && !finalPacket.tasks[1].archived,
 		"Archived ancestry delivers descendants last without changing raw archive state");
 
-	auto update = jsonParse!TaskCatalogUpdatedMessage(ws.sent[9]);
+	auto update = jsonParse!TaskCatalogUpdatedMessage(ws.sent[10]);
 	assert(update.type == "task_catalog_updated" && update.task.tid == 1);
-	assert(decodedCatalogCwd(update.task) == expectedCwds[1], ws.sent[9]);
+	assert(decodedCatalogCwd(update.task) == expectedCwds[1], ws.sent[10]);
 	foreach (index, tid; [3, 4])
 	{
-		auto frame = ws.sent[10 + index];
+		auto frame = ws.sent[11 + index];
 		auto taskUpdate = jsonParse!TaskCatalogUpdatedMessage(frame);
 		assert(taskUpdate.type == "task_catalog_updated" && taskUpdate.task.tid == tid, frame);
 		assert(decodedCatalogCwd(taskUpdate.task) == expectedCwds[tid], frame);

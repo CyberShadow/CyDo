@@ -16,6 +16,7 @@ import type {
   TaskCreatedMessage,
   TaskCatalogRow,
   TaskDetails,
+  TaskReloadMessage,
 } from "./protocol";
 import {
   beginTaskHistoryReplay,
@@ -83,6 +84,7 @@ export const controlDisposition = {
   permission_prompt_timeout_cancelled: "task",
   task_deleted: "task",
   server_status: "global", // Sets dev mode and checks the frontend build ID.
+  catalog_key: "global", // Consumed by the connection, which never dispatches it.
   focus_hint: "navigation", // Changes the active browser route.
   question_event_location: "navigation",
   workspaces_list: "global", // Populates the workspace picker.
@@ -139,6 +141,71 @@ export const subscriberOnlyControl = {
   permission_prompt_timeout_cancelled: true,
   task_deleted: false,
 } satisfies Record<TaskControlType, boolean>;
+
+/**
+ * Frames that depend on catalog order. While a warm load has not applied the
+ * cached rows and tasks_resume, they wait in wire order. The others are
+ * history, subscriber state or global metadata, none of which a later row
+ * overrides; the message list matches a sent message to its outbox row by ID,
+ * so a transcript confirmation may overtake that row.
+ */
+export const heldDuringWarmLoad = {
+  tasks_list: false, // Drives the warm load.
+  tasks_resume: false, // Drives the warm load.
+  task_created: true,
+  task_updated: true,
+  task_catalog_updated: true,
+  task_details: true, // Newer details than a held task_updated's.
+  task_deleted: true,
+  title_update: true,
+  task_reload: true, // Except the history reloads below.
+  draft_updated: true,
+  draft_images_updated: true,
+  task_write_result: true, // Follows the draft frames of its write.
+  task_settings: true, // Discarded until held task_details arrive.
+  task_prompts: true, // A held row change invalidates older prompts.
+  focus_hint: true, // Needs the row a held task_created introduces.
+  question_event_location: true, // Navigates to a task's row.
+  undo_preview: false,
+  undo_result: false,
+  task_history_resume: false,
+  task_history_start: false,
+  task_history_end: false,
+  history_operations: false,
+  task_state: false,
+  task_mcp_status: false,
+  task_disk_usage: false,
+  task_status_file: false,
+  agent_dialog: false,
+  ask_user_question: false,
+  ask_user_draft_updated: false,
+  permission_prompt: false,
+  permission_draft_updated: false,
+  permission_prompt_timeout_cancelled: false,
+  server_status: false,
+  catalog_key: false,
+  workspaces_list: false,
+  scan_status: false,
+  task_types_list: false,
+  project_task_types_list: false,
+  agents_list: false,
+  notices_list: false,
+  agent_usage: false,
+  error: false,
+} satisfies Record<ControlMessage["type"], boolean>;
+
+/** A reload that answers a history request is part of the history stream. */
+export function isHistoryReload(message: TaskReloadMessage) {
+  return (
+    message.reason === "history_lineage" ||
+    message.reason === "history_unavailable"
+  );
+}
+
+export function isHeldDuringWarmLoad(message: ControlMessage) {
+  if (message.type === "task_reload") return !isHistoryReload(message);
+  return heldDuringWarmLoad[message.type];
+}
 
 type TaskControl = Extract<
   ControlMessage,

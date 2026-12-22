@@ -15,10 +15,10 @@ struct WireSemantics
 	string text;
 }
 
-enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=attention query parameter, an optional single positive integer focus query parameter, and an optional single attempt query parameter of 1–64 ASCII letters, digits, underscores, or hyphens; a single focus_history=1 is allowed with focus. Application sockets may offer catalog_epoch (the 32 lowercase hexadecimal digits of the server epoch) and catalog_rev (a nonnegative decimal integer) together, at most once each. Malformed, duplicate or partial catalog offers and any catalog offer on the attention feed are rejected with HTTP 400, as are malformed or duplicate feed, focus, focus_history, or attempt values. After authentication, supplied attempt IDs are recorded for /_/api/websocket-attempt. Application sockets receive server_status first. Application clients using the frame gate open it only if protocol_fingerprint matches their own; on mismatch they block frame processing. Attention sockets start with attention_snapshot and disconnect on any inbound data. The browser app uses the server's build_id, when available, to decide whether to reload.";
+enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=attention query parameter, an optional single positive integer focus query parameter, and an optional single attempt query parameter of 1–64 ASCII letters, digits, underscores, or hyphens; a single focus_history=1 is allowed with focus. Application sockets may offer catalog_epoch (the 32 lowercase hexadecimal digits of the server epoch) and catalog_rev (a nonnegative decimal integer) together, at most once each. With that offer they may add one catalog_key (the 16 lowercase hexadecimal digits of a catalog_key key_id). Malformed, duplicate or partial catalog offers and any catalog offer on the attention feed are rejected with HTTP 400, as are malformed or duplicate feed, focus, focus_history, or attempt values. After authentication, supplied attempt IDs are recorded for /_/api/websocket-attempt. Application sockets receive server_status first. Application clients using the frame gate open it only if protocol_fingerprint matches their own; on mismatch they block frame processing. Attention sockets start with attention_snapshot and disconnect on any inbound data. The browser app uses the server's build_id, when available, to decide whether to reload.";
 
 @WireSemantics(protocolHandshakeRule)
-@WireSemantics("On the application feed, server_status is followed by workspaces_list, unscoped task_types_list, agents_list, and either tasks_resume for an accepted catalog offer or the first tasks_list packet otherwise. The server invokes any announced focus replay before sending initial notices; replay frames follow ordinary history readiness and may arrive before or after the notices. The server then sends notices_list, scan_status if a scan is running, and agent_usage snapshots, before any deferred tasks_list packets. Broadcasts can interleave with these initial snapshots, and task_updated can introduce a tid before its catalog row arrives.")
+@WireSemantics("On the application feed, server_status is followed by catalog_key, workspaces_list, unscoped task_types_list, agents_list, and either tasks_resume for an accepted catalog offer or the first tasks_list packet otherwise. The server invokes any announced focus replay before sending initial notices; replay frames follow ordinary history readiness and may arrive before or after the notices. The server then sends notices_list, scan_status if a scan is running, and agent_usage snapshots, before any deferred tasks_list packets. Broadcasts can interleave with these initial snapshots, and task_updated can introduce a tid before its catalog row arrives.")
 @WireSemantics("A frame without type is a task envelope carrying event or unconfirmedUserEvent, with seq when sequenced.")
 @WireSemantics("Browser requests are WsMessage objects whose type is a WsRequestType. If decoding the request frame or its nested payloads fails, the connection closes without a reply. Handlers validate user-entered content, such as JSON in the raw-event editor, and return the existing error reply on the same connection. A request targeting an importable task can receive an import-first error.")
 @WireSemantics("After a config or task-type reload returns from installing its snapshots and publishing their load notices, the server reconciles each running task's saved model and effort. A live_model-only change uses task_catalog_updated. Status or stored details changes use task_updated. Identical catalog state sends no delta.")
@@ -2504,6 +2504,30 @@ struct CatalogBase
 }
 
 static assert(isOwnedJson!CatalogBase);
+
+/// The key of one sign-in session's browser catalog cache.
+struct CatalogKey
+{
+	string keyId;
+	string key;
+}
+
+/// What an accepted socket brings to its catalog bootstrap.
+struct CatalogConnect
+{
+	Nullable!CatalogBase base;
+	/// The catalog_key query parameter; empty when the base is not cached.
+	string offeredKeyId;
+	CatalogKey key;
+}
+
+@WireSemantics("Sent on every application socket immediately after server_status, before the socket joins the broadcast list, so it precedes every catalog frame on that socket, deltas included. key is the base64 AES-256 key for this session's browser catalog cache. The same session gets the same key until the server restarts. Clients keep it in memory only. key_id is public and is offered as the catalog_key query parameter with a base that came from the cache; a mismatch refuses the resume.")
+struct CatalogKeyMessage
+{
+	string type = "catalog_key";
+	string key_id;
+	string key;
+}
 
 @WireSemantics("Replaces the tasks_list sequence when the server accepts the offered catalog_epoch and catalog_rev. Carries the current row of every task changed after base_rev and every tid deleted after it, plus the focus closure whether or not it changed. Applying it to the catalog at base_rev gives the catalog at catalog_rev. Updates pending before server_status are published before the new socket joins and reach it through its bootstrap. Deltas with revisions up to catalog_rev can precede the resume after the socket joins; later ones follow it. A refused offer gets the ordinary tasks_list sequence, which is authoritative for membership.")
 @WireSemantics("child_count is 0. draft_images_seq applies to every task's draft image list, including tasks without a row here. history_tid has the meaning documented on tasks_list. Import availability is observed after this frame, and changes follow as task_updated.")
