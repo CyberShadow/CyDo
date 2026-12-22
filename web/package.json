@@ -18,6 +18,7 @@
     "test:references": "sh scripts/test-references.sh",
     "test:watch": "vitest",
     "lint:css": "stylelint 'src/**/*.css'",
+    "generate:capacity-vectors": "python3 scripts/generate-capacity-vectors.py && prettier --write src/testing/usage-capacity-vectors.json",
     "generate:ask-vectors": "node scripts/generate-ask-vectors.mjs && prettier --write src/testing/ask-user-question-vectors.json src/testing/ask-identity-vectors.json src/testing/ask-comment-vectors.json"
   },
   "dependencies": {
