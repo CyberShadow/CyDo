@@ -1416,6 +1416,8 @@ unittest
 		override @property bool frozen() const { return frozenForTest; }
 		this() { super("true"); }
 
+		override @property bool supportsSendNow() const { return true; }
+
 		override Promise!SendNowOutcome sendQueuedNow(string uuid)
 		{
 			requestedUuids ~= uuid;

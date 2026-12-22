@@ -144,10 +144,10 @@ package final class CopilotSubagentRuns : NativeResourceEndHost
 			switch (task.status)
 			{
 				case "running":
-					next[task.id] = NativeRunView(running: true, acceptsInput: true);
+					next[task.id] = NativeRunView(running: true, acceptsInput: true, endPending: view(task.id).endPending);
 					break;
 				case "idle":
-					next[task.id] = NativeRunView(outcome: NativeRunOutcome.completed, acceptsInput: true);
+					next[task.id] = NativeRunView(outcome: NativeRunOutcome.completed, acceptsInput: true, endPending: view(task.id).endPending);
 					break;
 				case "completed", "cancelled":
 					next[task.id] = NativeRunView(outcome: NativeRunOutcome.completed);
@@ -238,9 +238,23 @@ package final class CopilotSubagentRuns : NativeResourceEndHost
 
 	Promise!void endResource(string id)
 	{
-		const current = view(id);
-		assert(current.acceptsInput && !current.running);
-		return cancel(id);
+		auto current = view(id);
+		assert(current.acceptsInput && !current.running && !current.endPending);
+		setEndPending(id, true);
+		return cancel(id).except((Exception error) {
+			if (view(id).endPending)
+				setEndPending(id, false);
+			throw error;
+		});
+	}
+
+	private void setEndPending(string id, bool pending)
+	{
+		auto current = id in views;
+		assert(current !is null);
+		current.endPending = pending;
+		if (auto handle = id in watches)
+			(*handle).push(*current);
 	}
 
 	private Promise!void cancel(string id)
@@ -611,6 +625,84 @@ unittest // A declined native cancellation rejects with the runtime's reason.
 	assert(methods == ["session.tasks.list", "session.tasks.cancel", "session.tasks.list"]);
 	host.hostGone();
 	respond(`{"tasks":[]}`);
+}
+
+version (unittest) package(cydo) final class CopilotSubagentRunFixture
+{
+	private CopilotSubagentRuns runs;
+	private string status = "idle";
+	private Promise!JsonRpcResponse cancellation;
+	size_t cancels;
+
+	this()
+	{
+		import ae.utils.promise : resolve;
+
+		runs = new CopilotSubagentRuns("owner", (string method, string params) {
+			switch (method)
+			{
+			case "session.tasks.list":
+				assert(params == `{"sessionId":"owner"}`);
+				return resolve(reply(`{"tasks":[{"type":"agent","id":"child","status":"` ~ status ~ `"}]}`));
+			case "session.tasks.cancel":
+				assert(params == `{"sessionId":"owner","id":"child"}`);
+				++cancels;
+				assert(cancellation is null, "Duplicate native cancellation");
+				return cancellation = new Promise!JsonRpcResponse;
+			default: assert(0, method);
+			}
+		});
+	}
+
+	@property NativeResourceEndHost host() { return runs; }
+
+	void report(string status)
+	{
+		this.status = status;
+		runs.refresh();
+	}
+
+	void declineCancellation()
+	{
+		auto pending = cancellation;
+		cancellation = null;
+		pending.fulfill(reply(`{"cancelled":false,"error":"child declined cancellation"}`));
+	}
+
+	private static JsonRpcResponse reply(string payload)
+	{
+		import cydo.foundation.json : jsonParse;
+
+		JsonRpcResponse response;
+		response.result = jsonParse!(typeof(response.result))(payload);
+		return response;
+	}
+}
+
+@("A Copilot child stays ending through an idle refresh and can retry a declined End")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto fixture = new CopilotSubagentRunFixture;
+	NativeRunView view;
+	auto watch = fixture.host.watch("child", (NativeRunView current) { view = current; });
+	scope (exit) watch.cancel();
+	fixture.report("idle");
+	drainNextTicks();
+	assert(view.acceptsInput && !view.endPending);
+
+	string error;
+	fixture.host.endResource("child").except((Exception failure) { error = failure.msg; }).ignoreResult();
+	assert(fixture.cancels == 1 && view.endPending);
+	fixture.report("idle");
+	drainNextTicks();
+	assert(fixture.cancels == 1 && view.endPending);
+
+	fixture.declineCancellation();
+	drainNextTicks();
+	assert(error == "child declined cancellation");
+	assert(view.acceptsInput && !view.endPending);
 }
 
 unittest // A subagent's text-only route refuses an image before sending.

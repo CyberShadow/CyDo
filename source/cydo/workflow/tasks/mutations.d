@@ -28,7 +28,7 @@ import ae.utils.promise : Promise, resolve;
 
 import cydo.agent.drivers.agy : AgyAgent, AgySession;
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
-import cydo.agent.contract : Agent, FileRewind, RewindResult, SessionConfig;
+import cydo.agent.contract : ActionState, Agent, FileRewind, RewindResult, SessionConfig;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, ClaudeRewindUnconfirmed;
 import cydo.agent.drivers.claude_branches : ClaudeAppendUndo, classifyClaudeUndo;
 import cydo.agent.drivers.copilot : CopilotAgent, CopilotSession, CopilotSubagentHistoryRefused;
@@ -294,7 +294,7 @@ version (unittest) package(cydo) TaskMutationService makeTestTaskMutationService
 			}
 			auto session = host.writableSession is null ? null : host.writableSession(tid);
 			decision.inPlace = action == TaskAction.undo && !undoRequiresHistoryChild(*task, session);
-			decision.fileRevert = taskCapabilities(*task, agent).file_revert;
+			decision.fileRevert = taskCapabilities(*task, agent).file_revert == ActionState.available;
 			if (action == TaskAction.edit_message && (agent is null || !supportsMessageEditing(agent)))
 				decision.refusal = TaskRefusal(TaskRefusal.Kind.unsupported, "Editing messages is not supported for this agent");
 			if (action == TaskAction.edit_raw_event && (agent is null || !supportsRawEventEditing(agent)))
@@ -3152,8 +3152,8 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.agent.contract : UnavailableHistory, UnavailableHistoryKind;
-	import cydo.agent.contract : ResourceLiveState;
-	import cydo.protocol : TaskCapabilities, TaskResourceKind;
+	import cydo.agent.contract : ActionSupport, ResourceLiveState;
+	import cydo.protocol : TaskResourceKind;
 	import std.file : remove, tempDir, write;
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
@@ -3167,10 +3167,10 @@ unittest
 	{
 		bool fileRevert = true;
 
-		override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+		override ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 		{
 			auto caps = super.capabilities(kind, state);
-			caps.file_revert = fileRevert;
+			caps.file_revert = fileRevert ? ActionState.available : ActionState.unsupported;
 			return caps;
 		}
 	}
@@ -8740,9 +8740,9 @@ unittest
 @("Native undo on a virtual row requires an attached route and reloads with the undo anchor")
 unittest
 {
-	import cydo.agent.contract : DriverHistory, HistoryTarget, ResourceLiveState, TaskResource;
+	import cydo.agent.contract : ActionState, ActionSupport, DriverHistory, HistoryTarget, ResourceLiveState, TaskResource;
 	import cydo.foundation.testing : drainNextTicks;
-	import cydo.protocol : TaskCapabilities, TaskResourceKind;
+	import cydo.protocol : TaskResourceKind;
 	import cydo.workflow.sessions.task_runner : TaskSessionRunnerHost;
 	import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
@@ -8753,10 +8753,11 @@ unittest
 	f.task.resource = TaskResource(TaskResourceKind.copilot_subagent, "child");
 	static class VirtualUndoAgent : CopilotAgent
 	{
-		override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+		override ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 		{
 			if (kind == TaskResourceKind.copilot_subagent)
-				return TaskCapabilities(undo: state.ownerAlive && state.routeAttached);
+				return ActionSupport(undo: !state.ownerAlive ? ActionState.ownerStopped
+					: state.routeAttached ? ActionState.available : ActionState.routeDetached);
 			return super.capabilities(kind, state);
 		}
 	}

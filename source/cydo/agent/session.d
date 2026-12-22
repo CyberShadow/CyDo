@@ -824,6 +824,7 @@ struct NativeRunView
 	NativeRunOutcome outcome;
 	bool hostGone;
 	bool acceptsInput;
+	bool endPending;
 }
 
 static assert(isOwnedJson!NativeRunView);

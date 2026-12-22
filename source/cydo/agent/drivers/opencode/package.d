@@ -59,20 +59,26 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 
 	string imageInputRefusal(TaskResourceKind kind) pure { return null; }
 
-	TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.opencode_session)
 		{
-			const historyMutation = state.ownerAlive && state.routeAttached && !state.resourceRunning;
-			return TaskCapabilities(send: state.routeInputOpen, draft: state.routeInputOpen,
-				respond: state.ownerAlive && state.routeAttached,
-				interrupt: state.routeAttached && state.resourceRunning, manage: true,
+			const historyMutation = !state.ownerAlive ? ActionState.ownerStopped
+				: !state.routeAttached ? ActionState.routeDetached
+				: state.resourceRunning ? ActionState.running : ActionState.available;
+			return ActionSupport(send: state.routeInputOpen ? ActionState.available : ActionState.routeInputClosed, draft: state.routeInputOpen ? ActionState.available : ActionState.routeInputClosed,
+				respond: !state.ownerAlive ? ActionState.ownerStopped
+					: state.routeAttached ? ActionState.available : ActionState.routeDetached,
+				interrupt: state.ownerInputClosed ? ActionState.routeInputClosed
+					: !state.routeAttached ? ActionState.routeDetached
+					: state.resourceRunning ? ActionState.available : ActionState.notRunning, manage: ActionState.available,
 				fork: historyMutation, undo: historyMutation, file_revert: historyMutation);
 		}
 		assert(kind == TaskResourceKind.whole_session);
-		return TaskCapabilities(send: true, interrupt: true, stop: true, resume: true, draft: true,
-			configure: true, respond: true, manage: true, ask_target: true, mcp_status: state.ownerAlive,
-			fork: true, undo: true, file_revert: true);
+		return ActionSupport(send: ActionState.available, interrupt: ActionState.available, stop: ActionState.available, resume: ActionState.available, draft: ActionState.available,
+			configure: ActionState.available, respond: ActionState.available, manage: ActionState.available, ask_target: ActionState.available,
+			mcp_status: state.ownerAlive ? ActionState.available : ActionState.ownerStopped,
+			fork: ActionState.available, undo: ActionState.available, file_revert: ActionState.available);
 	}
 
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,

@@ -97,7 +97,7 @@ version (unittest) import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
-import cydo.agent.contract : HistoryTarget, Agent, ResourceLiveState;
+import cydo.agent.contract : ActionState, ActionSupport, HistoryTarget, Agent, ResourceLiveState;
 import cydo.protocol : CydoMeta, KillScope;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, DraftUpdatedMessage, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, WsMessage, WsRequestType;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
@@ -2710,10 +2710,10 @@ unittest
 
 private final class NoStopAgent : CodexAgent
 {
-	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	override ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		auto caps = super.capabilities(kind, state);
-		caps.stop = false;
+		caps.stop = ActionState.unsupported;
 		return caps;
 	}
 }

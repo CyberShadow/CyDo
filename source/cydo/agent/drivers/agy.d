@@ -34,7 +34,7 @@ import cydo.agent.drivers.agy_lifecycle;
 import cydo.agent.drivers.agy_subagent_routes : AgySubagentHub, AgySubagentRoute;
 import cydo.agent.drivers.agy_subagents : AgySubagentRuns, agyChildConversationIds, edgeDiscovery, findAgySubagentParent,
 	readAgyOpeningPrompt, readAgySubagentEdges, readKilledAgySubagents, scanAgySubagentTree;
-import cydo.agent.contract : Agent, HistoryTarget, ResourceLiveState, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
+import cydo.agent.contract : ActionState, ActionSupport, Agent, HistoryTarget, ResourceLiveState, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, HistoryReplay, InterruptedToolCallRepair, NativeSessionMetadataAgent,
 	NativeTitleAgent, PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
 import cydo.agent.contract : HistoryAccess, ResourceDiscovery;
@@ -1127,6 +1127,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	private AgyWorkerLifecycle lifecycle_;
 	private LiveSwitchStateObserver inputStateObserver_;
+	private bool publishedInputClosed_;
 	private Vec!(void delegate()) opening_;
 	private OwnedJSONFragment[] openingSource_;
 	static assert(isOwnedJson!(typeof(openingSource_[0])));
@@ -1293,7 +1294,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			historyReady_.close(error);
 		if (lifecycle_.phase < AgyPhase.draining)
 		{
-			lifecycle_.requestEnd(EndMode.terminate);
+			requestEnd(EndMode.terminate);
 			rejectPendingPrompts(error);
 			advance();
 		}
@@ -1848,7 +1849,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		server_.signalScopeKill();
 		if (killable)
 		{
-			lifecycle_.requestEnd(EndMode.terminate);
+			requestEnd(EndMode.terminate);
 			rejectPendingPrompts(new Exception("Antigravity session killed"));
 			withdrawPendingPermissions();
 		}
@@ -1898,10 +1899,18 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	{
 		if (frozen)
 			setFrozen(false);
-		if (lifecycle_.phase >= AgyPhase.exited || !lifecycle_.requestEnd(mode))
+		if (lifecycle_.phase >= AgyPhase.exited || !requestEnd(mode))
 			return;
 		applyEnd(new Exception(startupFailure_.length > 0
 			? startupFailure_ : "Antigravity session ending"));
+	}
+
+	private bool requestEnd(EndMode mode)
+	{
+		if (!lifecycle_.requestEnd(mode))
+			return false;
+		notifyInputState();
+		return true;
 	}
 
 	private void applyEnd(Exception reason)
@@ -2169,12 +2178,20 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	@property void onPublishedStateChanged(void delegate() callback)
 	{
 		onPublishedStateChanged_ = callback;
+		publishedInputClosed_ = inputClosed;
 		inputStateObserver_.bind(inputState, modelChangeAdmissible(), callback);
 	}
 
 	void notifyInputState()
 	{
-		inputStateObserver_.update(inputState, modelChangeAdmissible());
+		const closed = inputClosed;
+		if (closed != publishedInputClosed_)
+		{
+			publishedInputClosed_ = closed;
+			inputStateObserver_.announce(inputState, modelChangeAdmissible());
+		}
+		else
+			inputStateObserver_.update(inputState, modelChangeAdmissible());
 		notifyNativeHistoryState();
 	}
 
@@ -2262,6 +2279,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	{
 		if (lifecycle_.phase >= AgyPhase.exited || !lifecycle_.fail())
 			return;
+		notifyInputState();
 		auto error = new Exception(message);
 		if (!historyReady_.isOpen && startupFailure_.length == 0)
 			historyReady_.close(error);
@@ -2754,15 +2772,18 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	@property AgentDriver driver() { return AgentDriver.agy; }
 	string imageInputRefusal(TaskResourceKind kind) pure { return null; }
 
-	TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.agy_subagent)
-			return TaskCapabilities(manage: true, interrupt: state.resourceRunning,
-				respond: state.ownerAlive && state.routeAttached);
+			return ActionSupport(manage: ActionState.available, interrupt: state.ownerInputClosed
+				? ActionState.routeInputClosed : state.resourceRunning ? ActionState.available : ActionState.notRunning,
+				respond: !state.ownerAlive ? ActionState.ownerStopped
+					: state.routeAttached ? ActionState.available : ActionState.routeDetached);
 		assert(kind == TaskResourceKind.whole_session);
-		return TaskCapabilities(
-			send: true, interrupt: true, stop: true, resume: true, draft: true,
-			configure: true, respond: true, manage: true, ask_target: true, fork: true, undo: true,
+		return ActionSupport(
+			send: ActionState.available, interrupt: ActionState.available, stop: ActionState.available, resume: ActionState.available, draft: ActionState.available,
+			configure: ActionState.available, respond: ActionState.available, manage: ActionState.available, ask_target: ActionState.available,
+			fork: ActionState.available, undo: ActionState.available,
 		);
 	}
 

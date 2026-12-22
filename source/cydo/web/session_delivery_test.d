@@ -24,7 +24,7 @@ import cydo.foundation.json : JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
-import cydo.agent.contract : ResourceLiveState, SessionConfig;
+import cydo.agent.contract : ActionState, ActionSupport, ResourceLiveState, SessionConfig;
 import cydo.agent.drivers.codex : CodexAgent;
 import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.process : ExecFailure;
@@ -1859,9 +1859,10 @@ version (unittest) private enum CodexChildTeardown { close, exit, displaced }
 
 version (unittest) private final class CodexRouteCapabilityProbe : CodexAgent
 {
-	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	override ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
-		return TaskCapabilities(manage: kind == TaskResourceKind.codex_thread && state.routeAttached);
+		return ActionSupport(manage: kind == TaskResourceKind.codex_thread && state.routeAttached
+			? ActionState.available : ActionState.unsupported);
 	}
 }
 

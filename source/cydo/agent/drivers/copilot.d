@@ -35,12 +35,12 @@ import cydo.agent.sdk : SdkHost, SdkProcess, SdkSessionHandler,
 	SdkEvent, EmptyResult;
 version (unittest) import cydo.agent.sdk : makeTestSdkProcess;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
-import cydo.agent.contract : ResourceDiscovery, HistoryAccess, HistoryTarget, ResourceLiveState, wholeSessionCapabilities;
+import cydo.agent.contract : ActionState, ActionSupport, ResourceDiscovery, HistoryAccess, HistoryTarget, ResourceLiveState, wholeSessionCapabilities;
 import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverServedHistoryAgent, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair,
 	PersistedHistoryBoundary,
 	RewindResult, SessionConfig, SessionMeta;
 import cydo.protocol : stampTurnBoundary, translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
-	ProcessStderrEvent, SessionContextUsageEvent, SessionStatusEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind,
+	ProcessStderrEvent, SessionContextUsageEvent, SessionStatusEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind,
 	McpServerState, McpServerStatus;
 import cydo.agent.session : unsupportedImageInput, ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, NativeRunHost, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver, McpStatusSession, McpStatusReply;
@@ -300,19 +300,29 @@ class CopilotAgent : DriverServedHistoryAgent
 	{
 		return kind == TaskResourceKind.copilot_subagent ? unsupportedImageInput : null;
 	}
-	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	override ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.copilot_subagent)
-			return TaskCapabilities(manage: true,
-				interrupt: state.ownerAlive && state.routeAttached && state.resourceRunning,
-				stop: state.ownerAlive && state.routeAttached && state.resourceAcceptsInput && !state.resourceRunning,
-				send: state.routeInputOpen && state.resourceAcceptsInput,
-				draft: state.routeInputOpen && state.resourceAcceptsInput);
+		{
+			const owner = !state.ownerAlive || state.ownerInputClosed ? ActionState.ownerStopped
+				: !state.routeAttached ? ActionState.routeDetached : ActionState.available;
+			const input = owner != ActionState.available ? owner
+				: state.resourceEndPending ? ActionState.endPending
+				: state.routeInputOpen && state.resourceAcceptsInput ? ActionState.available : ActionState.routeInputClosed;
+			return ActionSupport(manage: ActionState.available, send: input, draft: input,
+				interrupt: owner != ActionState.available ? owner
+					: state.resourceEndPending ? ActionState.endPending
+					: state.resourceRunning ? ActionState.available : ActionState.notRunning,
+				stop: owner != ActionState.available ? owner
+					: state.resourceEndPending ? ActionState.endPending
+					: state.resourceRunning ? ActionState.running
+					: state.resourceAcceptsInput ? ActionState.available : ActionState.routeInputClosed);
+		}
 		assert(kind == TaskResourceKind.whole_session);
 		auto caps = wholeSessionCapabilities;
-		caps.mcp_status = state.ownerAlive;
-		caps.mcp_reconnect = state.ownerAlive;
-		caps.mcp_toggle = state.ownerAlive;
+		caps.mcp_status = state.ownerAlive ? ActionState.available : ActionState.ownerStopped;
+		caps.mcp_reconnect = state.ownerAlive ? ActionState.available : ActionState.ownerStopped;
+		caps.mcp_toggle = state.ownerAlive ? ActionState.available : ActionState.ownerStopped;
 		return caps;
 	}
 	override @property NativeHistoryRule nativeHistoryRule()

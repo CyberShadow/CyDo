@@ -2704,7 +2704,7 @@ unittest
 	import cydo.agent.contract : ResourceLiveState;
 	import cydo.agent.drivers.opencode : OpencodeAgent;
 	import cydo.foundation.testing : TestDir;
-	import cydo.protocol : TaskCapabilities;
+	import cydo.agent.contract : ActionState, ActionSupport;
 	import std.algorithm : splitter;
 
 	static struct OwnerRow
@@ -2718,7 +2718,7 @@ unittest
 	{
 		InputState input;
 		bool alive, inputClosed;
-		TaskCapabilities caps;
+		ActionSupport caps;
 	}
 
 	auto agent = new OpencodeAgent;
@@ -2778,7 +2778,7 @@ unittest
 			assert(!owner.alive && !owner.canKill && owner.input == InputState.busy);
 			bool current = fresh();
 			foreach (i, seen; childSeen)
-				current &= seen.length > beforeExit[i] && seen[$ - 1].alive && !seen[$ - 1].caps.respond;
+				current &= seen.length > beforeExit[i] && seen[$ - 1].alive && seen[$ - 1].caps.respond != ActionState.available;
 			if (!current)
 				staleAtExit ~= row ~ (switching ? "/switching" : "/ready");
 			session.output_.commit(hold);
@@ -2817,7 +2817,8 @@ unittest
 				{
 					auto child = seen[$ - 1];
 					assert(child.inputClosed && child.input == InputState.busy && child.alive);
-					assert(child.caps.respond && !child.caps.send && !child.caps.draft);
+					assert(child.caps.respond == ActionState.available && child.caps.send == ActionState.routeInputClosed
+						&& child.caps.draft == ActionState.routeInputClosed);
 				}
 			}
 			foreach (i, seen; childSeen)

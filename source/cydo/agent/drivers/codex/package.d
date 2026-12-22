@@ -46,7 +46,7 @@ version (unittest) import cydo.protocol : TaskDiagnosticEvent;
 
 import cydo.foundation.system.framing : isSystemFramed;
 import cydo.protocol : RawHistorySource;
-import cydo.agent.contract : ResourceDiscovery, TaskResource;
+import cydo.agent.contract : ActionState, ActionSupport, ResourceDiscovery, TaskResource;
 import cydo.agent.session : unsupportedImageInput, LiveTurnSession, NativeRunHost, NativeRunView,
 	PermissionPromptSession, ToolPermissionRequest;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallDecision, ToolCallRuling;
@@ -68,7 +68,7 @@ public import cydo.agent.drivers.codex.rpc;
 public import cydo.agent.drivers.codex.thread_items;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
 	ItemPermissionEvent, ItemPermissionStage, McpServerState, McpServerStatus, ProcessStderrEvent,
-	SessionContextUsageEvent, TaskCapabilities,
+	SessionContextUsageEvent,
 	TaskResourceKind, TranslatedEvent, UsageInfo;
 import cydo.agent.session : ResourceSessionCallbacks, McpStatusSession, McpStatusReply, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, NativeHistoryMutationSession, InputState, InputStateObserver, LiveSwitchStateObserver, LiveSwitchSession, OpenedModelReport;
@@ -278,16 +278,20 @@ class CodexAgent : DriverServedHistoryAgent
 		return kind == TaskResourceKind.whole_session || kind == TaskResourceKind.codex_thread
 			? unsupportedImageInput : null;
 	}
-	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	override ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.codex_thread)
-			return TaskCapabilities(manage: true,
-				fork: state.ownerAlive && state.routeAttached && !state.resourceRunning,
-				interrupt: state.resourceRunning,
-				respond: state.ownerAlive && state.routeAttached);
+			return ActionSupport(manage: ActionState.available,
+				fork: !state.ownerAlive ? ActionState.ownerStopped
+					: !state.routeAttached ? ActionState.routeDetached
+					: state.resourceRunning ? ActionState.running : ActionState.available,
+				interrupt: state.ownerInputClosed ? ActionState.routeInputClosed
+					: state.resourceRunning ? ActionState.available : ActionState.notRunning,
+				respond: !state.ownerAlive ? ActionState.ownerStopped
+					: state.routeAttached ? ActionState.available : ActionState.routeDetached);
 		assert(kind == TaskResourceKind.whole_session);
 		auto caps = wholeSessionCapabilities;
-		caps.mcp_status = state.ownerAlive;
+		caps.mcp_status = state.ownerAlive ? ActionState.available : ActionState.ownerStopped;
 		return caps;
 	}
 	override @property NativeHistoryRule nativeHistoryRule()
@@ -12509,7 +12513,8 @@ unittest
 	assertThrown!AssertError(route.kill());
 	auto caps = f.agent.capabilities(TaskResourceKind.codex_thread,
 		ResourceLiveState(ownerAlive: true, resourceRunning: true, routeAttached: true));
-	assert(caps.manage && !caps.send && !caps.stop);
+	assert(caps.manage == ActionState.available && caps.send == ActionState.unsupported
+		&& caps.stop == ActionState.unsupported);
 	assert(f.connection.sentMessages.length == 0 && !f.server.dead);
 }
 

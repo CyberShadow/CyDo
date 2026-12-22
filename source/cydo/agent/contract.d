@@ -13,7 +13,7 @@ import cydo.foundation.json : isOwnedJson, JSONFragment, JSONOptional;
 import ae.utils.time.types : AbsTime;
 import ae.utils.promise : Promise;
 
-import cydo.protocol : TaskCapabilities, TaskResourceKind, TranslatedEvent, FileRevertPreview, FileRevertSkips;
+import cydo.protocol : TaskResourceKind, TranslatedEvent, FileRevertPreview, FileRevertSkips;
 import cydo.domain.policy.permissions : PermissionSettings;
 import cydo.agent.session : AgentSession;
 
@@ -149,12 +149,51 @@ struct ResourceLiveState
 	/// resume, configure or ask a target.
 	bool routeInputOpen;
 	bool resourceAcceptsInput;
+	bool ownerInputClosed;
+	bool sendNowUnavailable;
+	bool resourceEndPending;
 }
 
-enum wholeSessionCapabilities = TaskCapabilities(
-	send: true, interrupt: true, stop: true, resume: true, fork: true,
-	undo: true, draft: true, configure: true, respond: true, manage: true,
-	ask_target: true, background_tool_call: true);
+enum ActionState : ubyte
+{
+	unsupported,
+	available,
+	ownerStopped,
+	routeDetached,
+	routeInputClosed,
+	notRunning,
+	running,
+	endPending,
+}
+
+struct ActionSupport
+{
+	ActionState send;
+	ActionState interrupt;
+	ActionState stop;
+	ActionState resume;
+	ActionState fork;
+	ActionState undo;
+	ActionState edit_message;
+	ActionState edit_raw_event;
+	ActionState unsend;
+	ActionState send_now;
+	ActionState draft;
+	ActionState configure;
+	ActionState respond;
+	ActionState approve_retry;
+	ActionState manage;
+	ActionState promote;
+	ActionState ask_target;
+	ActionState file_revert;
+	ActionState background_tool_call;
+	ActionState mcp_status, mcp_reconnect, mcp_toggle;
+}
+
+enum wholeSessionCapabilities = ActionSupport(
+	send: ActionState.available, interrupt: ActionState.available, stop: ActionState.available, resume: ActionState.available, fork: ActionState.available,
+	undo: ActionState.available, draft: ActionState.available, configure: ActionState.available, respond: ActionState.available, manage: ActionState.available,
+	ask_target: ActionState.available, background_tool_call: ActionState.available);
 
 /// Describes an agent type: its sandbox requirements, git identity,
 /// and how to create sessions. Separates agent metadata from
@@ -181,7 +220,7 @@ interface Agent
 	@property AgentDriver driver();
 
 	string imageInputRefusal(TaskResourceKind kind) pure;
-	TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure;
+	ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure;
 
 	/// Native-history profile selection declared by this concrete driver.
 	@property NativeHistoryRule nativeHistoryRule();

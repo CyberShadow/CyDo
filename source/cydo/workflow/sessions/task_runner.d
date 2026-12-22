@@ -28,7 +28,7 @@ import cydo.foundation.json : isOwnedJson, OwnedJSONFragment, JSONFragment, JSON
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.concurrency : threadAsync;
 
-import cydo.agent.contract : HistoryTarget, Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, NativeTitleAgent, SessionConfig;
+import cydo.agent.contract : ActionState, HistoryTarget, Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, NativeTitleAgent, SessionConfig;
 import cydo.workflow.sessions.condition_waits : ConditionWaits, WakeOrigin;
 import cydo.workflow.sessions.capabilities : taskCapabilities;
 import cydo.protocol : LiveModelStatus, TaskLiveModel;
@@ -1848,8 +1848,14 @@ class TaskSessionRunner
 		auto route = task.resource.isVirtual ? resourceSessionForTask(task) : null;
 		const childDeliveryBlocked = task.resource.kind == TaskResourceKind.copilot_subagent
 			&& copilotOwnerBlocksChildDelivery(*launchTask, mappedSession);
-		auto base = taskCapabilities(task, agent, alive, route !is null,
-			route !is null && routeInputOpen(launchTask.tid, task.tid, route));
+		auto claude = cast(ClaudeCodeSession) mappedSession;
+		auto support = taskCapabilities(task, agent, alive, route !is null,
+			route !is null && routeInputOpen(launchTask.tid, task.tid, route),
+			mappedSession !is null && mappedSession.inputClosed,
+			claude !is null && !claude.supportsSendNow);
+		TaskCapabilities base;
+		static foreach (name; __traits(allMembers, typeof(support)))
+			__traits(getMember, base, name) = __traits(getMember, support, name) == ActionState.available;
 		if (!task.resource.isVirtual && selected.name.state == TaskAgentState.unallocatedPool && task.status != TaskStatus.importable)
 			base = TaskCapabilities(send: true, draft: true, configure: true, manage: true,
 				ask_target: base.ask_target);
@@ -2082,6 +2088,7 @@ class TaskSessionRunner
 		binding.liveModel.opening = live !is null;
 		sessions_[tid] = binding;
 		session.onModelChangeReady = () => queueLiveModelReconcile(tid);
+		bool ownerInputClosed = session.inputClosed;
 		session.onPublishedStateChanged = () {
 			auto binding = tid in sessions_;
 			if (binding is null || binding.session !is session)
@@ -2090,6 +2097,16 @@ class TaskSessionRunner
 			if (task is null)
 				return;
 			host_.catalogChanged(tid);
+			if (ownerInputClosed != session.inputClosed)
+			{
+				ownerInputClosed = session.inputClosed;
+				foreach (child; host_.resourceTids(tid))
+				{
+					const kind = requireTask(child, "Resource requires a task").resource.kind;
+					if (kind == TaskResourceKind.claude_subagent || runStateFromOwnerHost(kind))
+						host_.catalogChanged(child);
+				}
+			}
 			if (!task.sessionEndPending && binding.startup !is null && session.publishedInputState != InputState.starting
 				&& !session.inputClosed)
 			{
@@ -2396,10 +2413,11 @@ class TaskSessionRunner
 	private void publishInputDependentRoute(int owner, int tid)
 	{
 		auto task = requireTask(tid, "Attached route requires a task");
-		auto agent = cast(Agent) sessionBinding(owner).agent;
+		auto binding = sessionBinding(owner);
+		auto agent = cast(Agent) binding.agent;
 		if (agent.driver == resourceDriver(task.resource.kind)
 			&& taskCapabilities(*task, agent, true, true, true)
-				!= taskCapabilities(*task, agent, true, true, false))
+				!= taskCapabilities(*task, agent, true, true, false, binding.session.inputClosed))
 			host_.catalogChanged(tid);
 	}
 
@@ -6906,15 +6924,15 @@ unittest
 {
 	import core.exception : AssertError;
 	import std.exception : collectException;
-	import cydo.agent.contract : ResourceLiveState;
+	import cydo.agent.contract : ActionSupport, ResourceLiveState;
 	import cydo.protocol : TaskCapabilities, TaskResourceKind;
 
 	static final class NoResumeAgent : ClaudeCodeAgent
 	{
-		override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+		override ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 		{
 			auto caps = super.capabilities(kind, state);
-			caps.resume = false;
+			caps.resume = ActionState.unsupported;
 			return caps;
 		}
 	}
@@ -9177,11 +9195,11 @@ unittest
 	assert(snapshots == 1);
 	assert(runner.taskAgent(task.tid) is claude);
 	assertThrown!Exception(runner.launchAgent(task.tid));
-	assert(taskCapabilities(task, runner.taskAgent(task.tid)).background_tool_call);
+	assert(taskCapabilities(task, runner.taskAgent(task.tid)).background_tool_call == ActionState.available);
 
 	runner.removeSession(task.tid);
 	assert(runner.taskAgent(task.tid) is codex);
-	assert(taskCapabilities(task, codex).background_tool_call);
+	assert(taskCapabilities(task, codex).background_tool_call == ActionState.available);
 	assert(snapshots == 2 && historyUpdates == 1);
 }
 

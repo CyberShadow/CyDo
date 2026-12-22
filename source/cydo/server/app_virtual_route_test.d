@@ -10,7 +10,7 @@ import ae.utils.promise : Promise, resolve;
 import ae.sys.data : Data;
 import configy.attributes : SetInfo;
 import core.lifetime : move;
-import cydo.agent.contract : Agent, DriverHistory, HistoryAccess, ResourceLiveState, SessionConfig, TaskResource;
+import cydo.agent.contract : ActionState, ActionSupport, Agent, DriverHistory, HistoryAccess, ResourceLiveState, SessionConfig, TaskResource;
 import cydo.agent.drivers.codex : CodexAgent;
 import cydo.agent.resolver : TaskAgentState;
 import cydo.agent.session : AgentSubmissionReceipt, NativeHistoryMutationSession, EndMode, EndingCause, MessageSource,
@@ -42,11 +42,12 @@ private final class RouteTestAgent : CopilotAgent
 {
 	bool writesWithoutRoute;
 
-	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	override ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		auto caps = super.capabilities(kind, state);
 		if (kind == TaskResourceKind.copilot_subagent)
-			caps.send = caps.draft = caps.respond = state.routeInputOpen || writesWithoutRoute;
+			caps.send = caps.draft = caps.respond = state.routeInputOpen || writesWithoutRoute
+				? ActionState.available : ActionState.routeInputClosed;
 		return caps;
 	}
 }
@@ -2149,12 +2150,12 @@ unittest
 		app.taskSessionRunner.bindResourceTestOwner(owner, f.session, f.agent, profile);
 		drainNextTicks();
 		f.reply(format(`{"sessionId":"%s"}`, depthRoot));
-		assert(!taskCapabilities(*child, f.agent, f.session.alive).interrupt);
+		assert(taskCapabilities(*child, f.agent, f.session.alive).interrupt != ActionState.available);
 		startAgyRoutePrompt(f);
 		feedAgyRouteUpdate(f, depthRoot, format(
 			`{"sessionUpdate":"tool_call","toolCallId":"%s","name":"invoke_subagent","status":"completed"}`,
 			edge.toolUseId));
-		assert(child.isRunning(false) && taskCapabilities(*child, f.agent, f.session.alive).interrupt);
+		assert(child.isRunning(false) && taskCapabilities(*child, f.agent, f.session.alive).interrupt == ActionState.available);
 		assert(app.persistence.loadTasks().find!(row => row.tid == tid)[0].status == "completed");
 		if (settlement == "owner exit")
 		{
@@ -2185,15 +2186,15 @@ unittest
 					`{"sessionUpdate":"tool_call","toolCallId":"manage","name":"manage_subagents","status":"in_progress"}`);
 				feedAgyRouteUpdate(f, depthRoot,
 					`{"sessionUpdate":"tool_call_update","toolCallId":"manage","status":"completed"}`);
-				assert(!taskCapabilities(*child, f.agent, f.session.alive).interrupt);
+				assert(taskCapabilities(*child, f.agent, f.session.alive).interrupt != ActionState.available);
 				feedAgyRouteUpdate(f, depthChild,
 					`{"sessionUpdate":"tool_call_update","toolCallId":"command","status":"failed","rawOutput":{"exit_code":-1}}`);
-				assert(!child.isRunning(false) && !taskCapabilities(*child, f.agent, f.session.alive).interrupt);
+				assert(!child.isRunning(false) && taskCapabilities(*child, f.agent, f.session.alive).interrupt != ActionState.available);
 				assert(f.session.alive && !f.server.protocolBroken);
 				assert(f.published("cydo/task_diagnostic").length == 0);
 			}
 			replyAgyRoutePrompt(f);
-			assert(f.session.alive && !taskCapabilities(*child, f.agent, f.session.alive).interrupt);
+			assert(f.session.alive && taskCapabilities(*child, f.agent, f.session.alive).interrupt != ActionState.available);
 			f.session.end(EndMode.finishTurn);
 			// The runner owns the exit callback once the session is bound.
 			assert(f.methods[$ - 1] == "session/close");

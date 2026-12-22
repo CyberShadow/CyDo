@@ -1,52 +1,153 @@
 module cydo.workflow.sessions.capabilities;
 
-import cydo.agent.contract : Agent, ResourceLiveState, TaskResource;
+import cydo.agent.contract : ActionState, ActionSupport, Agent, ResourceLiveState, TaskResource;
 import cydo.agent.session : NativeRunView;
 import cydo.domain.tasks.model : TaskData;
-import cydo.protocol : TaskCapabilities, TaskStatus;
+import cydo.protocol : TaskStatus;
 
-TaskCapabilities taskCapabilities(ref TaskData td, Agent agent, bool ownerAlive = false,
-	bool routeAttached = false, bool routeInputOpen = false) pure
+ActionSupport taskCapabilities(ref TaskData td, Agent agent, bool ownerAlive = false,
+	bool routeAttached = false, bool routeInputOpen = false, bool ownerInputClosed = false, bool sendNowUnavailable = false) pure
 {
 	if (td.status == TaskStatus.importable)
-		return TaskCapabilities(promote: true);
+		return ActionSupport(promote: ActionState.available);
 	if (agent is null)
-		return TaskCapabilities(manage: true, configure: !td.resource.isVirtual);
+		return ActionSupport(manage: ActionState.available, configure: td.resource.isVirtual ? ActionState.unsupported : ActionState.available);
 	return agent.capabilities(td.resource.kind,
 		ResourceLiveState(ownerAlive, td.resourceDirectInput,
-			td.isRunning(false), routeAttached, routeInputOpen, td.resourceNativeRun.acceptsInput));
+			td.isRunning(false), routeAttached, routeInputOpen, td.resourceNativeRun.acceptsInput, ownerInputClosed, sendNowUnavailable,
+			td.resourceNativeRun.endPending));
 }
 
+@("Whole sessions expose the full action support for each driver")
 unittest
 {
 	import cydo.agent.drivers.agy : AgyAgent;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.agent.drivers.codex : CodexAgent;
 	import cydo.agent.drivers.copilot : CopilotAgent;
+	import cydo.agent.drivers.opencode : OpencodeAgent;
 	import cydo.agent.drivers.pi : PiAgent;
 
 	TaskData task;
 	task.status = TaskStatus.completed;
 
-	const common = TaskCapabilities(
-		send: true, interrupt: true, stop: true, resume: true, fork: true,
-		undo: true, draft: true, configure: true, respond: true, manage: true,
-		ask_target: true, background_tool_call: true,
+	const basic = ActionSupport(
+		send: ActionState.available, interrupt: ActionState.available, stop: ActionState.available,
+		resume: ActionState.available, draft: ActionState.available, configure: ActionState.available,
+		respond: ActionState.available, manage: ActionState.available, ask_target: ActionState.available,
 	);
+	ActionSupport agy = basic;
+	agy.fork = agy.undo = ActionState.available;
+	assert(taskCapabilities(task, new AgyAgent) == agy, "Antigravity whole session");
 
-	TaskCapabilities claude = common;
-	claude.edit_message = true;
-	claude.edit_raw_event = true;
-	claude.unsend = true;
-	claude.file_revert = true;
-	assert(taskCapabilities(task, new ClaudeCodeAgent()) == claude, "Claude whole session");
+	ActionSupport pi = basic;
+	pi.background_tool_call = ActionState.available;
+	assert(taskCapabilities(task, new PiAgent) == pi, "Pi whole session");
 
-	assert(taskCapabilities(task, new CodexAgent()) == common, "Codex whole session");
+	ActionSupport common = pi;
+	common.fork = ActionState.available;
+	common.undo = ActionState.available;
+	ActionSupport opencode = basic;
+	opencode.fork = opencode.undo = opencode.file_revert = ActionState.available;
+	opencode.mcp_status = ActionState.ownerStopped;
+	assert(taskCapabilities(task, new OpencodeAgent) == opencode, "OpenCode whole session");
 
-	TaskCapabilities copilot = common;
-	assert(taskCapabilities(task, new CopilotAgent()) == copilot, "Copilot whole session");
-	assert(taskCapabilities(task, new PiAgent()).background_tool_call, "Pi whole session");
-	assert(!taskCapabilities(task, new AgyAgent()).background_tool_call, "Antigravity whole session");
+	common.mcp_status = ActionState.ownerStopped;
+	assert(taskCapabilities(task, new CodexAgent) == common, "Codex whole session");
+	ActionSupport copilot = common;
+	copilot.mcp_reconnect = copilot.mcp_toggle = ActionState.ownerStopped;
+	assert(taskCapabilities(task, new CopilotAgent) == copilot, "Copilot whole session");
+
+	ActionSupport claude = copilot;
+	claude.edit_message = ActionState.available;
+	claude.edit_raw_event = ActionState.available;
+	claude.unsend = ActionState.available;
+	claude.send_now = ActionState.ownerStopped;
+	claude.file_revert = ActionState.available;
+	assert(taskCapabilities(task, new ClaudeCodeAgent) == claude, "Claude whole session");
+}
+
+@("OpenCode child input, response, and interrupt use independent route gates")
+unittest
+{
+	import std.conv : text;
+	import cydo.agent.drivers.opencode : OpencodeAgent;
+	import cydo.protocol : TaskResourceKind;
+
+	auto opencode = new OpencodeAgent;
+	TaskData task;
+	task.status = TaskStatus.completed;
+	task.resource = TaskResource(TaskResourceKind.opencode_session);
+	foreach (running; [false, true])
+	foreach (ownerAlive; [false, true])
+	foreach (routeAttached; [false, true])
+	foreach (routeInputOpen; [false, true])
+	foreach (directInput; [typeof(task.resourceDirectInput).init,
+		typeof(task.resourceDirectInput)(false), typeof(task.resourceDirectInput)(true)])
+	{
+		task.resourceNativeRun = NativeRunView(running: running);
+		task.resourceDirectInput = directInput;
+		const input = routeInputOpen ? ActionState.available : ActionState.routeInputClosed;
+		const historyMutation = !ownerAlive ? ActionState.ownerStopped
+			: !routeAttached ? ActionState.routeDetached
+			: running ? ActionState.running : ActionState.available;
+		const expected = ActionSupport(send: input, draft: input, manage: ActionState.available,
+			respond: !ownerAlive ? ActionState.ownerStopped
+				: routeAttached ? ActionState.available : ActionState.routeDetached,
+			interrupt: !routeAttached ? ActionState.routeDetached
+				: running ? ActionState.available : ActionState.notRunning,
+			fork: historyMutation, undo: historyMutation, file_revert: historyMutation);
+		assert(taskCapabilities(task, opencode, ownerAlive, routeAttached, routeInputOpen) == expected,
+			text("OpenCode child capabilities: ownerAlive=", ownerAlive,
+				", routeAttached=", routeAttached, ", running=", running,
+				", routeInputOpen=", routeInputOpen, ", directInput=", directInput));
+	}
+}
+
+@("Claude subagent interrupt prioritizes owner liveness over resource run state")
+unittest
+{
+	import std.conv : text;
+	import cydo.agent.contract : ResourceRunState;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.domain.tasks.model : ResourceRunTail;
+	import cydo.protocol : TaskResourceKind;
+
+	auto claude = new ClaudeCodeAgent;
+	TaskData task;
+	task.status = TaskStatus.completed;
+	task.resource = TaskResource(TaskResourceKind.claude_subagent);
+	foreach (running; [true, false])
+	{
+		task.mutateResourceTail((ref ResourceRunTail tail) {
+			tail.observe("run", running ? ResourceRunState.running : ResourceRunState.finished);
+		});
+		foreach (ownerAlive; [false, true])
+		foreach (routeAttached; [false, true])
+		foreach (ownerInputClosed; [false, true])
+		{
+			const expected = ActionSupport(manage: ActionState.available,
+				interrupt: !ownerAlive ? ActionState.ownerStopped
+					: ownerInputClosed ? ActionState.routeInputClosed
+					: running ? ActionState.available : ActionState.notRunning);
+			assert(taskCapabilities(task, claude, ownerAlive, routeAttached, false, ownerInputClosed) == expected,
+				text("Claude subagent capabilities: ownerAlive=", ownerAlive,
+					", routeAttached=", routeAttached, ", running=", running));
+		}
+	}
+}
+
+@("Claude pre-undo resources support fork and manage")
+unittest
+{
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.protocol : TaskResourceKind;
+
+	TaskData task;
+	task.status = TaskStatus.completed;
+	task.resource = TaskResource(TaskResourceKind.claude_pre_undo);
+	const expected = ActionSupport(fork: ActionState.available, manage: ActionState.available);
+	assert(taskCapabilities(task, new ClaudeCodeAgent) == expected);
 }
 
 @("Codex child capabilities follow the native running, owner and route state")
@@ -70,9 +171,13 @@ unittest
 			foreach (ownerAlive; [false, true])
 				foreach (routeAttached; [false, true])
 				{
-					const expected = TaskCapabilities(manage: true,
-						fork: ownerAlive && routeAttached && !running,
-						interrupt: running, respond: ownerAlive && routeAttached);
+					const expected = ActionSupport(manage: ActionState.available,
+						fork: !ownerAlive ? ActionState.ownerStopped
+							: !routeAttached ? ActionState.routeDetached
+							: running ? ActionState.running : ActionState.available,
+						interrupt: running ? ActionState.available : ActionState.notRunning,
+						respond: !ownerAlive ? ActionState.ownerStopped
+							: routeAttached ? ActionState.available : ActionState.routeDetached);
 					assert(taskCapabilities(task, codex, ownerAlive, routeAttached) == expected,
 						text("Codex child capabilities: ownerAlive=", ownerAlive,
 							", routeAttached=", routeAttached, ", running=", running,
@@ -97,14 +202,17 @@ unittest
 	foreach (ownerAlive; [false, true])
 	foreach (routeAttached; [false, true])
 	foreach (routeInputOpen; [false, true])
+	foreach (ownerInputClosed; [false, true])
 	foreach (directInput; [typeof(task.resourceDirectInput).init,
 		typeof(task.resourceDirectInput)(false), typeof(task.resourceDirectInput)(true)])
 	{
 		task.resourceNativeRun = NativeRunView(running: running);
 		task.resourceDirectInput = directInput;
-		const expected = TaskCapabilities(manage: true,
-			interrupt: running, respond: ownerAlive && routeAttached);
-		assert(taskCapabilities(task, agy, ownerAlive, routeAttached, routeInputOpen) == expected,
+		const expected = ActionSupport(manage: ActionState.available,
+			interrupt: ownerInputClosed ? ActionState.routeInputClosed
+				: running ? ActionState.available : ActionState.notRunning, respond: !ownerAlive ? ActionState.ownerStopped
+				: routeAttached ? ActionState.available : ActionState.routeDetached);
+		assert(taskCapabilities(task, agy, ownerAlive, routeAttached, routeInputOpen, ownerInputClosed) == expected,
 			text("Antigravity subagent capabilities: ownerAlive=", ownerAlive,
 				", routeAttached=", routeAttached, ", running=", running,
 				", routeInputOpen=", routeInputOpen, ", directInput=", directInput));
@@ -117,7 +225,7 @@ unittest
 
 	TaskData task;
 	task.status = TaskStatus.importable;
-	const expected = TaskCapabilities(promote: true);
+	const expected = ActionSupport(promote: ActionState.available);
 	assert(taskCapabilities(task, new ClaudeCodeAgent()) == expected);
 	assert(taskCapabilities(task, null) == expected);
 }
@@ -126,7 +234,7 @@ unittest
 {
 	TaskData task;
 	task.status = TaskStatus.completed;
-	assert(taskCapabilities(task, null) == TaskCapabilities(manage: true, configure: true));
+	assert(taskCapabilities(task, null) == ActionSupport(manage: ActionState.available, configure: ActionState.available));
 }
 
 @("Live whole-session capabilities for Send now and MCP")
@@ -164,10 +272,11 @@ unittest
 			{
 				task.resource = typeof(task.resource)(kind, task.resource.id);
 				const caps = taskCapabilities(task, driver.agent, alive);
-				const liveWhole = kind == Kind.whole_session && alive;
-				assert(caps.send_now == (driver.supportsSendNow && liveWhole));
-				assert(caps.mcp_status == (driver.supportsMcpStatus && liveWhole));
-				const actions = driver.supportsMcpActions && liveWhole;
+				const liveState = alive ? ActionState.available : ActionState.ownerStopped;
+				const whole = kind == Kind.whole_session;
+				assert(caps.send_now == (driver.supportsSendNow && whole ? liveState : ActionState.unsupported));
+				assert(caps.mcp_status == (driver.supportsMcpStatus && whole ? liveState : ActionState.unsupported));
+				const actions = driver.supportsMcpActions && whole ? liveState : ActionState.unsupported;
 				assert(caps.mcp_reconnect == actions && caps.mcp_toggle == actions);
 			}
 }
@@ -189,12 +298,22 @@ unittest
 	foreach (routeInputOpen; [false, true])
 	{
 		task.resourceNativeRun = NativeRunView(running: running, acceptsInput: acceptsInput);
-		assert(taskCapabilities(task, copilot, ownerAlive, routeAttached, routeInputOpen)
-			== TaskCapabilities(manage: true,
-				interrupt: ownerAlive && routeAttached && running,
-				stop: ownerAlive && routeAttached && acceptsInput && !running,
-				send: routeInputOpen && acceptsInput,
-				draft: routeInputOpen && acceptsInput));
+		const caps = taskCapabilities(task, copilot, ownerAlive, routeAttached, routeInputOpen);
+		assert(caps.manage == ActionState.available);
+		assert((caps.interrupt == ActionState.available) == (ownerAlive && routeAttached && running));
+		assert((caps.stop == ActionState.available) == (ownerAlive && routeAttached && acceptsInput && !running));
+		assert(caps.draft == caps.send);
+
+		const ownerRefusal = !ownerAlive ? ActionState.ownerStopped : ActionState.routeDetached;
+		if (!ownerAlive || !routeAttached)
+			assert(caps.send == ownerRefusal && caps.interrupt == ownerRefusal && caps.stop == ownerRefusal);
+		else
+		{
+			assert(caps.send == (routeInputOpen && acceptsInput ? ActionState.available : ActionState.routeInputClosed));
+			assert(caps.interrupt == (running ? ActionState.available : ActionState.notRunning));
+			assert(caps.stop == (running ? ActionState.running
+				: acceptsInput ? ActionState.available : ActionState.routeInputClosed));
+		}
 	}
 }
 
@@ -226,6 +345,6 @@ unittest
 	{
 		task.resource = TaskResource(kind);
 		task.resourceNativeRun = NativeRunView(running: running, acceptsInput: acceptsInput);
-		assert(!taskCapabilities(task, agent, ownerAlive, routeAttached, routeInputOpen).stop);
+		assert(taskCapabilities(task, agent, ownerAlive, routeAttached, routeInputOpen).stop == ActionState.unsupported);
 	}
 }

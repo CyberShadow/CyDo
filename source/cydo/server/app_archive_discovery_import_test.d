@@ -517,14 +517,14 @@ unittest
 
 unittest
 {
-	import cydo.agent.contract : ResourceLiveState;
+	import cydo.agent.contract : ActionState, ActionSupport, ResourceLiveState;
 	import cydo.protocol : TaskResourceKind;
 
 	static final class CapabilityTestAgent : ClaudeCodeAgent
 	{
-		TaskCapabilities caps;
+		ActionSupport caps;
 
-		override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+		override ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 		{
 			return caps;
 		}
@@ -560,11 +560,11 @@ unittest
 	task.draft = "original draft";
 	task.needsAttention = true;
 
-	const supported = TaskCapabilities(
-		send: true, interrupt: true, stop: true, resume: true, fork: true,
-		undo: true, edit_message: true, edit_raw_event: true, unsend: true, send_now: true, draft: true, configure: true,
-		respond: true, manage: true, promote: true, ask_target: true,
-		file_revert: true, background_tool_call: true,
+	const supported = ActionSupport(
+		send: ActionState.available, interrupt: ActionState.available, stop: ActionState.available, resume: ActionState.available, fork: ActionState.available,
+		undo: ActionState.available, edit_message: ActionState.available, edit_raw_event: ActionState.available, unsend: ActionState.available, send_now: ActionState.available, draft: ActionState.available, configure: ActionState.available,
+		respond: ActionState.available, manage: ActionState.available, promote: ActionState.available, ask_target: ActionState.available,
+		file_revert: ActionState.available, background_tool_call: ActionState.available,
 	);
 
 	void assertRefused(string command, bool preview = false)
@@ -601,13 +601,13 @@ unittest
 	void assertDenied(string capability)(string[] commands)
 	{
 		agent.caps = supported;
-		__traits(getMember, agent.caps, capability) = false;
+		__traits(getMember, agent.caps, capability) = ActionState.unsupported;
 		foreach (command; commands)
 			assertRefused(command);
 	}
 
 	agent.caps = supported;
-	agent.caps.send = false;
+	agent.caps.send = ActionState.unsupported;
 	app.taskList.publisher.flush();
 	socket.sent = null;
 	enum nonce = "00000000-0000-4000-8000-000000000093";
@@ -648,7 +648,7 @@ unittest
 	app.taskList.publisher.flush();
 	assert(jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task.canKill);
 
-	agent.caps.stop = false;
+	agent.caps.stop = ActionState.unsupported;
 	app.taskList.catalogChanged(tid);
 	app.taskList.publisher.flush();
 	const snapshot = jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task;

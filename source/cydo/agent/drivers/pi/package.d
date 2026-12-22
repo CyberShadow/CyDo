@@ -13,7 +13,7 @@ import tree = cydo.agent.drivers.pi.tree;
 import translate = cydo.agent.drivers.pi.translate;
 import cydo.agent.process : AgentProcess, FramingMode, ProcessSpec, SpawnInvocation, TaskSpawnOptions;
 import cydo.agent.session : AgentSession;
-import cydo.protocol : TaskCapabilities, TaskResourceKind, translatedEventAs;
+import cydo.protocol : TaskResourceKind, translatedEventAs;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_renderer : effectiveEnvValue, executableMountPaths, resolveExecutablePath;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath;
@@ -98,13 +98,13 @@ final class PiAgent : Agent
 	}
 	@property string lastMcpConfigPath() { return extensionPath; }
 	@property bool needsBash() { return false; }
-	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	override ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		assert(kind == TaskResourceKind.whole_session);
-		return TaskCapabilities(
-			send: true, interrupt: true, stop: true, resume: true, draft: true,
-			configure: true, respond: true, manage: true, ask_target: true,
-			background_tool_call: true,
+		return ActionSupport(
+			send: ActionState.available, interrupt: ActionState.available, stop: ActionState.available, resume: ActionState.available, draft: ActionState.available,
+			configure: ActionState.available, respond: ActionState.available, manage: ActionState.available, ask_target: ActionState.available,
+			background_tool_call: ActionState.available,
 		);
 	}
 	@property bool supportsLiveModelChange() { return true; }

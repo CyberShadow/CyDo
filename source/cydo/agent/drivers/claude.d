@@ -29,7 +29,7 @@ import ae.utils.time.types : AbsTime;
 
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeHistoryUser, claudeHistoryError;
 import cydo.agent.drivers.claude_branches : ClaudeRewindMarker;
-import cydo.agent.contract : ResourceDiscovery, ResourceRunState, TaskResource;
+import cydo.agent.contract : ActionState, ActionSupport, ResourceDiscovery, ResourceRunState, TaskResource;
 import cydo.agent.contract : HistoryAccess, ShutdownToolResultRepair;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair, PersistedHistoryBoundary, PersistedHistoryBoundaryKind, FileRewind, RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
 import cydo.protocol;
@@ -122,20 +122,24 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	@property string gitEmail() { return "noreply@anthropic.com"; }
 	override @property AgentDriver driver() { return AgentDriver.claude; }
 	override string imageInputRefusal(TaskResourceKind kind) pure { return null; }
-	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	override ActionSupport capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.claude_subagent)
-			return TaskCapabilities(manage: true, interrupt: state.ownerAlive && state.resourceRunning);
+			return ActionSupport(manage: ActionState.available, interrupt: !state.ownerAlive ? ActionState.ownerStopped
+				: state.ownerInputClosed ? ActionState.routeInputClosed
+				: state.resourceRunning ? ActionState.available : ActionState.notRunning);
 		if (kind == TaskResourceKind.claude_pre_undo)
-			return TaskCapabilities(manage: true, fork: true);
+			return ActionSupport(manage: ActionState.available, fork: ActionState.available);
 		assert(kind == TaskResourceKind.whole_session);
 		auto caps = wholeSessionCapabilities;
-		caps.edit_message = true;
-		caps.edit_raw_event = true;
-		caps.unsend = true;
-		caps.send_now = state.ownerAlive;
-		caps.file_revert = true;
-		caps.mcp_status = caps.mcp_reconnect = caps.mcp_toggle = state.ownerAlive;
+		caps.edit_message = ActionState.available;
+		caps.edit_raw_event = ActionState.available;
+		caps.unsend = ActionState.available;
+		caps.file_revert = ActionState.available;
+		caps.mcp_status = caps.mcp_reconnect = caps.mcp_toggle =
+			state.ownerAlive ? ActionState.available : ActionState.ownerStopped;
+		caps.send_now = !state.ownerAlive ? ActionState.ownerStopped
+			: state.sendNowUnavailable ? ActionState.unsupported : ActionState.available;
 		return caps;
 	}
 	override @property NativeHistoryRule nativeHistoryRule()
@@ -2811,6 +2815,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	private Nullable!bool rewindSupported_;
 	private Promise!bool rewindProbe_;
 	private bool sendNowAdvertised_;
+	@property bool supportsSendNow() const { return sendNowAdvertised_; }
 	private void delegate() idleOperationsChangedHandler_;
 	private void delegate(string uuid, string rawLine) submissionQueuedHandler_;
 	private void delegate(string uuid, string rawLine) submissionCompletedHandler_;
@@ -3037,7 +3042,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			logName: "claude");
 		process.onStateChanged = &notifyPublishedStateChanged;
 
-		process.onInputClosed = &notifyInputState;
+		process.onInputClosed = () { inputStateObserver_.announce(inputState, modelChangeAdmissible()); };
 		process.onEnding = (ProcessEnding cause, string reason) {
 			final switch (cause)
 			{
@@ -4662,6 +4667,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			if (initializeRequestId_ is null)
 				settleStartupEnding();
 			import std.algorithm : canFind;
+			const wasSendNowAdvertised = sendNowAdvertised_;
 			sendNowAdvertised_ = init.capabilities.canFind("interrupt_send_now_v1");
 			resolveRewindSupport(init.claude_code_version);
 			emitEvent(TranslatedEvent(translateSessionInit(rawLine, agentName_), rawLine));
@@ -4689,7 +4695,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			startupModelMetadata_ = null;
 			foreach (event; metadata)
 				emitEvent(event);
-			if (!wasReady && pauseReady)
+			if ((!wasReady && pauseReady) || wasSendNowAdvertised != sendNowAdvertised_)
 				process.whenLaunchSettled(&notifyPublishedStateChanged);
 			return;
 		}
