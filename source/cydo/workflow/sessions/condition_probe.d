@@ -583,6 +583,28 @@ unittest
 	assert(got.check.launch_error.length > 0);
 }
 
+@("ConditionProbe reports a shell that cannot be executed behind a started wrapper as a launch error")
+unittest
+{
+	Nullable!ConditionCheck check;
+	auto watchdog = setTimeout({ assert(false, "exec failure watchdog fired"); }, hangTimeout);
+	scope (exit) if (watchdog.isWaiting()) watchdog.cancel();
+
+	// The wrapper runs, then hands sandbox-init a shell that does not exist.
+	new ConditionProbe(
+		["bash", "-c", `args=("$@"); args[$# - 3]=/nonexistent/cydo-probe-sh; exec "${args[@]}"`,
+			"wrapper"],
+		"exit 0", hangTimeout, 1024,
+		(ProbeResult result) { check = result.check; watchdog.cancel(); });
+	socketManager.loop();
+
+	assert(check.get.outcome == ConditionCheckOutcome.error);
+	assert(check.get.exit_code == -1);
+	assert(!check.get.timed_out);
+	assert(check.get.signal.length == 0);
+	assert(check.get.launch_error == "/bin/sh: No such file or directory", check.get.launch_error);
+}
+
 @("A timeout callback before reap preserves an already exited probe's wait status")
 unittest
 {
