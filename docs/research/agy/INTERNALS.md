@@ -153,6 +153,40 @@ the preceding tool result or assistant text. It strips the user-text wrappers
 and represents the completed tool call and result together, without a separate
 live-style tool update.
 
+## Native fork and undo
+
+**Observed** on agy 1.5.31 in tasks 71420 and 71442. The cut is
+`params._meta.jetbrains.air.fork.messageId` on `session/fork`, with a value
+such as `step-1`. The cut keeps the entire user turn containing that step,
+including tools that ran later in the same segment. An omitted or empty
+`messageId` forks the full conversation. An unknown ID returns `-32602`.
+Only assistant text and thought chunks carry message IDs. The observed IDs
+matched in live output, replay, restart and a fork of a fork.
+
+A worker already serving a session refuses `session/fork`. A separate
+worker can cut while the source is loaded, including with a prompt still
+outstanding. In three rounds of the concurrent probe, both cuts worked and
+the source stayed intact. The forked session is durable at the reply and
+needs no `session/close` to persist. A fork that does not receive a new
+prompt can be listed by the worker, but CyDo's native import scanner needs
+the brain transcripts that the first new prompt writes.
+
+Partial assistant text retained the same ID after cancel and SIGKILL and
+could be used as a cut. In three runs with text, a tool call, cancellation and
+a new prompt, cutting at the text retained the failed tool and dropped the
+new prompt. Replay supplies no steer marker. Both text followed by a user
+chunk and a tool followed by a user chunk can represent a steer or another
+turn. Cuts at the preceding assistant ID worked in every shape probed.
+
+A cut that shortens history while keeping an `invoke_subagent` is refused.
+A cut before the first invocation succeeds. Full forks can retain root
+history with subagent tool rows, but subagent descriptors and transcripts
+stay under the original conversation. CyDo gives that original session to
+the pre-undo backup and binds the shortened fork to the source task.
+
+Forks do not inherit the system-prompt overlay. CyDo reapplies it when
+binding the fork with its regular `session/load` launch.
+
 ## Command hooks and probing
 
 **Observed**, the Cloud Code experiment `enable-customization-kind-hooks`

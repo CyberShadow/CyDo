@@ -97,7 +97,9 @@ Antigravity agents.
 | Native tool renderers and tracked-file diffs | ✔ Native renderers for `run_command`, `read_file`, `write_file`, `edit_file` and `search_web`, with tracked-file diffs for `write_file` and `edit_file`. |
 | Permission policy | ✔ `policy` only, no `auto_mode`. |
 | Quota polling | ✔ Default profile only. |
-| Fork, conversation undo and file revert | ✘ |
+| Fork | ✔ From a reply or before a prompt in a stopped or idle task. |
+| Conversation undo | ✔ At a prompt boundary. The original conversation becomes the (pre-undo) task. |
+| File revert | ✘ |
 | Message editing and raw-event editing | ✘ |
 | Manual compaction | ✘ |
 | Backgrounding a blocked CyDo call | ✘ |
@@ -106,7 +108,9 @@ Antigravity agents.
 
 ## Known issues and limitations
 
-- After reloading from Antigravity’s own history, a steered message appears where Antigravity read it, after the tool result.
+- After reloading from Antigravity’s own history, a steered message appears where Antigravity read it. Live steers have no fork or undo actions. A steered message that follows assistant output gains those actions after reload.
+- The first prompt and any prompt after a turn with no assistant text or thought have no fork or undo action. You can cut before the prompt that first launched a native subagent. Its reply and all later rows have no cut. Antigravity's subagent tasks have no fork or undo actions.
+- Antigravity omits image-only prompts from native replay. A cut at such a prompt is available only in the live history.
 - A hard Kill or worker crash can lose a steer that Antigravity accepted but had yet to consume. A message still queued in CyDo returns to the composer when the worker stops.
 
 ### Blocking CyDo tools time out after 3 minutes
@@ -168,7 +172,8 @@ support for a per-server timeout would allow a clean driver fix.
    `flake.nix` says. Also verify the ACP MCP behavior: whether the 3 minute
    timeout still applies, whether `session/new` accepts a per-server timeout,
    and whether `cydo` tools still arrive through `call_mcp_tool`.
-4. Run `unittests` and every `e2e-*-agy-*` check.
+4. Run `unittests` and every `e2e-*-agy-*` check, including the native fork
+   and undo cases in `agy-fork-undo`. The cut uses undocumented vendor metadata.
 
    ```bash
    system="$(nix eval --impure --raw --expr builtins.currentSystem)"
