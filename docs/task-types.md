@@ -80,6 +80,10 @@ Null inherits, so cancel a default with an explicit value such as
 `daily: ""`. Shipped types set few of these fields, but where they do, a
 default does not change them: `verify` keeps `memory: true`.
 
+For whether a setting belongs in `config.yaml` or `task-types.yaml`, see
+"Which file a setting belongs in" in the
+[commented config template](../source/cydo/cli/init_templates/config.yaml).
+
 ### Automatic reload
 
 CyDo watches the user `config.yaml`, `task-types.yaml`, and `packs/`.

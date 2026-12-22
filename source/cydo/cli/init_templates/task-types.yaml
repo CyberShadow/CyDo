@@ -20,9 +20,10 @@
 
 ## How the layers merge
 ##
-## Mappings merge recursively. Later values replace earlier scalars, lists,
-## and nulls. An existing mapping survives a non-mapping overlay or an empty
-## mapping. So this file only needs the entries you add or change.
+## Mappings merge recursively. Later scalars and lists replace earlier ones. A
+## null value or an empty mapping keeps the inherited value. Giving a
+## non-mapping where another layer has a mapping is an error. So this file only
+## needs the entries you add or change.
 
 ## Reloading
 ##

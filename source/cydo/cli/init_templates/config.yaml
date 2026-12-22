@@ -9,6 +9,31 @@
 ## are configured separately in task-types.yaml, which can have a project
 ## overlay.)
 
+## Which file a setting belongs in
+##
+## This file holds what a session may touch or use on this machine: sandbox,
+## permissions, limits and agent accounts. Settings that exist at several
+## levels resolve global, then agent, then workspace. The most specific
+## value wins.
+##
+## task-types.yaml holds what a role does: its model class, outputs, prompts,
+## WaitUntil access and disk cleanup checks. Some of these, such as disk
+## cleanup checks, can be set for all types at once under task_type_defaults
+## there. A value on a type wins over that default. Both merge across the
+## shipped, user and project files.
+##
+## A task's own override in the task panel, where one is offered, comes last.
+## Overrides that loosen the sandbox need allow_privileged_task_overrides.
+##
+## These settings involve both files:
+##   unsandboxed_command_execution: a value here wins over the task type's,
+##     so a repository's task types cannot loosen your policy.
+##   allowed_agents: an agent must be allowed by the workspace and the type.
+##   wait_until sets polling limits here. allow_wait_until on a type decides
+##     who gets the tool.
+##   allowed_entry_points: the workspace's list and the entry point's own
+##     workspaces list must both allow an entry point.
+
 ## Reloading
 ##
 ## Changes take effect live if ~/.config/cydo existed at server startup.
@@ -1213,7 +1238,7 @@ workspaces: {}
 ## log_level
 ## Purpose: Sets backend logging verbosity.
 ## Type: String.
-## Default: info. An invalid value logs a warning and falls back to info.
+## Default: info. CyDo rejects an invalid value.
 ## Accepted values: trace, info, warning, error.
 # log_level: info
 

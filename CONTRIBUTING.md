@@ -159,6 +159,15 @@ documentation. Do not add feature or operational detail to it.
   `packaging/cydo.service`. Other documents point to it.
 - Put technical or contributor-facing detail in `docs/` or this file.
 
+### Adding a setting
+
+1. **Choose the file** by the rule under "Which file a setting belongs in" in `source/cydo/cli/init_templates/config.yaml`. Machine access and resource use go in `config.yaml`. Role behaviour goes in `task-types.yaml`.
+2. **Choose the levels.** Start with the fewest that make sense. Accept a new task-type field in `task_type_defaults`, unless a default would do nothing or mislead. The build fails until the field is in `TaskTypeDefaults` or on the exclusion list with a reason.
+3. **Keep one feature in one block.** Group related fields, and split them across the two files only when step 1 requires it.
+4. **Do not trust the repository.** A project file must not loosen anything the operator set in `config.yaml`.
+5. **Make layers work.** Distinguish an unset value from an explicit false or empty one where the resolver needs to, and make every default cancellable with an explicit value. Do not set a field accepted by `task_type_defaults` on a shipped type without a reason, because it hides users' defaults.
+6. **Document and check it.** Add the template entry and the complete-example key. Call `assertKeys` in `source/cydo/cli/initialize.d` for each new nested struct.
+
 ## Changelog
 
 Add one `changelog.d/YYYYMMDD-HHMM-<slug>.<category>.md` fragment in UTC
