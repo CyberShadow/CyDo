@@ -229,6 +229,7 @@ export function draftBannerMetadata(task: TaskState) {
   return {
     ...taskBarInputs(task),
     error: task.error,
+    draftReturnReason: task.draftReturnReason,
     sendRefusal: refusal(task, "send"),
     settingsRefusal: refusal(task, "overrides") ?? refusal(task, "configure"),
     status: task.status,

@@ -214,6 +214,10 @@ export function taskStateFromCatalogRow(
     agentName: entry.agent_name || undefined,
     entryPoint: entry.entry_point || undefined,
     error: entry.error || undefined,
+    draftReturnReason:
+      (entry.error && entry.error !== base.error) || (alive && !base.alive)
+        ? undefined
+        : base.draftReturnReason,
     agentBound: entry.agent_bound ?? false,
     imageInputUnavailable: entry.image_input_unavailable,
     paused: entry.paused ?? false,
@@ -472,6 +476,12 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         ...task,
         serverDraft: msg.text || undefined,
         draftRev: msg.rev,
+        draftReturnReason:
+          msg.op === "return"
+            ? msg.reason
+            : msg.op === "seal"
+              ? undefined
+              : task.draftReturnReason,
         outbox: msg.outbox ?? task.outbox,
         serverDraftImages: msg.draft_images ?? task.serverDraftImages,
       };

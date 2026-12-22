@@ -129,6 +129,57 @@ const entry: TaskSnapshotFixture = taskListEntry({
   outbox: [],
 });
 
+it.each([
+  [
+    "a seal",
+    (task: TaskState) =>
+      applyTaskControl(task, {
+        type: "draft_updated",
+        tid,
+        rev: 2,
+        op: "seal",
+        text: "",
+      }),
+  ],
+  [
+    "a new session",
+    (task: TaskState) =>
+      taskStateFromCatalogRow(
+        taskUpdateFixture(taskListEntry({ tid, alive: true })).task,
+        task,
+        undefined,
+        0,
+      ),
+  ],
+  [
+    "a startup error",
+    (task: TaskState) =>
+      taskStateFromCatalogRow(
+        taskUpdateFixture(
+          taskListEntry({ tid, error: "Agent could not start" }),
+        ).task,
+        task,
+        undefined,
+        0,
+      ),
+  ],
+] as const)("clears the draft return notice on %s", (_event, update) => {
+  const returned = applyTaskControl(makeTaskState(tid), {
+    type: "draft_updated",
+    tid,
+    rev: 1,
+    op: "return",
+    text: "Returned prompt",
+    reason: "The agent stopped",
+  });
+  expect(draftBannerMetadata(returned).draftReturnReason).toBe(
+    "The agent stopped",
+  );
+  expect(
+    draftBannerMetadata(update(returned)).draftReturnReason,
+  ).toBeUndefined();
+});
+
 const userEvent: ItemStartedEvent = {
   type: "item/started",
   item_type: "user_message",

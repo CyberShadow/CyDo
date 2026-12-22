@@ -2066,6 +2066,7 @@ interface DraftSessionViewProps {
   serverDraftImages?: DraftImageList;
   createdByTid?: number;
   taskError?: string;
+  draftReturnReason?: string;
   bar?: TaskBarInputs;
   onSetArchived?: () => void;
   sendRefusal?: string;
@@ -2098,6 +2099,7 @@ export function DraftSessionView({
   serverDraftImages,
   createdByTid,
   taskError,
+  draftReturnReason,
   bar,
   onSetArchived,
   sendRefusal,
@@ -2392,6 +2394,7 @@ export function DraftSessionView({
     ],
   );
 
+  const draftNotice = draftReturnReason || taskError;
   return (
     <>
       <SystemBanner
@@ -2428,14 +2431,16 @@ export function DraftSessionView({
             <LogoBanner />
           </div>
           {notices && <NoticeBar notices={notices} />}
-          {taskError && (
+          {draftNotice && (
             <NoticeBar
               role="alert"
               notices={{
-                startup: {
+                draft: {
                   level: "alert",
-                  description: "Agent startup failed",
-                  impact: taskError,
+                  description: draftReturnReason
+                    ? "Message returned to the composer"
+                    : "Agent startup failed",
+                  impact: draftNotice,
                 },
               }}
             />

@@ -561,6 +561,7 @@ export interface TaskState {
   // Last server draft observation. Controlled editor text lives in the reducer.
   serverDraft?: string;
   draftRev: number;
+  draftReturnReason?: string;
   outbox: OutboxEntry[];
   pendingSeals: readonly PendingSeal[];
   composerSendBlocked?: boolean;

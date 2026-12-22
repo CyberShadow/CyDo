@@ -727,6 +727,7 @@ function replayComposerFields(live: TaskState) {
     actionRefusals: live.actionRefusals,
     inputState: live.inputState,
     draftRev: live.draftRev,
+    draftReturnReason: live.draftReturnReason,
     outbox: live.outbox,
     pendingSeals: live.pendingSeals,
     publishedReplay: {
@@ -837,6 +838,7 @@ function useTaskPublication() {
           published.actionRefusals !== draft.actionRefusals ||
           published.inputState !== draft.inputState ||
           published.draftRev !== draft.draftRev ||
+          published.draftReturnReason !== draft.draftReturnReason ||
           published.outbox !== draft.outbox ||
           published.pendingSeals !== draft.pendingSeals ||
           (published.publishedReplay
@@ -2004,6 +2006,7 @@ export function useTaskManager(
           if (
             task.pendingSeals !== pending ||
             task.composerSendBlocked !== blocked ||
+            (event.type === "press" && task.draftReturnReason !== undefined) ||
             task.title !== title ||
             !!task.ordinaryDraftPresent !== ordinaryDraftPresent
           )
@@ -2012,6 +2015,8 @@ export function useTaskManager(
               pendingSeals: pending,
               composerSendBlocked: blocked,
               ordinaryDraftPresent,
+              draftReturnReason:
+                event.type === "press" ? undefined : task.draftReturnReason,
               title,
             });
           if (model.local !== previous.local)
@@ -2507,12 +2512,6 @@ export function useTaskManager(
           task.uuid,
           msg.op === "return" || msg.op === "recall",
         );
-      if (
-        msg.op === "return" &&
-        msg.reason &&
-        getActiveTaskId() === String(msg.tid)
-      )
-        addToastRef.current("error", msg.reason);
     },
     [
       commitTask,
@@ -2889,14 +2888,12 @@ export function useTaskManager(
               break;
             }
             case "recall":
-              if (msg.error !== undefined)
+              if (msg.error !== undefined && msg.error !== "already_returned")
                 addToastRef.current(
                   "info",
                   msg.error === "already_sent"
                     ? "The message was already sent."
-                    : msg.error === "already_returned"
-                      ? "The message was already returned to the composer."
-                      : msg.error,
+                    : msg.error,
                 );
               publishComposerReadiness(owner.tid);
               break;

@@ -349,6 +349,7 @@ function ManagerProbe() {
         imageStore,
         draftImageUploads,
         taskDriver: draftTask?.driver,
+        draftReturnReason: draftTask?.draftReturnReason,
         savedTypeAllowedAgents:
           draftTask && manager.taskTypeInfo(draftTask)?.allowed_agents,
         serverDraftImages: draftTask?.serverDraftImages,
@@ -2954,6 +2955,56 @@ describe("submission acknowledgement routing", () => {
     },
   );
 
+  it("settles late Recall without a toast after startup returns the item", async () => {
+    const tid = 42;
+    const { connection, task } = await seedOrdinaryTask(tid, "saved");
+    const queued = {
+      id: "starting-item",
+      text: "returned",
+      images: [],
+      state: "queued" as const,
+    };
+    await act(() => {
+      connection.onControlMessage?.(
+        taskUpdateFixture({
+          ...activeSnapshot(tid),
+          draft: "saved",
+          input_state: "starting",
+          outbox: [queued],
+        }),
+      );
+      manager!.recallOutboxItem(tid, queued.id);
+    });
+    const recall = connection.recallOutboxItem.mock.lastCall![0];
+    expect(manager!.send(task.uuid, "saved", [])).toBe(false);
+
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "draft_updated",
+        tid,
+        rev: task.draftRev + 1,
+        op: "return",
+        text: "returned\n\nsaved",
+        prefix: "returned",
+        outbox: [],
+      });
+    });
+    expect(manager!.getByTid(tid)?.outbox).toEqual([]);
+
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid,
+        correlation_id: recall.correlation_id,
+        error: "already_returned",
+      });
+    });
+    expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(
+      "returned\n\nsaved",
+    );
+    expect(testState.addToast).not.toHaveBeenCalled();
+  });
+
   it("writes one ordinary seal only after the task is unpaused", async () => {
     const tid = 42;
     const prompt = "send after unpause";
@@ -3301,7 +3352,7 @@ describe("submission acknowledgement routing", () => {
     });
   });
 
-  it("restores a failed welcome start from the server return", async () => {
+  it("restores a stopped welcome draft with a notice and no toast", async () => {
     showDraftComposer = true;
     await prepareSubmittingDraft();
     await act(() => {
@@ -3363,7 +3414,7 @@ describe("submission acknowledgement routing", () => {
         op: "return",
         text,
         prefix: text,
-        reason: "Agent could not start",
+        reason: "The task was stopped before the message was sent",
         outbox: [],
       });
     });
@@ -3372,10 +3423,12 @@ describe("submission acknowledgement routing", () => {
       value: text,
       disabled: false,
     });
-    expect(testState.addToast).toHaveBeenCalledWith(
-      "error",
-      "Agent could not start",
+    const alerts = root.querySelectorAll('[role="alert"]');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]?.textContent).toBe(
+      "Message returned to the composer The task was stopped before the message was sent",
     );
+    expect(testState.addToast).not.toHaveBeenCalled();
     expect(sealRequests(connection)).toHaveLength(1);
   });
 
