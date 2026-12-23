@@ -348,7 +348,7 @@ describe("MessageList task status", () => {
         command: "test -e ready",
         interval_seconds: 300,
         started_at: 1,
-        checking: false,
+        blocking: false,
         check_count: 0,
         consecutive_errors: 0,
       },

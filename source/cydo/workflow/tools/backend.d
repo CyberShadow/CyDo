@@ -1107,13 +1107,14 @@ public:
 	}
 
 	Promise!McpResult handleWaitUntil(string callerTid, string description, string command,
-		int interval, int timeout, ToolCallCancellation cancellation)
+		int interval, int timeout, bool blocking, ToolCallCancellation cancellation)
 	{
-		return handleWaitUntil(callerTid, description, command, interval, timeout, cancellation, currentPlatform);
+		return handleWaitUntil(callerTid, description, command, interval, timeout, blocking,
+			cancellation, currentPlatform);
 	}
 
 	package(cydo) Promise!McpResult handleWaitUntil(string callerTid, string description, string command,
-		int interval, int timeout, ToolCallCancellation cancellation, Platform platform)
+		int interval, int timeout, bool blocking, ToolCallCancellation cancellation, Platform platform)
 	{
 		import std.algorithm : canFind;
 		import std.conv : to;
@@ -1143,7 +1144,7 @@ public:
 			return resolve(McpResult(refusal, true));
 
 		auto waits = host_.conditionWaits();
-		auto spec = waits.clampSpec(description, command, interval, timeout, false);
+		auto spec = waits.clampSpec(description, command, interval, timeout, blocking);
 		const submissions = task.acceptedSubmissionCount;
 		const incarnation = task.sessionIncarnation;
 		auto preflight = waits.preflight(tid, spec, cancellation);
@@ -1167,9 +1168,17 @@ public:
 				return McpResult("WaitUntil check failed (" ~ conditionCheckExit(check)
 					~ "). Fix the command and call WaitUntil again.\n" ~ check.output, true);
 			case ConditionCheckOutcome.unmet:
-				auto message = format("Waiting until: %s. CyDo checks every %s seconds",
-					description, spec.intervalSeconds);
 				const raisedInterval = interval > 0 && interval < spec.intervalSeconds;
+				auto message = format("Waiting until: %s. ", description);
+				if (!spec.blocking)
+					message ~= format("CyDo checks every %s seconds", spec.intervalSeconds);
+				else
+				{
+					message ~= "CyDo keeps the command running";
+					if (raisedInterval)
+						message ~= format(" and restarts it after %s seconds if it exits 1 or fails",
+							spec.intervalSeconds);
+				}
 				if (raisedInterval)
 					message ~= format(" (raised from %s seconds; the minimum is %s seconds)", interval, spec.intervalSeconds);
 				if (!spec.timeoutSeconds.isNull)
@@ -15760,7 +15769,7 @@ unittest
 	waiter.allow_wait_until = typeof(waiter.allow_wait_until)(true, true);
 	b.host_.taskTypesForProject = path => [waiter];
 	auto wait = awaitCreateTaskResult(b.handleWaitUntil("1", "marker", "exit 1",
-		0, 0, new ToolCallCancellation));
+		0, 0, false, new ToolCallCancellation));
 	assert(wait.isError && wait.text.canFind("Use mcp__cydo__Answer(...) first"));
 	assert(wait.text.canFind(format("qid=%s", qid)));
 	assert(f.tasks[1].pendingContinuation is null);
@@ -15798,7 +15807,7 @@ unittest
 	waiter.allow_wait_until = typeof(waiter.allow_wait_until)(true, true);
 	b.host_.taskTypesForProject = path => [waiter];
 	auto wait = awaitCreateTaskResult(b.handleWaitUntil("1", "marker", "exit 1",
-		0, 0, new ToolCallCancellation));
+		0, 0, false, new ToolCallCancellation));
 	assert(wait.isError && wait.text.canFind("- subtask, tid=2") && wait.text.canFind("- subtask, tid=3"));
 	assert(wait.text.canFind(format("- unanswered question, qid=%s", qid)));
 	assert(f.tasks[1].pendingContinuation is null);
@@ -15832,7 +15841,7 @@ unittest
 	assert(b.describeWait(1) == CarrierWait(null, null, 1));
 
 	auto wait = awaitCreateTaskResult(b.handleWaitUntil("1", "marker", "exit 1",
-		0, 0, new ToolCallCancellation));
+		0, 0, false, new ToolCallCancellation));
 	assert(wait.isError && wait.text.canFind("workflow results or mailbox messages"), wait.text);
 	assert(f.tasks[1].pendingContinuation is null);
 
@@ -15856,7 +15865,7 @@ unittest
 	waiter.allow_wait_until = typeof(waiter.allow_wait_until)(true, true);
 	b.host_.taskTypesForProject = path => [waiter];
 	auto wait = awaitCreateTaskResult(b.handleWaitUntil("1", "marker", "exit 1",
-		0, 0, new ToolCallCancellation));
+		0, 0, false, new ToolCallCancellation));
 	assert(wait.isError && wait.text.canFind("workflow results"));
 	assert(f.tasks[1].pendingContinuation is null);
 
@@ -18502,7 +18511,7 @@ unittest
 	McpResult probe(string description, string command, int interval = 0)
 	{
 		Nullable!McpResult result;
-		backend.handleWaitUntil("1", description, command, interval, 0, new ToolCallCancellation)
+		backend.handleWaitUntil("1", description, command, interval, 0, false, new ToolCallCancellation)
 			.then((McpResult response) { result = response; }).ignoreResult();
 		socketManager.loop();
 		return result.get;
@@ -18523,7 +18532,7 @@ unittest
 	assert(task.pendingContinuation is null);
 
 	Nullable!McpResult overtaken;
-	backend.handleWaitUntil("1", "marker", "exit 1", 0, 0, new ToolCallCancellation)
+	backend.handleWaitUntil("1", "marker", "exit 1", 0, 0, false, new ToolCallCancellation)
 		.then((McpResult result) { overtaken = result; }).ignoreResult();
 	assert(overtaken.isNull);
 	task.acceptSubmission(task.claimTurn(TurnPurpose.mainWork));
@@ -18544,7 +18553,7 @@ unittest
 		assert(cancelledAfterProbe.isNull && task.pendingContinuation is null);
 		cancellation.cancel();
 	};
-	backend.handleWaitUntil("1", "marker", "exit 1", 0, 0, cancellation)
+	backend.handleWaitUntil("1", "marker", "exit 1", 0, 0, false, cancellation)
 		.then((McpResult result) { cancelledAfterProbe = result; }).ignoreResult();
 	socketManager.loop();
 	assert(cancellation.cancelled && cancelledAfterProbe.get.isError);
@@ -18622,7 +18631,7 @@ unittest
 		if (!exists(ready))
 			return;
 		readiness.cancel();
-		backend.handleWaitUntil("1", "second check", "exit 3", 0, 0, new ToolCallCancellation)
+		backend.handleWaitUntil("1", "second check", "exit 3", 0, 0, false, new ToolCallCancellation)
 			.then((McpResult response) {
 				second = response;
 				firstPendingAtRefusal = first.isNull;
@@ -18633,7 +18642,7 @@ unittest
 
 	auto command = "touch " ~ quote(ready) ~ " && while [ ! -e " ~ quote(release)
 		~ " ]; do sleep 0.01; done && printf 'first check completed'";
-	backend.handleWaitUntil("1", "first check", command, 0, 0, cancellation)
+	backend.handleWaitUntil("1", "first check", command, 0, 0, false, cancellation)
 		.then((McpResult response) {
 			first = response;
 			if (readiness.isWaiting())
@@ -18654,10 +18663,10 @@ unittest
 
 	auto stop = new ToolCallCancellation;
 	Nullable!McpResult stopped, retry;
-	backend.handleWaitUntil("1", "cancelled probe", "sleep 1000", 0, 0, stop)
+	backend.handleWaitUntil("1", "cancelled probe", "sleep 1000", 0, 0, false, stop)
 		.then((McpResult response) { stopped = response; }).ignoreResult();
 	stop.cancel();
-	backend.handleWaitUntil("1", "replacement probe", "printf retry", 0, 0, new ToolCallCancellation)
+	backend.handleWaitUntil("1", "replacement probe", "printf retry", 0, 0, false, new ToolCallCancellation)
 		.then((McpResult response) { retry = response; }).ignoreResult();
 	socketManager.loop();
 	assert(launches == 3 && stopped.get.isError && !retry.get.isError);

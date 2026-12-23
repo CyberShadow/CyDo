@@ -1622,9 +1622,12 @@ struct ConditionWaitView
 	long started_at;
 	@JSONOptional Nullable!long deadline_at;
 	@JSONOptional Nullable!long last_check_at;
-	@WireSemantics(`When the next scheduled check starts; null while paused, checking, or waking.`)
+	@WireSemantics(`When the next scheduled check starts; null while paused, checking, or waking. A blocking command starts at once, and after a check after interval_seconds.`)
 	@JSONOptional Nullable!long next_check_at;
-	bool checking;
+	@WireSemantics(`The command waits by itself. It has no per-check timeout and Check now restarts it.`)
+	bool blocking;
+	@WireSemantics(`When the running check or blocking command started; null when none runs.`)
+	@JSONOptional Nullable!long checking_since;
 	long check_count;
 	long consecutive_errors;
 	@JSONOptional Nullable!ConditionCheck last_check;
@@ -1848,9 +1851,9 @@ enum WsRequestType : string
 	unsubscribe_history = "unsubscribe_history",
 	@WireSemantics("A resume request with correlation_id receives one task_write_result. Success follows startup readiness of the joined or newly launched session and the task_updated or row-only task_catalog_updated frame publishing the started state when it changes. A requested End, Kill or Undo that cancelled startup returns no error and the task snapshot shows the resulting state. Other refusals and startup failures return an error unless a task diagnostic or catalog error records the failed launch.")
 	resume = "resume",
-	@WireSemantics("Runs the sleeping task's WaitUntil check now. Refused with error when the task is not sleeping, is paused, is already waking, or a check is already running. Exit 0 wakes the task.")
+	@WireSemantics("Runs the sleeping task's WaitUntil check now. Refused with error when the task is not sleeping, is paused, is already waking, or a check of a non-blocking wait is already running. A running blocking command is killed and started again. Exit 0 wakes the task.")
 	check_condition_wait = "check_condition_wait",
-	@WireSemantics("Pauses the task and holds live agent output and the transport ending and exit callbacks. Cancels scheduled and running WaitUntil checks. Reaping a paused worker can still publish an informational cydo/task_diagnostic immediately.")
+	@WireSemantics("Pauses the task and holds live agent output and the transport ending and exit callbacks. Cancels scheduled and running WaitUntil checks and blocking commands. Reaping a paused worker can still publish an informational cydo/task_diagnostic immediately.")
 	pause = "pause",
 	@WireSemantics("Clears pause, reschedules sleeping WaitUntil checks, resumes interrupted recovery when applicable, and releases held output before the held ending and exit callbacks.")
 	@WireSemantics("For pause and unpause, an unchanged state is silent and a refusal sends error. A state change publishes task_updated or row-only task_catalog_updated for the task and its virtual resources and schedules history_operations updates for their active subscribers.")
@@ -2246,7 +2249,7 @@ enum TaskStatus : string
 	active = "active",
 	alive = "alive",
 	waiting = "waiting",
-	@WireSemantics("CyDo is polling the task's WaitUntil condition. A provisional wake reports alive: true while the status stays sleeping. Agent confirmation, an undeliverable condition wake, End or Kill leaves this status.")
+	@WireSemantics("CyDo is polling the task's WaitUntil condition or running its blocking command. A provisional wake reports alive: true while the status stays sleeping. Agent confirmation, an undeliverable condition wake, End or Kill leaves this status.")
 	sleeping = "sleeping",
 	completed = "completed",
 	failed = "failed",

@@ -138,6 +138,14 @@ def run(args):
                     if (task["tid"] == tid and task.get("alive", False) and not task.get("isProcessing", False)
                             and task.get("action_refusals", {}).get("pause") is None):
                         return task | frame["details"]
+        if args.command == "end":
+            ws.send(json.dumps({"type": "close_stdin", "tid": tid}))
+            deadline = time.monotonic() + HANG_TIMEOUT
+            while True:
+                frame = receive(ws, deadline, allow_exit=True)
+                if (frame.get("type") in TASK_UPDATES and frame["task"]["tid"] == tid
+                        and frame["task"]["status"] == "completed"):
+                    return frame["task"]
         if args.command in ("pause", "unpause", "kill") and not getattr(args, "wait_turn", False):
             request = {"type": args.command, "tid": tid}
             if args.command == "kill":
@@ -255,7 +263,7 @@ kill.add_argument("tid", type=int)
 kill.add_argument("text")
 history = commands.add_parser("history")
 history.add_argument("tid", type=int)
-for mode in ("pause", "unpause", "kill", "resume", "snapshot", "submit", "expect-paused-rejection"):
+for mode in ("pause", "unpause", "kill", "end", "resume", "snapshot", "submit", "expect-paused-rejection"):
     command = commands.add_parser(mode)
     command.add_argument("tid", type=int)
     if mode in ("submit", "expect-paused-rejection"):

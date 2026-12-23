@@ -2023,6 +2023,7 @@ const shellView =
       variant === undefined ? undefined : fields.take("timeout", number);
     const interval =
       variant === "wait" ? fields.take("interval", number) : undefined;
+    const blocking = variant === "wait" && fields.take("blocking", boolean);
     const background =
       (variant === "bash" || variant === "opencode") &&
       fields.take(
@@ -2042,9 +2043,10 @@ const shellView =
           {background && subtitleTag("background")}
           {variant === "wait"
             ? subtitleTags(
+                blocking && "blocking",
                 interval === undefined || interval === 0
                   ? "default interval"
-                  : `every ${formatDuration(interval)}`,
+                  : `${blocking ? "retry " : ""}every ${formatDuration(interval)}`,
                 timeout !== undefined &&
                   timeout !== 0 &&
                   `timeout ${formatDuration(timeout)}`,
@@ -4086,11 +4088,15 @@ export function ConditionWaitSection({
     next_check_at,
     last_check_at,
     deadline_at,
-    checking,
+    blocking,
+    checking_since,
     check_count,
     consecutive_errors,
     last_check,
   } = wait;
+  const running = checking_since != null;
+  const checking = running && !blocking;
+  const watching = running && blocking;
   const reason = paused
     ? "Paused"
     : waking
@@ -4099,8 +4105,14 @@ export function ConditionWaitSection({
         ? "Checking…"
         : undefined;
   const disabled = !!reason || !!disconnected;
+  const status = reason ?? (watching ? "Watching" : undefined);
   const checkTitle =
-    reason ?? (disconnected ? "Disconnected" : "Run the condition check now");
+    reason ??
+    (disconnected
+      ? "Disconnected"
+      : watching
+        ? "Restart the command"
+        : "Run the condition check now");
   const icon = paused ? (
     <span
       class="action-icon"
@@ -4110,10 +4122,12 @@ export function ConditionWaitSection({
   ) : checking || waking ? (
     <ToolSpinner title={checking ? "Checking…" : "Waking…"} answered={false} />
   ) : (
-    <ClockIcon title="Waiting for next check" />
+    <ClockIcon title={watching ? "Watching" : "Waiting for next check"} />
   );
+  // Only the deadline times out a blocking command, and that run is not counted.
+  const stoppedByDeadline = blocking && !!last_check?.timed_out;
   const lastErrorDetail =
-    consecutive_errors > 0 && last_check
+    !stoppedByDeadline && consecutive_errors > 0 && last_check
       ? last_check.launch_error ||
         (last_check.timed_out
           ? "timed out"
@@ -4132,10 +4146,12 @@ export function ConditionWaitSection({
       subtitle={
         <Fragment>
           {subtitleText(description)}
-          {subtitleTag(`every ${formatDuration(interval_seconds)}`)}
-          {reason && (
+          {subtitleTag(
+            `${blocking ? "retry " : ""}every ${formatDuration(interval_seconds)}`,
+          )}
+          {status && (
             <span class="tool-subtitle-tag" role="status">
-              {reason}
+              {status}
             </span>
           )}
         </Fragment>
@@ -4157,6 +4173,15 @@ export function ConditionWaitSection({
       }
     >
       <div class="tool-input-formatted">
+        {watching && (
+          <div class="tool-input-field">
+            <span class="field-label">watching since:</span>
+            <span class="field-value">
+              {" "}
+              <Timestamp ms={checking_since} />
+            </span>
+          </div>
+        )}
         {next_check_at != null && (
           <div class="tool-input-field">
             <span class="field-label">next check:</span>
@@ -4171,8 +4196,10 @@ export function ConditionWaitSection({
             <span class="field-label">last check:</span>
             <span class="field-value">
               {" "}
-              <Timestamp ms={last_check_at} /> — #{check_count},{" "}
-              {last_check.outcome === "unmet" ? "not met" : last_check.outcome}
+              <Timestamp ms={last_check_at} /> —{" "}
+              {stoppedByDeadline
+                ? "timed out"
+                : `#${check_count}, ${last_check.outcome === "unmet" ? "not met" : last_check.outcome}`}
             </span>
           </div>
         )}

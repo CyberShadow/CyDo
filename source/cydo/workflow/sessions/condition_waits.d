@@ -533,6 +533,7 @@ final class ConditionWaits
 		auto output = state.lastCheck.isNull ? "" : state.lastCheck.get.output;
 		return host.renderWakeMessage(tid, [
 			"reason": reason,
+			"blocking": state.spec.blocking ? "yes" : "",
 			"description": state.spec.description,
 			"command": state.spec.command,
 			"command_block": conditionCodeBlock(state.spec.command),

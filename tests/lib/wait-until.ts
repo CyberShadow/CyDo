@@ -16,11 +16,12 @@ wait_until:
 `,
 };
 
-export function waitPrompt(command: string, interval = 1) {
+export function waitPrompt(command: string, interval = 1, blocking = false) {
   return `call waituntil ${JSON.stringify({
     description: "Test marker is ready",
     command,
     interval,
+    ...(blocking ? { blocking } : {}),
   })}`;
 }
 

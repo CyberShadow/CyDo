@@ -1351,7 +1351,9 @@ workspaces: {}
 ## default_interval: Positive duration in whole seconds, at least min_interval.
 ##   Used when WaitUntil omits interval. Default: 5 minutes.
 ## check_timeout: Positive duration in whole seconds. Wall-clock timeout for
-##   each condition check. Default: 1 minute.
+##   each condition check. It does not apply to blocking commands, which wait by
+##   themselves; min_interval and default_interval set the delay before such a
+##   command is restarted. Default: 1 minute.
 ## max_output_bytes: Positive integer number of bytes kept from the end of
 ##   combined stdout and stderr of each check. Default: 16384 (16 KiB).
 # wait_until:

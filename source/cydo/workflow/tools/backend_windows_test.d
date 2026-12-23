@@ -29,7 +29,7 @@ unittest
 		},
 	));
 	Nullable!McpResult result;
-	backend.handleWaitUntil("1", "check readiness", "exit 0", 0, 0,
+	backend.handleWaitUntil("1", "check readiness", "exit 0", 0, 0, false,
 		new ToolCallCancellation, Platform.windows)
 		.then((McpResult response) { result = response; }).ignoreResult();
 	drainNextTicks();

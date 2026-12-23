@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { HarnessClient } from "../../web/src/headless/client";
@@ -673,5 +673,81 @@ harnessTest(
       third.condition_wait!.check_count + 1,
     );
     assert.ok(next.consecutive_errors >= 4);
+  },
+);
+
+harnessTest(
+  "A blocking command wakes the task",
+  waitUntilOptions,
+  async ({ client, agentType, backend }) => {
+    const marker = join(backend.wsDir, "blocking-ready");
+    // With a one-hour interval, only the running command can notice the marker.
+    const tid = await client.createTask(
+      agentType,
+      waitPrompt(
+        `until test -e '${marker}'; do sleep 0.1; done; echo wait-marker-ready`,
+        3_600,
+        true,
+      ),
+    );
+    await client.waitFor("blocking command is running", () => {
+      const wait = taskSnapshots(client, tid).at(-1)?.condition_wait;
+      return wait?.blocking && wait.checking_since ? wait : undefined;
+    });
+    writeFileSync(marker, "");
+    await assertWake(client, tid, met);
+  },
+);
+
+harnessTest(
+  "A blocking command starts again after a crash",
+  waitUntilOptions,
+  async ({ client, agentType, backend }) => {
+    const marker = join(backend.wsDir, "blocking-crash-ready");
+    const starts = join(backend.wsDir, "blocking-crash-starts");
+    const startCount = () =>
+      existsSync(starts)
+        ? readFileSync(starts, "utf8").split("\n").length - 1
+        : 0;
+    const tid = await client.createTask(
+      agentType,
+      // The grace-period run arms the wait and the next run fails, so that
+      // there are counts to keep. The short interval also bounds the startup
+      // jitter after the restart.
+      waitPrompt(
+        `echo start >> '${starts}'; case $(wc -l < '${starts}') in 1) exit 1;; 2) exit 2;; esac; ` +
+          `until test -e '${marker}'; do sleep 0.1; done`,
+        1,
+        true,
+      ),
+    );
+    await client.waitFor("command starts after the failed run", () =>
+      startCount() >= 3 ? true : undefined,
+    );
+    const before = await client.waitFor("command is running", () => {
+      const wait = taskSnapshots(client, tid).at(-1)?.condition_wait;
+      return wait?.checking_since ? wait : undefined;
+    });
+    assert.equal(before.check_count, 1);
+    assert.equal(before.consecutive_errors, 1);
+    const startsBefore = startCount();
+    client.disconnect();
+    await backend.crash();
+    await backend.restart();
+    await client.reconnect();
+    client.subscribeHistory(tid);
+    await client.waitForHistory();
+
+    const restored = await client.waitFor(
+      "command starts again",
+      () =>
+        startCount() > startsBefore
+          ? client.tasks.get(tid)?.conditionWait
+          : undefined,
+    );
+    assert.equal(restored.check_count, before.check_count);
+    assert.equal(restored.consecutive_errors, before.consecutive_errors);
+    writeFileSync(marker, "");
+    await assertWake(client, tid, met);
   },
 );

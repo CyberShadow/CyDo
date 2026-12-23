@@ -13,7 +13,7 @@ const wait: ConditionWaitView = {
   deadline_at: startedAt + 120_000,
   last_check_at: startedAt + 30_000,
   next_check_at: startedAt + 60_000,
-  checking: false,
+  blocking: false,
   check_count: 1,
   consecutive_errors: 1,
   last_check: {
@@ -30,11 +30,19 @@ describe("ConditionWaitSection", () => {
     checking = false,
     waking = false,
     disconnected = false,
+    blocking = false,
+    watching = false,
   } = {}) {
     const root = document.createElement("div");
     root.innerHTML = renderToString(
       <ConditionWaitSection
-        wait={{ ...wait, checking }}
+        wait={{
+          ...wait,
+          blocking: blocking || watching,
+          ...(checking || watching
+            ? { checking_since: startedAt + 45_000, next_check_at: undefined }
+            : {}),
+        }}
         paused={paused}
         waking={waking}
         disconnected={disconnected}
@@ -74,6 +82,84 @@ describe("ConditionWaitSection", () => {
       wait.last_check?.output,
     );
   });
+
+  it("shows a running blocking command as watching and still restartable", () => {
+    const panel = renderPanel({ watching: true });
+    const header = panel.querySelector(".task-waiting-header")!;
+    expect(
+      [...header.querySelectorAll(".tool-subtitle-tag")].map(
+        (tag) => tag.textContent,
+      ),
+    ).toEqual(["retry every 30s", "Watching"]);
+    expect(
+      header.querySelector(".tool-icon .action-icon")?.getAttribute("title"),
+    ).toBe("Watching");
+    const body = panel.querySelector(".tool-input-formatted")!;
+    expect(body.textContent).toContain("watching since:");
+    expect(body.textContent).not.toContain("next check:");
+    const button = header.querySelector("button")!;
+    expect(button.disabled).toBe(false);
+    expect(button.title).toBe("Restart the command");
+  });
+
+  it("shows a blocking command waiting to be retried", () => {
+    const panel = renderPanel({ blocking: true });
+    const header = panel.querySelector(".task-waiting-header")!;
+    expect(
+      [...header.querySelectorAll(".tool-subtitle-tag")].map(
+        (tag) => tag.textContent,
+      ),
+    ).toEqual(["retry every 30s"]);
+    const body = panel.querySelector(".tool-input-formatted")!;
+    expect(body.textContent).toContain("next check:");
+    expect(body.textContent).not.toContain("watching since:");
+    expect(header.querySelector("button")!.title).toBe(
+      "Run the condition check now",
+    );
+  });
+
+  it("shows a paused blocking wait as paused", () => {
+    const panel = renderPanel({ blocking: true, paused: true });
+    const header = panel.querySelector(".task-waiting-header")!;
+    expect(panel.querySelector('[role="status"]')?.textContent).toBe("Paused");
+    expect(header.querySelector("button")!.disabled).toBe(true);
+  });
+
+  it.each([0, 3])(
+    "shows a blocking command stopped by the deadline as timed out after %i counted checks",
+    (checkCount) => {
+      const root = document.createElement("div");
+      root.innerHTML = renderToString(
+        <ConditionWaitSection
+          wait={{
+            ...wait,
+            blocking: true,
+            check_count: checkCount,
+            next_check_at: undefined,
+            last_check: {
+              ...wait.last_check!,
+              exit_code: -1,
+              timed_out: true,
+              output: "partial output",
+            },
+          }}
+          waking
+          onCheck={vi.fn()}
+        />,
+      );
+      const lastCheck = root.querySelector(
+        '[data-testid="condition-wait-last-check"]',
+      )!;
+      expect(lastCheck.textContent).toMatch(/— timed out$/);
+      expect(lastCheck.textContent).not.toMatch(/#|error/);
+      expect(
+        root.querySelector('[data-testid="condition-wait-error"]'),
+      ).toBeNull();
+      expect(root.querySelector("details")?.textContent).toContain(
+        "partial output",
+      );
+    },
+  );
 
   it("keeps unmet probe output in a separate collapsed section and omits it when empty", () => {
     const unmet = document.createElement("div");
@@ -235,6 +321,32 @@ describe("WaitUntil tool call", () => {
       expect(renderedTags).toEqual(tags);
     },
   );
+
+  it("tags a blocking command", () => {
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      <ToolCall
+        name="WaitUntil"
+        toolServer="cydo"
+        driver="claude"
+        toolUseId="wait-1"
+        input={{
+          description: wait.description,
+          command: wait.command,
+          blocking: true,
+          interval: 30,
+          timeout: 120,
+        }}
+        result={undefined}
+      />,
+    );
+
+    expect(
+      [...root.querySelectorAll(".tool-subtitle-tag")].map(
+        (tag) => tag.textContent,
+      ),
+    ).toEqual(["blocking", "retry every 30s", "timeout 2m"]);
+  });
 
   it("renders collapsed by default for input and an armed acknowledgement", () => {
     const root = document.createElement("div");

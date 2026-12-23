@@ -152,6 +152,7 @@ workspaces:
   local:
     root: /home/alice/ws
     sandbox:
+      allow_privileged_task_overrides: true
       limits:
         memory: {high: infinity}
 total_agent_limits:
@@ -252,6 +253,144 @@ with subtest("process limit stops a fork flood without killing the agent"):
     assert (current_pid, current_group, current_scope) == (pid, group, scope)
     assert scope_holder(members) == holder
     assert client("send", tid, 'reply with "after-fork-flood"')["assistant_text"] == "after-fork-flood"
+
+# A descendant that leaves the command's process group keeps its output pipe
+# open. With process isolation the sandbox's PID namespace also stops it, without
+# it only the scope kill does.
+def blocking_processes(marker):
+    return {
+        pid: process for pid, process in process_snapshot().items()
+        if any(marker in arg for arg in process["argv"])
+    }
+
+
+def blocking_command_running(tid, marker, sleeps, isolate_processes):
+    retry(lambda _: task_status(tid) == "sleeping", timeout_seconds=HANG_TIMEOUT)
+
+    def sleep_arguments(processes):
+        return sorted(p["argv"][-1] for p in processes.values() if p["argv"][0].endswith("sleep"))
+
+    retry(lambda _: sleep_arguments(blocking_processes(marker)) == sleeps, timeout_seconds=HANG_TIMEOUT)
+    snapshot = process_snapshot()
+    processes = blocking_processes(marker)
+    assert sleep_arguments(processes) == sleeps, processes
+    assert any(p["argv"][-2] == "-c" for p in processes.values()), processes
+    group, = {p["cgroup"] for p in processes.values()}
+    scope = checked_session_scope(group)
+    for process in processes.values():
+        isolated = process["pid_namespace"] != snapshot[1]["pid_namespace"]
+        if process["argv"][0].endswith("sleep"):
+            assert isolated == isolate_processes, process
+    return processes, scope
+
+
+def blocking_command_gone(processes, scope, marker):
+    wait_processes_gone(processes)
+    wait_scope_collected(scope)
+    assert_scope_cgroup_released(f"{slice_group}/{scope}")
+    assert not blocking_processes(marker), blocking_processes(marker)
+
+
+with subtest("a blocking wait command leaves no process behind"):
+    for isolate_processes, marker in ((True, "71001"), (False, "72001")):
+        sleeps = [marker + "1", marker + "2", marker + "3"]
+        command = (
+            "python3 -c 'import subprocess; "
+            f'subprocess.Popen(["sleep", "{sleeps[2]}"], start_new_session=True)' + "'; "
+            f"sleep {sleeps[0]} & sleep {sleeps[1]} & wait"
+        )
+        wait = {"description": "blocking VM command", "command": command,
+                "interval": 3600, "blocking": True}
+        options = [] if isolate_processes else ["--no-process-isolation"]
+        wait_tid = client("create-and-send", "local", "/home/alice/ws/proj",
+                          'reply with "ready"', *options)["tid"]
+
+        def arm(**overrides):
+            retry(lambda _: task_status(wait_tid) == "alive", timeout_seconds=HANG_TIMEOUT)
+            client("kill-and-resume", wait_tid, "call waituntil " + json.dumps(wait | overrides))
+            return blocking_command_running(wait_tid, marker, sleeps, isolate_processes)
+
+        processes, scope = arm()
+        client("pause", wait_tid)
+        blocking_command_gone(processes, scope, marker)
+        client("unpause", wait_tid)
+        processes, scope = blocking_command_running(wait_tid, marker, sleeps, isolate_processes)
+
+        client("end", wait_tid)
+        blocking_command_gone(processes, scope, marker)
+
+        client("resume", wait_tid)
+        processes, scope = arm()
+        client("kill", wait_tid)
+        blocking_command_gone(processes, scope, marker)
+        retry(lambda _: task_status(wait_tid) == "failed", timeout_seconds=HANG_TIMEOUT)
+
+        client("resume", wait_tid)
+        processes, scope = arm()
+        client("kill-and-resume", wait_tid, 'reply with "message-wake"')
+        blocking_command_gone(processes, scope, marker)
+
+        # The deadline leaves time to see the command running first.
+        processes, scope = arm(timeout=60)
+        retry(lambda _: task_status(wait_tid) == "alive", timeout_seconds=HANG_TIMEOUT)
+        blocking_command_gone(processes, scope, marker)
+
+        if not isolate_processes:
+            processes, scope = arm()
+            logs = f"_PID={service_pid()}"
+            before_stop = journal_cursor(logs)
+            machine.succeed(ctl("stop cydo.service"), timeout=HANG_TIMEOUT)
+            blocking_command_gone(processes, scope, marker)
+            assert_graceful_shutdown(logs, before_stop, wait_tid)
+            wait_agent_gone(scope, members)
+            machine.succeed(ctl("start cydo.service"), timeout=HANG_TIMEOUT)
+            machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
+            client("end", wait_tid)
+            retry(lambda _: not blocking_processes(marker), timeout_seconds=HANG_TIMEOUT)
+        else:
+            # Later subtests expect to find only their own agent.
+            retry(lambda _: task_status(wait_tid) == "alive", timeout_seconds=HANG_TIMEOUT)
+            client("end", wait_tid)
+        retry(lambda _: not session_agents(process_snapshot(), wait_tid, isolate_processes=isolate_processes),
+              timeout_seconds=HANG_TIMEOUT)
+
+
+with subtest("a blocking wait command takes what it leaves behind when it exits"):
+    record = "/home/alice/ws/proj/.detached-children"
+    command = (
+        "python3 -c 'import subprocess; "
+        'child = subprocess.Popen(["sleep", "730011"], start_new_session=True); '
+        "assert child.poll() is None; "
+        f'print(child.pid, open("/proc/self/cgroup").read().strip(), file=open("{record}", "a"))'
+        "'; exit 1"
+    )
+    wait_tid = client("create-and-send", "local", "/home/alice/ws/proj",
+                      'reply with "ready"', "--no-process-isolation")["tid"]
+    retry(lambda _: task_status(wait_tid) == "alive", timeout_seconds=HANG_TIMEOUT)
+    client("kill-and-resume", wait_tid, "call waituntil " + json.dumps({
+        "description": "exiting VM command", "command": command,
+        "interval": 3600, "blocking": True,
+    }))
+    # The first check and the first run of the armed wait each leave a child.
+    retry(lambda _: task_status(wait_tid) == "sleeping", timeout_seconds=HANG_TIMEOUT)
+    retry(lambda _: path_exists(record) and len(value(f"cat {record}").splitlines()) == 2,
+          timeout_seconds=HANG_TIMEOUT)
+    for line in value(f"cat {record}").splitlines():
+        child, cgroup = line.split()
+        group = cgroup.removeprefix("0::")
+        assert re.fullmatch(re.escape(slice_group) + r"/run-[^/]+\.scope", group), group
+        retry(lambda _: not path_exists(f"/proc/{child}"), timeout_seconds=HANG_TIMEOUT)
+        scope = group.rsplit("/", 1)[-1]
+        wait_scope_collected(scope)
+        assert_scope_cgroup_released(group)
+    assert not blocking_processes("730011"), blocking_processes("730011")
+    client("end", wait_tid)
+
+
+with subtest("the test task has an agent again"):
+    assert client("send", tid, 'reply with "after-blocking-waits"')["assistant_text"] == "after-blocking-waits"
+    pid, group, scope, members = session_scope()
+
 
 with subtest("kernel OOM of Claude resumes the task"):
     # The kernel adds the score adjustment to RSS, swap and page-table use.

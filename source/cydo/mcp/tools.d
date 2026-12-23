@@ -95,7 +95,10 @@ enum string waitUntilToolDescription =
 	"When the condition is met or timeout passes, your session resumes with the last check's " ~
 	"output. An incoming message cancels the wait and CyDo sends a follow-up system notice. " ~
 	"Call WaitUntil again if you still need to wait. Checks are time-limited and output is " ~
-	"truncated, so print only what changed. Files you write persist between checks.";
+	"truncated, so print only what changed. Files you write persist between checks.\n\n" ~
+	"Set blocking when the command itself waits until the condition is true. It then has no " ~
+	"per-check time limit. CyDo may kill and restart it at any time, so it must check the current " ~
+	"state before it starts waiting. It is restarted after interval seconds if it exits 1 or fails.";
 
 enum string unsandboxedCommandToolDescription =
 	"Run a shell command on the host with the user's shell, outside the task sandbox, "
@@ -155,7 +158,8 @@ interface CydoTools
 		@Description("What you are waiting for, shown to the user") string description,
 		@Description("Shell command: exit 0 when met, 1 when not yet, other codes on error") string command,
 		@Description("Seconds between checks. Omit for the server default; values below the server minimum are raised") int interval = 0,
-		@Description("Give up and resume after this many seconds. Omit to wait indefinitely") int timeout = 0);
+		@Description("Give up and resume after this many seconds. Omit to wait indefinitely") int timeout = 0,
+		@Description("The command waits by itself until the condition is met") bool blocking = false);
 
 	@Description(unsandboxedCommandToolDescription)
 	@McpName("UnsandboxedCommand")
@@ -314,7 +318,7 @@ interface ToolsBackend
 	Promise!McpResult handleAskUserQuestion(string callerTid, AskQuestion[] questions);
 	Promise!McpResult handleBash(string callerTid, string command);
 	Promise!McpResult handleWaitUntil(string callerTid, string description, string command,
-		int interval, int timeout, ToolCallCancellation cancellation);
+		int interval, int timeout, bool blocking, ToolCallCancellation cancellation);
 	Promise!McpResult handleUnsandboxedCommand(string callerTid, string command,
 		string description, string cwd, int timeout, ToolCallCancellation cancellation);
 	bool callerTreeKilled(string callerTid);
@@ -358,10 +362,11 @@ class CydoToolsImpl : CydoTools
 		return app.handleBash(callerTid, command).await();
 	}
 
-	McpResult waitUntil(string description, string command, int interval, int timeout)
+	McpResult waitUntil(string description, string command, int interval, int timeout, bool blocking)
 	{
 		import ae.utils.promise.await : await;
-		return app.handleWaitUntil(callerTid, description, command, interval, timeout, cancellation).await();
+		return app.handleWaitUntil(callerTid, description, command, interval, timeout, blocking,
+			cancellation).await();
 	}
 
 	McpResult unsandboxedCommand(string command, string description, string cwd, int timeout)
@@ -587,7 +592,7 @@ unittest
 		}
 
 		Promise!McpResult handleWaitUntil(string callerTid, string description, string command,
-			int interval, int timeout, ToolCallCancellation cancellation)
+			int interval, int timeout, bool blocking, ToolCallCancellation cancellation)
 		{
 			assert(false);
 		}
