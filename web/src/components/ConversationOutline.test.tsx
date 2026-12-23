@@ -52,11 +52,11 @@ describe("ConversationOutline", () => {
         onSelect={vi.fn()}
         onClose={vi.fn()}
         mobile={false}
-        findEntryInView={() => undefined}
+        transcript={{ current: null }}
       />,
       root,
     );
-    const rows = [...root.querySelectorAll("li")];
+    const rows = [...root.querySelectorAll("li:not(.overview-position)")];
     expect(rows.map((row) => row.className)).toEqual([
       "overview-user",
       "overview-intermediate",
@@ -84,7 +84,7 @@ describe("ConversationOutline", () => {
           onSelect={vi.fn()}
           onClose={vi.fn()}
           mobile={false}
-          findEntryInView={() => undefined}
+          transcript={{ current: null }}
         />,
         root,
       );
@@ -112,7 +112,7 @@ describe("ConversationOutline", () => {
         onSelect={vi.fn()}
         onClose={vi.fn()}
         mobile={false}
-        findEntryInView={() => undefined}
+        transcript={{ current: null }}
       />,
       root,
     );
@@ -141,7 +141,7 @@ describe("ConversationOutline", () => {
         onSelect={vi.fn()}
         onClose={vi.fn()}
         mobile={false}
-        findEntryInView={() => undefined}
+        transcript={{ current: null }}
       />,
       root,
     );
@@ -184,7 +184,7 @@ describe("ConversationOutline", () => {
           onSelect={onSelect}
           onClose={vi.fn()}
           mobile={false}
-          findEntryInView={() => undefined}
+          transcript={{ current: null }}
         />,
         root,
       );
@@ -244,7 +244,7 @@ describe("ConversationOutline", () => {
         onSelect={vi.fn()}
         onClose={vi.fn()}
         mobile={false}
-        findEntryInView={() => undefined}
+        transcript={{ current: null }}
       />,
       root,
     );
@@ -267,7 +267,7 @@ describe("ConversationOutline", () => {
           onSelect={onSelect}
           onClose={vi.fn()}
           mobile={false}
-          findEntryInView={() => undefined}
+          transcript={{ current: null }}
         />,
         root,
       );
@@ -292,5 +292,34 @@ describe("ConversationOutline", () => {
       buttons()[0]!.click();
     });
     expect(onSelect).toHaveBeenCalledExactlyOnceWith(unloaded);
+  });
+
+  it("hides the bracket when the transcript gives way to the welcome screen", () => {
+    const messages = document.createElement("div");
+    messages.innerHTML = `<div class="message-list-inner"><div data-outline-key="prompt"></div></div>`;
+    const transcript: { current: HTMLElement | null } = { current: messages };
+    const root = roots.create();
+    const render = (shown: ConversationOutlineEntry[]) => {
+      roots.render(
+        <ConversationOutline
+          entries={shown}
+          onSelect={vi.fn()}
+          onClose={vi.fn()}
+          mobile={false}
+          transcript={transcript}
+        />,
+        root,
+      );
+    };
+    const bracket = () =>
+      root.querySelector<HTMLLIElement>(".overview-position")!;
+
+    render(entries.slice(0, 1));
+    expect(bracket().hidden).toBe(false);
+
+    // Undoing the first message leaves no entries and no transcript.
+    transcript.current = null;
+    render([]);
+    expect(bracket().hidden).toBe(true);
   });
 });

@@ -1084,6 +1084,20 @@ button.task-bar-title {
   padding: 6px;
   overflow-y: auto;
   list-style: none;
+  position: relative;
+}
+.conversation-overview .overview-position {
+  position: absolute;
+  left: 4px; /* 6px gutter - 1px gap - 1px line */
+  box-sizing: content-box;
+  width: 19px; /* arms are 20px with the corner */
+  margin: -1px 0 0; /* arms lie in the gaps, outside the rows */
+  border: 1px solid;
+  border-right: 0;
+  /* Solid vertical line, arms fading out. Unlike a 1px background, a border
+     stays one device pixel thick at fractional scales. */
+  border-image: linear-gradient(to right, var(--text-dim) 1px, transparent) 1;
+  pointer-events: none;
 }
 .conversation-overview li {
   margin-block-end: 2px;
@@ -1176,6 +1190,9 @@ button.task-bar-title {
   }
   .conversation-overview ol {
     padding: 4px;
+  }
+  .conversation-overview .overview-position {
+    left: 2px; /* 4px gutter */
   }
 }
 

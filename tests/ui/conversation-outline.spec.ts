@@ -47,6 +47,47 @@ async function expectAtBottom(list: Locator) {
     .toEqual({ overflows: true, atBottom: true });
 }
 
+// The titles of the overview rows inside the bracket's box.
+function bracketedRows(list: Locator) {
+  return list.evaluate((element) => {
+    const bracket = element
+      .querySelector(".overview-position")!
+      .getBoundingClientRect();
+    return Array.from(element.querySelectorAll("li:not(.overview-position)"))
+      .map((row) => ({
+        title: row.querySelector("button")!.title,
+        box: row.getBoundingClientRect(),
+      }))
+      .filter(({ box }) => box.bottom > bracket.top && box.top < bracket.bottom)
+      .map(({ title, box }) =>
+        box.top >= bracket.top && box.bottom <= bracket.bottom
+          ? title
+          : `${title} (partly)`,
+      );
+  });
+}
+
+// Rows span the list between its gutters; the bracket takes no width from them.
+async function expectRowsBetweenGutters(list: Locator, gutter: number) {
+  const rows = await list.evaluate((element) => {
+    const left = element.getBoundingClientRect().left;
+    return Array.from(
+      element.querySelectorAll("li:not(.overview-position)"),
+      (row) => {
+        const box = row.getBoundingClientRect();
+        return {
+          x: box.left - left,
+          widthShortfall: element.clientWidth - box.width,
+        };
+      },
+    );
+  });
+  expect(rows.length).toBeGreaterThan(0);
+  expect(rows).toEqual(
+    rows.map(() => ({ x: gutter, widthShortfall: 2 * gutter })),
+  );
+}
+
 async function openWindow(
   page: Page,
   timeout: number,
@@ -273,6 +314,15 @@ test("opens the overview at the transcript's position", async ({
     await expect(
       pane.getByRole("button", { name: "outline-reply-1", exact: true }),
     ).toBeInViewport();
+    const list = pane.locator("ol");
+    await expect
+      .poll(() => bracketedRows(list))
+      .toEqual([
+        "Done.",
+        'Please reply with "outline-reply-1"',
+        "outline-reply-1",
+      ]);
+    await expectRowsBetweenGutters(list, width > 768 ? 6 : 4);
     // The docked pane narrows the transcript; the mobile dialog covers it.
     if (width <= 768) expect(await position()).toBe(before);
     await close();
@@ -292,6 +342,9 @@ test("opens the overview at the transcript's position", async ({
     await expect(
       pane.locator("button", { hasText: toolPrompt }),
     ).toBeInViewport();
+    await expect
+      .poll(() => bracketedRows(pane.locator("ol")))
+      .toEqual([`Session start: agentic: ${toolPrompt}`]);
     await close();
   }
 });

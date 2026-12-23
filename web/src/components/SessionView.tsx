@@ -1172,44 +1172,6 @@ function historyOriginElement(
     : row?.querySelector(`[data-outline-key="${CSS.escape(blockKey)}"]`);
 }
 
-// The index of the last loaded entry that starts above the transcript
-// viewport's bottom edge: the last visible one, or else the closest one above.
-// Without either, the first loaded entry below the viewport.
-function lastOutlineEntryInView(
-  container: HTMLElement,
-  entries: readonly ConversationOutlineEntry[],
-): number | undefined {
-  const elements = new Map(
-    Array.from(
-      container.querySelectorAll<HTMLElement>("[data-outline-key]"),
-      (element) => [element.dataset.outlineKey!, element],
-    ),
-  );
-  const { bottom } = container.getBoundingClientRect();
-  const startsAbove = (element: Element) =>
-    element.getBoundingClientRect().top < bottom;
-  let firstBelow: number | undefined;
-  for (let index = entries.length - 1; index >= 0; index--) {
-    const { messageKey, blockKey } = entries[index]!;
-    // Only unloaded entries precede an unloaded one.
-    if (messageKey === undefined) break;
-    // The pane can commit a replayed history before the transcript does.
-    const row = elements.get(messageKey);
-    if (!row) continue;
-    // Checking the row first avoids laying out the contents of rows below,
-    // which content-visibility otherwise skips.
-    if (
-      startsAbove(row) &&
-      (blockKey === undefined ||
-        row.classList.contains("show-source") ||
-        startsAbove(elements.get(blockKey)!))
-    )
-      return index;
-    firstBelow = index;
-  }
-  return firstBelow;
-}
-
 type OutlineFrame = ReturnType<typeof outlineFrame>;
 
 function useHistoryOriginJump<T extends { origin: number }>(
@@ -1442,12 +1404,7 @@ const OutlineHost = memo(function OutlineHost({
       loading={task.historyBusy && !historyLoaded}
       historyBusy={task.historyBusy}
       mobile={mobile}
-      // An empty task shows the welcome screen instead of a transcript.
-      findEntryInView={(entries) =>
-        containerRef.current
-          ? lastOutlineEntryInView(containerRef.current, entries)
-          : undefined
-      }
+      transcript={containerRef}
       onSelect={(entry) => {
         if (entry.messageKey !== undefined) {
           cancel();

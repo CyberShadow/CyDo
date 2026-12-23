@@ -1,3 +1,4 @@
+import type { RefObject } from "preact";
 import { useLayoutEffect, useRef } from "preact/hooks";
 import type { ConversationOutlineEntry } from "../conversationOutline";
 import closeIcon from "../icons/close-14.svg?raw";
@@ -5,13 +6,14 @@ import cydoIcon from "../icons/cydo-14.svg?raw";
 import { iconHtml } from "../icons/iconHtml";
 import questionIcon from "../icons/question.svg?raw";
 import { Modal } from "../overlay";
+import { useOverviewPosition } from "../overviewPosition";
 
 export function ConversationOutline({
   entries,
   historyBusy = false,
   loading = false,
   mobile,
-  findEntryInView,
+  transcript,
   onSelect,
   onClose,
 }: {
@@ -19,10 +21,7 @@ export function ConversationOutline({
   historyBusy?: boolean;
   loading?: boolean;
   mobile: boolean;
-  // The index of the entry to bring into view when the list is positioned.
-  findEntryInView: (
-    entries: readonly ConversationOutlineEntry[],
-  ) => number | undefined;
+  transcript: RefObject<HTMLElement>;
   onSelect: (entry: ConversationOutlineEntry) => void;
   onClose: () => void;
 }) {
@@ -46,21 +45,9 @@ export function ConversationOutline({
     }
   }
 
+  const bracketRef = useRef<HTMLLIElement>(null);
   const hasEntries = entries.length > 0;
-
-  // Start at the latest entry, or centred on the transcript's position if that
-  // entry is out of sight there. A breakpoint crossing replaces the list element.
-  useLayoutEffect(() => {
-    const list = listRef.current!;
-    list.scrollTop = list.scrollHeight;
-    const index = findEntryInView(entries);
-    if (index === undefined) return;
-    const row = list.children[index] as HTMLElement;
-    const offset =
-      row.getBoundingClientRect().top - list.getBoundingClientRect().top;
-    if (offset < 0)
-      list.scrollTop += offset - (list.clientHeight - row.offsetHeight) / 2;
-  }, [mobile, hasEntries]);
+  useOverviewPosition({ listRef, bracketRef, transcript, entries, mobile });
 
   // Runs after the positioning above, so it captures the resulting position.
   useLayoutEffect(() => {
@@ -192,6 +179,13 @@ export function ConversationOutline({
             </li>
           );
         })}
+        {/* Must stay last: positions in the list are entry indices. */}
+        <li
+          ref={bracketRef}
+          class="overview-position"
+          aria-hidden="true"
+          hidden
+        />
       </ol>
     </>
   );

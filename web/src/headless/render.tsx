@@ -498,7 +498,7 @@ export function conversationOverviewView(client: HarnessClient, tid: number) {
           conversationOutline(client.tasks.get(tid)!),
         )}
         mobile={false}
-        findEntryInView={() => undefined}
+        transcript={{ current: null }}
         onSelect={unexpectedInteraction}
         onClose={unexpectedInteraction}
       />,
