@@ -10,12 +10,12 @@ version (unittest)
 }
 
 import std.exception : enforce;
-import std.path : extension, isAbsolute;
+import std.path : isAbsolute;
 import std.typecons : Nullable;
-import std.uni : toLower;
 import std.utf : validate, UTFException;
 
 import cydo.foundation.json : isOwnedJson, jsonParse, toJson;
+import cydo.foundation.media_type : MediaKind, mediaTypeOf;
 import cydo.foundation.platform.directory : DirectoryChildKind, readFileOrDirectory,
 	validateContentReadPaths;
 import ae.utils.promise : Promise;
@@ -204,18 +204,15 @@ unittest // A read command that exits without stderr still describes the failure
 ShownFile classifyShownFile(string path, immutable(ubyte)[] bytes)
 {
 	string mediaType;
-	switch (path.extension.toLower)
+	auto media = mediaTypeOf(path);
+	if (!media.isNull && media.get.kind == MediaKind.image)
+		mediaType = media.get.mediaType;
+	else
 	{
-	case ".png": mediaType = "image/png"; break;
-	case ".jpg", ".jpeg": mediaType = "image/jpeg"; break;
-	case ".gif": mediaType = "image/gif"; break;
-	case ".webp": mediaType = "image/webp"; break;
-	default:
 		try validate(cast(string) bytes);
 		catch (UTFException)
 			throw new Exception(path ~ " is neither a PNG/JPEG/GIF/WebP image nor UTF-8 text");
 		mediaType = "text/plain; charset=utf-8";
-		break;
 	}
 	return ShownFile(mediaType, bytes, shownFileTag(bytes));
 }

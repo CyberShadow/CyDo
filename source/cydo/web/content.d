@@ -14,6 +14,7 @@ import ae.net.http.common : decodeUrlParameter, encodeUrlParameter;
 import ae.net.ietf.url : encodeUrlPart;
 import ae.utils.xml : encodeEntities;
 import cydo.auth : randomToken, tokenHash;
+import cydo.foundation.media_type : MediaKind, mediaTypeOf;
 import cydo.protocol : serverPathPrefix;
 import cydo.web.request_policy : Authority;
 
@@ -239,14 +240,13 @@ ContentType contentType(string path)
 	auto dot = name.lastIndexOf('.');
 	if (dot < 0 || !name[dot .. $].representation.all!isASCII)
 		return ContentType.init;
+	auto media = mediaTypeOf(path);
+	if (!media.isNull && media.get.kind == MediaKind.image)
+		return ContentType(media.get.mediaType);
 	switch (name[dot .. $].toLower)
 	{
 	case ".html", ".htm": return ContentType("text/html; charset=utf-8", true);
 	case ".svg": return ContentType("image/svg+xml", true, true);
-	case ".png": return ContentType("image/png");
-	case ".jpg", ".jpeg": return ContentType("image/jpeg");
-	case ".gif": return ContentType("image/gif");
-	case ".webp": return ContentType("image/webp");
 	case ".css": return ContentType("text/css");
 	case ".woff2": return ContentType("font/woff2", false, false, true);
 	case ".woff": return ContentType("font/woff", false, false, true);
@@ -388,7 +388,7 @@ unittest
 {
 	foreach (path; ["page.html", "page.HTM", "image.svg", "/dir/.html", ".HTM", ".svg"])
 		assert(contentType(path).document, path);
-	foreach (path; ["page.xhtml", "page.xml", "script.js", "page.pdf", "README"])
+	foreach (path; ["page.xhtml", "page.xml", "script.js", "page.pdf", "clip.mp4", "song.mp3", "README"])
 		assert(contentType(path).mediaType is null, path);
 	foreach (path; ["image.png", "style.css", "font.woff2"])
 		assert(contentType(path).mediaType !is null && !contentType(path).document, path);
