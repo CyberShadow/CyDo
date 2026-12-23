@@ -369,7 +369,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					if (diskSetupFailureArmed)
 					{
 						assert(tid == 1);
-						assert(runner.hasPendingDiskExit(tid) == (exitingSharedTmpPath !is null));
+						assert(runner.hasPendingExit(tid) == (exitingSharedTmpPath !is null));
 						if (exitingSharedTmpPath !is null)
 							exitedRun = runner.sharedTmpRuns_.trackedRunForTest(exitingSharedTmpPath, tid);
 						diskSetupFailureArmed = false;
@@ -919,7 +919,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				{
 					assert(task.turns.endRequested);
 					assert(!task.processQueue.deadPending && !session.stdinClosed);
-					assert(!runner.hasPendingDiskExit(1));
+					assert(!runner.hasPendingExit(1));
 				}
 				void closed(EndMode mode = EndMode.finishTurn, bool userEnd = true)
 				{
@@ -928,7 +928,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					assert(intent.mode == mode && intent.userEnd == userEnd);
 					drainNextTicks();
 					assert(session.endModes == [mode] && session.stdinClosed);
-					assert(!runner.hasPendingDiskExit(1));
+					assert(!runner.hasPendingExit(1));
 				}
 				void acceptGate()
 				{
@@ -1427,7 +1427,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			agent.session.exit(exitCode);
 			if (deferGitProbe)
 			{
-				assert(runner.hasPendingDiskExit(1) && scans == 0);
+				assert(runner.hasPendingExit(1) && scans == 0);
 				pendingProbe.fulfill(YieldGitProbes.init);
 			}
 			if (retryFails)
@@ -1437,14 +1437,14 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				auto failure = collectException(drainNextTicks());
 				assert(failure && failure.msg == "simulated retry submission failure");
 			}
-			else if (runner.hasPendingDiskExit(1))
+			else if (runner.hasPendingExit(1))
 				__traits(getMember, socketManager, "nextTickHandlers").drain();
 			if (failBranchProbe)
 			{
 				drainNextTicks();
 				assert(tasks[1].status == TaskStatus.failed && tasks[1].failureText.canFind("rev-parse"));
 				assert(diagnostics == ["Pre-yield check failed"]);
-				assert(!runner.hasPendingDiskExit(1));
+				assert(!runner.hasPendingExit(1));
 				assert(scans == 0 && retries == 0 && deliveries == 0 && failedDeliveries == 1);
 				return;
 			}
@@ -1454,7 +1454,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				assert(exitedRun !is null);
 				assert(runner.sharedTmpRuns_.trackedRunForTest(exitingSharedTmpPath, 1) is null);
 				assert(scans == 0 && retries == 0 && diskRetries == 0);
-				assert(!runner.hasPendingDiskExit(1) && !runner.taskCanKill(1));
+				assert(!runner.hasPendingExit(1) && !runner.taskCanKill(1));
 				assert(diagnostics == ["Disk usage evaluation failed"] && tasks[1].failureText == diskSetupError);
 				assert(tasks[1].status == TaskStatus.failed);
 				assert(failedDeliveries == 1 && deliveries == 0);
@@ -1492,7 +1492,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				if (probePause)
 				{
 					drainNextTicks();
-					assert(runner.hasPendingDiskExit(1) && !tasks[1].processQueue.deadPending);
+					assert(runner.hasPendingExit(1) && !tasks[1].processQueue.deadPending);
 					assert(runner.pauseTask(1) == "Task is ending" && !tasks[1].paused,
 						"Pause must refuse during post-exit disk evaluation");
 					assert(!persistence.loadTasks()[0].paused);
@@ -1510,13 +1510,13 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				if (staleMode == "cache-reload")
 				{
 					import cydo.domain.tasks.model : Watermark;
-					assert(runner.hasPendingDiskExit(1));
+					assert(runner.hasPendingExit(1));
 					tasks[1].history.reload(Watermark.none());
 					pendingScan.fulfill(diskEvaluation);
 					socketManager.loop();
 					assert(deliveries == 1);
 					assert(tasks[1].status == TaskStatus.completed);
-					assert(!runner.hasPendingDiskExit(1));
+					assert(!runner.hasPendingExit(1));
 					return;
 				}
 				if (staleMode == "relaunch")
@@ -1537,7 +1537,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				}
 				else if (staleMode == "stop" || staleMode == "stop-reject")
 				{
-					assert(runner.killPlan(1, true).action == TaskSessionRunner.KillAction.settleDiskExit);
+					assert(runner.killPlan(1, true).action == TaskSessionRunner.KillAction.settlePendingExit);
 					assert(runner.taskCanKill(1));
 					assert(runner.killTask(1, true) is null);
 					assert(!runner.taskCanKill(1));
@@ -1586,7 +1586,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					if (staleMode == "lineage" || staleMode == "lineage-reject"
 						|| staleMode == "consumer")
 					{
-						assert(!runner.hasPendingDiskExit(1));
+						assert(!runner.hasPendingExit(1));
 						assert(runner.killPlan(1, true).action == TaskSessionRunner.KillAction.failWithoutProcess);
 						assert(runner.taskCanKill(1));
 						assert(runner.killTask(1, true) is null);
@@ -2423,7 +2423,7 @@ unittest
 	assertHeldClosedInputBatch(HeldClosedInput.heldResult);
 }
 
-@("A pending disk exit settles after a history cache reload")
+@("A pending exit settles after a history cache reload")
 unittest
 {
 	auto gitEnv = testGitEnvironment();
@@ -2500,7 +2500,7 @@ unittest
 
 	auto session = new YieldGateTestSession;
 	static assert(!__traits(compiles, runner.sessions_[1] = session));
-	static assert(!__traits(compiles, runner.pendingDiskExits_.clear()));
+	static assert(!__traits(compiles, runner.pendingExits_.clear()));
 	runner.mapTestSession(1, session, new ClaudeCodeAgent);
 	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Alive));
 	AgentSession bound;

@@ -1294,7 +1294,7 @@ struct ResourceRouteLease
 
 class TaskSessionRunner
 {
-	package(cydo) struct PendingDiskExit
+	package(cydo) struct PendingExit
 	{
 		ulong token;
 		ulong lineage;
@@ -1370,8 +1370,8 @@ class TaskSessionRunner
 	private NativeHistorySourceOperation[int] forkSourceOperations_;
 	private Promise!void sessionDrain_;
 	private Promise!LaunchGitProbes[string] probesInFlight_;
-	private ulong nextDiskGateToken_;
-	private PendingDiskExit[int] pendingDiskExits_;
+	private ulong nextGateToken_;
+	private PendingExit[int] pendingExits_;
 	private struct EndScan { ulong token; void delegate() ready; }
 	package(cydo) EndScan[int] endScans_;
 
@@ -1392,47 +1392,47 @@ class TaskSessionRunner
 		return queue;
 	}
 
-	version (unittest) package(cydo) bool hasPendingDiskExit(int tid)
+	version (unittest) package(cydo) bool hasPendingExit(int tid)
 	{
-		return (tid in pendingDiskExits_) !is null;
+		return (tid in pendingExits_) !is null;
 	}
 
-	version (unittest) package(cydo) void seedCleanPendingDiskExitForTest(int tid, string sharedTmpPath)
+	version (unittest) package(cydo) void seedCleanPendingExitForTest(int tid, string sharedTmpPath)
 	{
-		auto task = requireTask(tid, "Disk exit task must exist");
+		auto task = requireTask(tid, "Pending exit task must exist");
 		assert(sessionForTask(tid) is null && host_.hasLiveBatchOwner(tid));
 		auto run = sharedTmpRuns_.start(sharedTmpPath, tid, (int) => 0);
 		sharedTmpRuns_.markExited(run);
-		beginDiskExit(tid, PendingDiskExit(++nextDiskGateToken_,
+		beginPendingExit(tid, PendingExit(++nextGateToken_,
 			task.history.lineage, task.status, 0, run));
 	}
 
-	private void beginDiskExit(int tid, PendingDiskExit exit)
+	private void beginPendingExit(int tid, PendingExit exit)
 	{
-		assert(tid !in pendingDiskExits_);
-		pendingDiskExits_[tid] = exit;
+		assert(tid !in pendingExits_);
+		pendingExits_[tid] = exit;
 		pauseAvailabilityChanged(tid);
 	}
 
-	private void removeDiskExit(int tid)
+	private void removePendingExit(int tid)
 	{
-		assert(tid in pendingDiskExits_);
-		pendingDiskExits_.remove(tid);
+		assert(tid in pendingExits_);
+		pendingExits_.remove(tid);
 		pauseAvailabilityChanged(tid);
 	}
 
 	void discardPendingExit(int tid)
 	{
-		if (auto pending = tid in pendingDiskExits_)
+		if (auto pending = tid in pendingExits_)
 		{
 			sharedTmpRuns_.finish(pending.sharedTmpRun);
-			removeDiskExit(tid);
+			removePendingExit(tid);
 		}
 	}
 
 	void settlePendingExit(int tid)
 	{
-		auto pending = tid in pendingDiskExits_;
+		auto pending = tid in pendingExits_;
 		if (pending is null)
 			return;
 		auto exitCode = pending.exitCode;
@@ -1476,7 +1476,7 @@ class TaskSessionRunner
 			TaskStatus.completed, TaskNotificationChange.preserve);
 	}
 
-	private bool exitStillAwaited(int tid, PendingDiskExit pending)
+	private bool exitStillAwaited(int tid, PendingExit pending)
 	{
 		auto task = host_.getTask(tid);
 		return task !is null
@@ -1573,7 +1573,7 @@ class TaskSessionRunner
 			}
 			return;
 		}
-		const token = ++nextDiskGateToken_;
+		const token = ++nextGateToken_;
 		const incarnation = task.sessionIncarnation;
 		endScans_[tid] = EndScan(token);
 		host_.catalogChanged(tid);
@@ -1609,7 +1609,7 @@ class TaskSessionRunner
 				removeEndScan(tid);
 				return sharedTmpRuns_.exclusivity(sharedTmpPath, tid);
 			}, () => endTask(tid), (Exception e, string subject) {
-			failDiskGateEvaluation(tid, e, subject);
+			failGateEvaluation(tid, e, subject);
 			endTask(tid);
 		});
 	}
@@ -1810,7 +1810,7 @@ class TaskSessionRunner
 		}).except(&failFast).ignoreResult();
 	}
 
-	private void failDiskGateEvaluation(int tid, Exception e,
+	private void failGateEvaluation(int tid, Exception e,
 		string subject = "Disk usage evaluation failed")
 	{
 		auto task = host_.getTask(tid);
@@ -2266,7 +2266,7 @@ class TaskSessionRunner
 		gate.hasAgentSessionId = task.agentSessionId.length != 0;
 		gate.firstSubmissionAccepted = task.firstSubmissionAccepted;
 		gate.diskCleanupBusy = task.turns.busy || task.ending || task.turns.endRequested
-			|| task.tid in pendingDiskExits_ || task.tid in endScans_;
+			|| task.tid in pendingExits_ || task.tid in endScans_;
 		gate.treeKilled = task.treeKilled;
 		gate.ending = task.ending || (task.processQueue !is null && task.processQueue.deadPending);
 		gate.resumeNeedsSessionId = (task.treeKilled || !writable) && !joining;
@@ -3116,7 +3116,7 @@ class TaskSessionRunner
 		}
 	}
 
-	enum KillAction { none, killProcess, terminateStartup, settleDrainingExit, settleDiskExit, closeForkSource, failWithoutProcess, cancelQueuedWake }
+	enum KillAction { none, killProcess, terminateStartup, settleDrainingExit, settlePendingExit, closeForkSource, failWithoutProcess, cancelQueuedWake }
 
 	struct KillPlan
 	{
@@ -3163,8 +3163,8 @@ class TaskSessionRunner
 			return KillPlan(cancelWake);
 		}
 
-		if (tid in pendingDiskExits_)
-			return KillPlan(KillAction.settleDiskExit, task.paused);
+		if (tid in pendingExits_)
+			return KillPlan(KillAction.settlePendingExit, task.paused);
 		if (task.status == TaskStatus.sleeping || task.hasPendingWait || (subtree && pauseStatus(task.status)))
 			return KillPlan(KillAction.failWithoutProcess, task.paused);
 		if (auto operation = tid in forkSourceOperations_)
@@ -3738,7 +3738,7 @@ public:
 		if (!pauseStatus(task.status))
 			return "Task is not in flight";
 		auto session = sessionForTask(tid);
-		if (task.ending || task.turns.endRequested || tid in pendingDiskExits_
+		if (task.ending || task.turns.endRequested || tid in pendingExits_
 			|| (task.processQueue !is null && task.processQueue.deadPending)
 			|| (session !is null && session.inputClosed))
 			return "Task is ending";
@@ -3960,7 +3960,7 @@ public:
 			if (!subtree && !sleeping)
 				endSessionToolCalls(tid, session);
 			break;
-		case KillAction.settleDiskExit:
+		case KillAction.settlePendingExit:
 			notifyOutboxStop(tid);
 			requestDead(tid).ignoreResult();
 			settlePendingExit(tid);
@@ -5087,9 +5087,9 @@ public:
 		auto sharedTmpRun = started.sharedTmpRun;
 		session.onExit = (int exitCode) {
 			sharedTmpRuns_.markExited(sharedTmpRun);
-			bool diskExitPending;
+			bool exitPending;
 			scope (exit)
-				if (!diskExitPending)
+				if (!exitPending)
 					sharedTmpRuns_.finish(sharedTmpRun);
 			auto stored = tid in sessions_;
 			if (stored is null || stored.session !is session)
@@ -5387,14 +5387,14 @@ public:
 			if (cleanExit && !current.treeKilled && consumerWaiting && !current.turns.failed)
 			{
 				beginYieldWindow(current);
-				const token = ++nextDiskGateToken_;
+				const token = ++nextGateToken_;
 				const incarnation = current.sessionIncarnation;
-				diskExitPending = true;
-				beginDiskExit(tid, PendingDiskExit(token,
+				exitPending = true;
+				beginPendingExit(tid, PendingExit(token,
 					current.history.lineage, current.status, exitCode, sharedTmpRun));
 				bool stillCurrent()
 				{
-					auto pending = tid in pendingDiskExits_;
+					auto pending = tid in pendingExits_;
 					if (pending !is null && pending.token == token)
 					{
 						if (exitStillAwaited(tid, *pending)
@@ -5411,10 +5411,10 @@ public:
 							ready();
 					}, {
 						auto exclusivity = sharedTmpRuns_.finish(sharedTmpRun);
-						removeDiskExit(tid);
+						removePendingExit(tid);
 						return exclusivity;
 					}, () => finishTaskExit(tid, exitCode, stderr),
-					(Exception e, string subject) => failDiskGateEvaluation(tid, e, subject));
+					(Exception e, string subject) => failGateEvaluation(tid, e, subject));
 				return;
 			}
 			finishTaskExit(tid, exitCode, stderr);
@@ -16626,9 +16626,9 @@ unittest
 
 	runner.sessions_.remove(task.tid);
 	assert(admitted(), "stopped root");
-	runner.pendingDiskExits_[task.tid] = TaskSessionRunner.PendingDiskExit.init;
-	assert(!admitted(), "pending disk exit");
-	runner.pendingDiskExits_.remove(task.tid);
+	runner.pendingExits_[task.tid] = TaskSessionRunner.PendingExit.init;
+	assert(!admitted(), "pending exit");
+	runner.pendingExits_.remove(task.tid);
 	runner.endScans_[task.tid] = TaskSessionRunner.EndScan.init;
 	assert(!admitted(), "End scan");
 	runner.endScans_.remove(task.tid);

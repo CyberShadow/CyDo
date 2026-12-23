@@ -6440,10 +6440,10 @@ unittest
 	checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, HistoryOwner.none, killAt: ClaudeUndoKill.probe);
 }
 
-@("Kill settling a disk exit during a held JSONL undo suppresses auto-resume")
+@("Kill settling a pending exit during a held JSONL undo suppresses auto-resume")
 unittest
 {
-	checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, HistoryOwner.none, killAt: ClaudeUndoKill.diskExit);
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, HistoryOwner.none, killAt: ClaudeUndoKill.pendingExit);
 }
 
 @("Rejected Git probe during a sessionless JSONL undo replies before the Alive transition")
@@ -6474,7 +6474,7 @@ unittest
 
 version (unittest) private enum ClaudeStopTail { unchanged, complete, partial, compacted }
 
-version (unittest) private enum ClaudeUndoKill { never, stop, probe, rewind, diskExit }
+version (unittest) private enum ClaudeUndoKill { never, stop, probe, rewind, pendingExit }
 
 version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeStopTail stopTail,
 	HistoryOwner owner = HistoryOwner.bound, string rewindFailure = null, bool holdDead = false,
@@ -6570,7 +6570,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	string[] replies;
 	enum probeFailure = "Git metadata probe rejected";
 	int autoResumes;
-	int diskExitCompletions;
+	int exitCompletions;
 	task.status = killAt == ClaudeUndoKill.rewind ? TaskStatus.failed : TaskStatus.active;
 	bool ownerStopped;
 	TaskSessionRunner runner;
@@ -6614,10 +6614,10 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 			task.status = to;
 		},
 		recordChildTerminal: (int) => false,
-		hasLiveBatchOwner: (int id) => id == tid && killAt == ClaudeUndoKill.diskExit,
+		hasLiveBatchOwner: (int id) => id == tid && killAt == ClaudeUndoKill.pendingExit,
 		finalizeCompletedSubTask: (int id) {
-			assert(id == tid && killAt == ClaudeUndoKill.diskExit);
-			++diskExitCompletions;
+			assert(id == tid && killAt == ClaudeUndoKill.pendingExit);
+			++exitCompletions;
 			task.status = TaskStatus.completed;
 			return true;
 		},
@@ -6843,7 +6843,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		assert(before == transcript ~ (waitForOwner || holdDead ? tail : ""));
 		assert(agent.calls == 0 && !exists(backupPath));
 
-		if (stopTail == ClaudeStopTail.complete && !holdRewind && killAt != ClaudeUndoKill.diskExit)
+		if (stopTail == ClaudeStopTail.complete && !holdRewind && killAt != ClaudeUndoKill.pendingExit)
 		{
 			queueUserWake();
 			assert(order == expected);
@@ -6855,15 +6855,15 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 			assert(runner.killTask(tid, true) is null && task.processQueue.deadPending);
 			assert(order == expected && readText(path) == before);
 		}
-		if (killAt == ClaudeUndoKill.diskExit)
+		if (killAt == ClaudeUndoKill.pendingExit)
 		{
 			assert(!task.processQueue.deadPending && !task.processQueue.alivePending);
-			runner.seedCleanPendingDiskExitForTest(tid, scratch.path);
-			assert(runner.killPlan(tid, true).action == TaskSessionRunner.KillAction.settleDiskExit);
+			runner.seedCleanPendingExitForTest(tid, scratch.path);
+			assert(runner.killPlan(tid, true).action == TaskSessionRunner.KillAction.settlePendingExit);
 			assert(runner.killTask(tid, true) is null);
 			drainNextTicks();
 			assert(task.processQueue.deadPending, "Kill must queue a separate Dead request behind undo");
-			assert(!runner.hasPendingDiskExit(tid) && diskExitCompletions == 1);
+			assert(!runner.hasPendingExit(tid) && exitCompletions == 1);
 			assert(task.status == TaskStatus.completed && replies.length == 0 && readText(path) == before);
 		}
 		if (rejectProbe)
@@ -6933,8 +6933,8 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 			if (rewindFailure is null)
 				expected ~= "auto-resume";
 		}
-		else if (killAt == ClaudeUndoKill.diskExit)
-			assert(!sent && wakeRejection is null && diskExitCompletions == 1 && task.status == TaskStatus.completed);
+		else if (killAt == ClaudeUndoKill.pendingExit)
+			assert(!sent && wakeRejection is null && exitCompletions == 1 && task.status == TaskStatus.completed);
 		else
 			assert(!sent && wakeRejection !is null);
 		assert(order == expected, toJson(order));
