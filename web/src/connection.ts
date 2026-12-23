@@ -20,6 +20,7 @@ import type {
   SetAskUserDraftRequest,
   SetDraftRequest,
   SetPermissionDraftRequest,
+  SetAgentDialogDraftRequest,
 } from "./generated/protocol";
 import type {
   AgnosticEvent,
@@ -748,6 +749,22 @@ export class Connection {
 
   sendAgentDialogResponse(response: AgentDialogResponseRequest) {
     return this.send(response);
+  }
+
+  setAgentDialogDraft(
+    tid: number,
+    dialogId: string,
+    draft: SetAgentDialogDraftRequest["draft"],
+    correlationId: string,
+  ) {
+    const request: SetAgentDialogDraftRequest = {
+      type: "set_agent_dialog_draft",
+      tid,
+      dialog_id: dialogId,
+      draft,
+      correlation_id: correlationId,
+    };
+    return this.send(request);
   }
 
   sendAgentDialogCancelTimeout(tid: number, dialogId: string) {

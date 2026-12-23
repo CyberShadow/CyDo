@@ -552,3 +552,49 @@ unittest
 	test.respond("form", AgentDialogResult.declined);
 	assert(test.session.answered.length == 0);
 }
+
+@("A draft replaces only the head's, and is replayed and removed with its dialog")
+unittest
+{
+	auto test = new DialogTest;
+	test.session.request(formDialog("first"));
+	test.session.request(formDialog("second"));
+	assert(test.frames[0].draft.json is null);
+
+	const first = JSONFragment(`{"name":"a"}`);
+	assert(test.backend.replaceAgentDialogDraft(test.tid, "second", first).isNull);
+	assert(test.backend.replaceAgentDialogDraft(test.tid, "stale", first).isNull);
+	assert(test.backend.replaceAgentDialogDraft(test.tid + 1, "first", first).isNull);
+	assert(test.replay()[0].draft.json is null);
+
+	assert(test.backend.replaceAgentDialogDraft(test.tid, "first", first).get.json == `{}`);
+	assert(test.replay()[0].draft.json == first.json);
+	assert(test.backend.replaceAgentDialogDraft(test.tid, "first", JSONFragment(`{"name":"ab"}`))
+		.get.json == first.json);
+	assert(test.replay()[0].draft.json == `{"name":"ab"}`);
+	// Without a countdown to stop, a write re-sends nothing.
+	assert(test.frames.length == 1);
+
+	test.respond("first", AgentDialogResult.cancelled);
+	assert(test.frames[$ - 1].dialog_id == "second" && test.frames[$ - 1].draft.json is null);
+	assert(test.backend.replaceAgentDialogDraft(test.tid, "first", first).isNull);
+	test.respond("second", AgentDialogResult.cancelled);
+	assert(test.backend.replaceAgentDialogDraft(test.tid, "second", first).isNull);
+}
+
+@("Writing a form's draft stops its countdown and re-sends it")
+unittest
+{
+	auto test = new DialogTest;
+	test.promptTimeout = 1.msecs;
+	test.session.request(formDialog("form"));
+	assert(test.frames[0].deadline_ms != 0);
+
+	assert(test.backend.replaceAgentDialogDraft(test.tid, "stale", JSONFragment(`{}`)).isNull);
+	assert(test.frames.length == 1);
+	test.backend.replaceAgentDialogDraft(test.tid, "form", JSONFragment(`{"name":"a"}`));
+	assert(test.frames.length == 2 && test.frames[1].deadline_ms == 0);
+	assert(test.frames[1].draft.json == `{"name":"a"}`);
+	socketManager.loop();
+	assert(test.session.expired.length == 0 && test.replay() == [test.frames[1]]);
+}

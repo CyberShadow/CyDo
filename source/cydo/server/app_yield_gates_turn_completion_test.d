@@ -1070,19 +1070,19 @@ unittest
 	assert(socket.sent.length == 1);
 	assertTaskWriteResult(socket.sent[0], remove, "This kind of task does not support drafts");
 
-	foreach (command; ["set_ask_user_draft", "set_permission_draft"])
+	foreach (command; ["set_ask_user_draft", "set_permission_draft", "set_agent_dialog_draft"])
 	{
 		app.handleWsMessage(socket.client, toJson(WsMessage(type: to!WsRequestType(command), tid: tid)));
 		assert(jsonParse!ErrorMessage(socket.sent[$ - 1]).message == "This kind of task does not support answering prompts");
 	}
-	assert(socket.sent.length == 3);
+	assert(socket.sent.length == 4);
 
 	bool replied;
 	app.uploadDraftImage(tid, uploaded, "new.png", "image/png", png, (DraftImageUploadResult result) {
 		assert(result.status == HttpStatusCode.Forbidden);
 		replied = true;
 	});
-	assert(replied && socket.sent.length == 3);
+	assert(replied && socket.sent.length == 4);
 	assert(task.draftImages == [DraftImage(existing, "existing.png", "image/png")]);
 	assert(!app.persistence.loadDraftImage(tid, existing).isNull);
 	assert(app.persistence.loadDraftImage(tid, uploaded).isNull);

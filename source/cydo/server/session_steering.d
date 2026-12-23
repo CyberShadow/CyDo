@@ -71,7 +71,7 @@ Nullable!TaskAction commandAction(string command, bool revertConversation = true
 		return Nullable!TaskAction(TaskAction.configure);
 	case WsRequestType.permission_prompt_response, WsRequestType.permission_prompt_cancel_timeout,
 		WsRequestType.ask_user_response, WsRequestType.agent_dialog_response, WsRequestType.agent_dialog_cancel_timeout,
-		WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft:
+		WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft, WsRequestType.set_agent_dialog_draft:
 		return Nullable!TaskAction(TaskAction.respond);
 	case WsRequestType.approve_retry:
 		return Nullable!TaskAction(TaskAction.approve_retry);
@@ -113,6 +113,7 @@ bool hasOptionalWriteResult(string command)
 {
 	return command == WsRequestType.set_draft || command == WsRequestType.remove_draft_images
 		|| command == WsRequestType.set_ask_user_draft || command == WsRequestType.set_permission_draft
+		|| command == WsRequestType.set_agent_dialog_draft
 		|| command == WsRequestType.resume || command == WsRequestType.request_mcp_status
 		|| command == WsRequestType.mcp_reconnect || command == WsRequestType.mcp_toggle;
 }

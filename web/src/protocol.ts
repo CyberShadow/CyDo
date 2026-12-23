@@ -90,6 +90,7 @@ export type {
   AskUserQuestionDraft,
   AskUserQuestionDraftAnswer,
   AskUserDraftUpdatedMessage,
+  AgentDialogDraftUpdatedMessage,
   DraftImage,
   DraftImageList,
   DraftImageUploadResponse,

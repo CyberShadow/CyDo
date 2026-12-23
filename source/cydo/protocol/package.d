@@ -2036,6 +2036,7 @@ enum WsRequestType : string
 	agent_dialog_cancel_timeout = "agent_dialog_cancel_timeout",
 	set_ask_user_draft = "set_ask_user_draft",
 	set_permission_draft = "set_permission_draft",
+	set_agent_dialog_draft = "set_agent_dialog_draft",
 	@WireSemantics("A missing correlation_id closes the connection. The sender alone receives one task_write_result: success when the answer settles the head permission prompt, error Permission prompt is no longer active when it does not, or the task's admission refusal.")
 	permission_prompt_response = "permission_prompt_response",
 	permission_prompt_cancel_timeout = "permission_prompt_cancel_timeout",
@@ -2358,6 +2359,28 @@ struct PermissionDraftUpdatedMessage
 	string tool_use_id;
 	PermissionPromptDraft old_draft;
 	PermissionPromptDraft new_draft;
+}
+
+@WireSemantics(`Replaces the draft of the current head form dialog; stale IDs are
+ignored. A draft write is an edit, so it stops the countdown. A correlated
+task_write_result acknowledges it to its sender. Other subscribers receive an
+old/new draft update.`)
+struct SetAgentDialogDraftRequest
+{
+	string type = "set_agent_dialog_draft";
+	int tid;
+	string dialog_id;
+	@TSType("Record<string, string | boolean | string[] | null>") JSONFragment draft;
+	string correlation_id;
+}
+
+struct AgentDialogDraftUpdatedMessage
+{
+	string type = "agent_dialog_draft_updated";
+	int tid;
+	string dialog_id;
+	@TSType("Record<string, string | boolean | string[] | null>") JSONFragment old_draft;
+	@TSType("Record<string, string | boolean | string[] | null>") JSONFragment new_draft;
 }
 
 struct PermissionPromptTimeoutCancelledMessage
@@ -3021,6 +3044,12 @@ For form and url dialogs CyDo owns it: it is set when the dialog becomes visible
 	@JSONOptional string error;
 	@WireSemantics(`Sequence of the agent/dialog_source event that opened a form or url dialog, in the current history generation.`)
 	@JSONOptional Nullable!int source_seq;
+	@WireSemantics(`What the user has typed into a form dialog so far, by field key, kept
+in backend memory while the dialog is queued. Only edited fields are present, as
+their controls hold them, whether or not the value may be sent. A single choice
+left unselected is null, and input the browser cannot read is an empty string.
+Absent while nothing has been typed.`)
+	@JSONOptional @TSType("Record<string, string | boolean | string[] | null>") JSONFragment draft;
 }
 
 struct AgentDialogPayload

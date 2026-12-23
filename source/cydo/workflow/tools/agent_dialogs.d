@@ -3,7 +3,7 @@ module cydo.workflow.tools.agent_dialogs;
 import ae.sys.timing : TimerTask, setTimeout;
 import core.time : Duration, msecs;
 import cydo.agent.session : AgentDialog, agentDialogNowMs, AgentDialogOutcome, AgentDialogSession;
-import cydo.foundation.json : JSONFragment, JsonKind, jsonView, ownJson;
+import cydo.foundation.json : JSONFragment, JsonKind, jsonView, OwnedJSONFragment, ownJson;
 import cydo.protocol : AgentDialogKind, AgentDialogMessage, AgentDialogPayload, AgentDialogResponseRequest,
 	AgentDialogResult;
 import std.algorithm : any, canFind, countUntil;
@@ -21,6 +21,8 @@ final class AgentDialogs
 		/// CyDo's countdown, which starts once the dialog is visible.
 		Duration timeout;
 		bool dismissed;
+		/// What the user has typed into a form, unset until they type.
+		OwnedJSONFragment draft;
 	}
 
 	private Entry[][int] queues;
@@ -110,6 +112,18 @@ final class AgentDialogs
 		return index == 0;
 	}
 
+	/// Returns the replaced draft of the head, or null for a stale ID.
+	Nullable!OwnedJSONFragment replaceDraft(int tid, string id, JSONFragment draft)
+	{
+		auto queue = tid in queues;
+		if (queue is null || (*queue)[0].dialog.id != id)
+			return typeof(return).init;
+		auto head = &(*queue)[0];
+		auto old = head.draft.json.length ? head.draft : ownJson(JSONFragment("{}"));
+		head.draft = ownJson(draft);
+		return typeof(return)(old);
+	}
+
 	bool isHead(int tid, string id) const
 	{
 		auto queue = tid in queues;
@@ -136,11 +150,12 @@ final class AgentDialogs
 
 	AgentDialogPayload headPayload(int tid)
 	{
-		auto dialog = queues[tid][0].dialog;
+		auto head = queues[tid][0];
+		auto dialog = head.dialog;
 		return AgentDialogPayload(dialog.id, dialog.kind, dialog.title, dialog.message,
 			dialog.options, dialog.placeholder, dialog.deadlineMs, dialog.server,
 			dialog.fields, dialog.url, dialog.canDecline, dialog.error,
-			sourceSeq(tid, dialog.id));
+			sourceSeq(tid, dialog.id), JSONFragment(head.draft.json));
 	}
 
 	AgentDialogMessage head(int tid)
@@ -186,32 +201,30 @@ final class AgentDialogs
 				return;
 			break;
 		case AgentDialogResult.submitted:
-			if (kind != AgentDialogKind.form || response.value !is null || !isFormContent(response.content))
+			if (kind != AgentDialogKind.form || response.value !is null ||
+				!isFieldObject(response.content, JsonKind.boolean, JsonKind.number, JsonKind.string))
 				return;
 			break;
 		}
 		entry.session.respondDialog(response.dialog_id,
 			AgentDialogOutcome(response.outcome, response.value, ownJson(response.content)));
 	}
+}
 
-	/// Whether `content` is an object of the value types a form can answer with.
-	private static bool isFormContent(JSONFragment content)
-	{
-		if (!content.json.length || jsonView(content.json).type != JsonKind.object)
-			return false;
-		foreach (key, value; jsonView(content.json))
-			switch (value.type)
-			{
-				case JsonKind.boolean, JsonKind.number, JsonKind.string:
-					break;
-				case JsonKind.array:
-					foreach (item; value)
-						if (item.type != JsonKind.string)
-							return false;
-					break;
-				default:
+/// Whether `content` is an object whose values are string arrays or scalars of
+/// the given kinds.
+bool isFieldObject(JSONFragment content, scope const JsonKind[] scalars...)
+{
+	if (!content.json.length || jsonView(content.json).type != JsonKind.object)
+		return false;
+	foreach (key, value; jsonView(content.json))
+		if (value.type == JsonKind.array)
+		{
+			foreach (item; value)
+				if (item.type != JsonKind.string)
 					return false;
-			}
-		return true;
-	}
+		}
+		else if (!scalars.canFind(value.type))
+			return false;
+	return true;
 }

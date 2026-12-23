@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { HarnessClient } from "../../web/src/headless/client";
 import { extractResultText } from "../../web/src/toolResultFields";
 import type { TestBackend } from "../lib/backend";
@@ -729,6 +730,104 @@ harnessTest(
       action: "accept",
       content: { answer: "after" },
     });
+  },
+);
+
+// Claude-only: a form's draft lives on a pending CLI request.
+harnessTest(
+  "mirrors an in-progress form between clients and restores it",
+  { ...claude, cydoConfig: config("prompt_timeout: 60") },
+  async ({ client, agentType }) => {
+    installServer();
+    const tid = await client.createTask(
+      agentType,
+      callElicit({
+        mode: "form",
+        message: "Fill this in",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            name: { type: "string" },
+            flag: { type: "boolean" },
+            one: { type: "string", enum: ["r", "g"], default: "r" },
+            many: {
+              type: "array",
+              items: { type: "string", enum: ["a", "b"] },
+            },
+          },
+        },
+      }),
+      "blank",
+    );
+    const dialog = await pendingDialog(client, tid);
+    assert.deepEqual(dialog.draft, {});
+    assert.ok(dialog.deadline_ms);
+
+    const peer = new HarnessClient();
+    const late = new HarnessClient();
+    const draftShown = (holder: HarnessClient, draft: object) =>
+      holder.waitFor(`draft ${JSON.stringify(draft)}`, () => {
+        const shown = holder.tasks.get(tid)?.pendingAgentDialog;
+        return shown &&
+          isDeepStrictEqual(shown.draft, draft) &&
+          !shown.pendingDraftEdit
+          ? shown
+          : undefined;
+      });
+    try {
+      await peer.waitForTaskList();
+      await peer.reloadHistory(tid);
+      assert.equal(
+        (await pendingDialog(peer, tid)).dialog_id,
+        dialog.dialog_id,
+      );
+
+      const first = { name: "typed here", one: null };
+      client.setAgentDialogDraft(tid, first);
+      await draftShown(peer, first);
+      // Writing a draft is an edit, so it stops the countdown.
+      assert.equal((await draftShown(client, first)).deadline_ms, undefined);
+      await peer.waitFor(
+        "the countdown to stop for the peer",
+        () => !peer.tasks.get(tid)!.pendingAgentDialog!.deadline_ms,
+      );
+
+      const second = { ...first, flag: false, many: ["b"], name: "" };
+      peer.setAgentDialogDraft(tid, second);
+      await draftShown(client, second);
+      await draftShown(peer, second);
+
+      await late.waitForTaskList();
+      await late.reloadHistory(tid);
+      await draftShown(late, second);
+
+      client.disconnect();
+      await client.reconnect();
+      client.subscribeHistory(tid);
+      await client.waitForHistory();
+      await draftShown(client, second);
+
+      client.respondAgentDialog(tid, "submitted", {
+        content: { name: "sent" },
+      });
+      for (const holder of [peer, late])
+        await holder.waitFor(
+          "the form to close",
+          () => holder.tasks.get(tid)?.pendingAgentDialog === null,
+        );
+      await settled(client, tid);
+      await peer.reloadHistory(tid);
+      assert.equal(peer.tasks.get(tid)!.pendingAgentDialog, null);
+      assert.deepEqual(replies()[0]!.reply, {
+        action: "accept",
+        content: { name: "sent" },
+      });
+      peer.assertHealthy();
+      late.assertHealthy();
+    } finally {
+      peer.close();
+      late.close();
+    }
   },
 );
 

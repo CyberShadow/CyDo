@@ -41,5 +41,8 @@ export function usePromptDraftSave<Draft>(
       later(draft);
     },
     cancel: later.cancel,
+    flush() {
+      later.flush();
+    },
   };
 }

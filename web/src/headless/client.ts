@@ -30,7 +30,7 @@ import {
   canonicalUserTextFromDisplayMessage,
   systemMessageLabel,
 } from "../userText";
-import type { TaskState } from "../types";
+import type { AgentDialogDraft, TaskState } from "../types";
 import { normalizeParentTid } from "../taskFrames";
 import { toolIs } from "../toolIdentity";
 import { hangTimeout } from "../test-support/hangTimeout";
@@ -796,6 +796,26 @@ export class HarnessClient {
       dialog_id: dialog.dialog_id,
       outcome,
       ...answer,
+    });
+  }
+
+  setAgentDialogDraft(tid: number, draft: AgentDialogDraft) {
+    const dialog = this.tasks.get(tid)!.pendingAgentDialog!;
+    const correlation_id = crypto.randomUUID();
+    this.model.update(tid, (state) => ({
+      ...state,
+      pendingAgentDialog: {
+        ...dialog,
+        draft,
+        pendingDraftEdit: correlation_id,
+      },
+    }));
+    this.send({
+      type: "set_agent_dialog_draft",
+      tid,
+      dialog_id: dialog.dialog_id,
+      draft,
+      correlation_id,
     });
   }
 

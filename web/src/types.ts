@@ -433,8 +433,13 @@ export type ComposerSendBlock =
   | "unarchiving"
   | "archived";
 
+/** What has been typed into a form dialog, by field key. */
+export type AgentDialogDraft = NonNullable<AgentDialogMessage["draft"]>;
+
 /** The head of a task's dialog queue, with the answer sent from here. */
 export type PendingAgentDialog = AgentDialogMessage & {
+  draft: AgentDialogDraft;
+  pendingDraftEdit?: string;
   sending?: AgentDialogResult;
 };
 

@@ -1,3 +1,4 @@
+import { resetTaskForHistoryReplay } from "./historyReplayReset";
 import { recordStoredSubmission } from "./storedSubmissions";
 import {
   taskStateFromFixture,
@@ -2750,6 +2751,43 @@ it("restashes validated history without carrying over recovered drafts", () => {
   expect(awaiting.recoveredDraftSeq).toBe(0);
 });
 
+describe("a full replay with an unsaved answer being sent", () => {
+  const dialog = { dialog_id: "a", kind: "form" as const, title: "" };
+  const draft = { name: "typed" };
+  const replayed = () =>
+    resetTaskForHistoryReplay(
+      {
+        ...makeTaskState(tid),
+        pendingAgentDialog: {
+          type: "agent_dialog" as const,
+          tid,
+          ...dialog,
+          draft,
+          pendingDraftEdit: "c1",
+          sending: "submitted" as const,
+        },
+      },
+      0,
+    );
+
+  it("keeps the edit and its queued save when the dialog is still open", () => {
+    const next = applyTaskControl(replayed(), {
+      ...emptyTaskSnapshot,
+      agent_dialog: dialog,
+    });
+    // The queued save is cancelled if the draft object changes.
+    expect(next.pendingAgentDialog?.draft).toBe(draft);
+    expect(next.pendingAgentDialog?.pendingDraftEdit).toBe("c1");
+    expect(next.pendingAgentDialog?.sending).toBeUndefined();
+  });
+
+  it("drops the dialog when it has been settled", () => {
+    expect(
+      applyTaskControl(replayed(), emptyTaskSnapshot).pendingAgentDialog,
+    ).toBeNull();
+  });
+});
+
 it("shows a snapshot's dialog as not being sent", () => {
   const dialog = {
     dialog_id: "a",
@@ -2764,6 +2802,7 @@ it("shows a snapshot's dialog as not being sent", () => {
         type: "agent_dialog",
         tid,
         sending: "submitted",
+        draft: {},
         ...dialog,
       },
     },
@@ -2772,6 +2811,26 @@ it("shows a snapshot's dialog as not being sent", () => {
   expect(next.pendingAgentDialog).toEqual({
     type: "agent_dialog",
     tid,
+    draft: {},
     ...dialog,
   });
+});
+
+it("keeps a dialog's unsaved draft over a snapshot of the same dialog", () => {
+  const dialog = { dialog_id: "a", kind: "form" as const, title: "" };
+  const task = {
+    ...makeTaskState(tid),
+    pendingAgentDialog: {
+      type: "agent_dialog" as const,
+      tid,
+      ...dialog,
+      draft: { name: "mine" },
+      pendingDraftEdit: "c1",
+    },
+  };
+  const next = applyTaskControl(task, {
+    ...emptyTaskSnapshot,
+    agent_dialog: { ...dialog, draft: { name: "theirs" } },
+  });
+  expect(next.pendingAgentDialog).toEqual(task.pendingAgentDialog);
 });

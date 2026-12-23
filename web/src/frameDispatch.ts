@@ -41,6 +41,7 @@ const controlMessageTypes = {
   ask_user_draft_updated: true,
   permission_prompt: true,
   permission_draft_updated: true,
+  agent_dialog_draft_updated: true,
   permission_prompt_timeout_cancelled: true,
   draft_updated: true,
   draft_images_updated: true,

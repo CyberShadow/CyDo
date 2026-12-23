@@ -3204,7 +3204,7 @@ unittest
 		"permission_prompt_response": A.respond, "permission_prompt_cancel_timeout": A.respond,
 		"ask_user_response": A.respond, "agent_dialog_response": A.respond,
 		"agent_dialog_cancel_timeout": A.respond, "set_ask_user_draft": A.respond,
-		"set_permission_draft": A.respond, "approve_retry": A.approve_retry,
+		"set_permission_draft": A.respond, "set_agent_dialog_draft": A.respond, "approve_retry": A.approve_retry,
 		"set_archived": A.archive, "set_task_title": A.manage, "dismiss_attention": A.manage,
 		"delete_task": A.manage, "promote_task": A.promote,
 		"background_tool_call": A.background_tool_call,
@@ -3674,7 +3674,8 @@ unittest
 				bool found;
 				auto correlatedWrite = action == A.draft || action == A.configure || action == A.overrides || command == "resume"
 					|| command == "set_task_title" || command == "set_ask_user_draft"
-					|| command == "set_permission_draft" || command == "seal_draft"
+					|| command == "set_permission_draft" || command == "set_agent_dialog_draft"
+					|| command == "seal_draft"
 					|| command == "ask_user_response" || command == "permission_prompt_response"
 					|| action == A.send_now || action == A.disk_cleanup || mcpActions.canFind(action);
 				foreach (payload; fixture.socket.sent)

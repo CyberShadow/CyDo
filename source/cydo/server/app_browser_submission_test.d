@@ -3262,6 +3262,9 @@ unittest
 		case WsRequestType.set_permission_draft:
 			request.draft = JSONFragment(`{"reasonOpen":false,"reason":""}`);
 			break;
+		case WsRequestType.set_agent_dialog_draft:
+			request.draft = JSONFragment(`{}`);
+			break;
 		case WsRequestType.permission_prompt_response:
 			request.content = JSONFragment(toJson(`{"behavior":"allow"}`));
 			break;
@@ -3575,6 +3578,7 @@ unittest
 		case WsRequestType.delete_task: return Outcome(false, null, ["deleted"]);
 		case WsRequestType.ask_user_response, WsRequestType.set_ask_user_draft:
 			return Outcome(false, ["Question is no longer active"]);
+		case WsRequestType.set_agent_dialog_draft: return Outcome(false, ["Form is no longer open"]);
 		case WsRequestType.agent_dialog_response: return Outcome(false, null, ["dialog answered", "attention dismissed"]);
 		// No agent dialog is open for it to stop.
 		case WsRequestType.agent_dialog_cancel_timeout: return Outcome(false);

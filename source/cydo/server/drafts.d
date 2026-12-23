@@ -10,11 +10,12 @@ import std.typecons : Nullable;
 import ae.net.asockets : DisconnectType;
 import cydo.foundation.client : Client;
 import ae.sys.data : Data;
-import cydo.foundation.json : JSONFragment, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JsonKind, jsonParse, OwnedJSONFragment, toJson;
 
 import cydo.domain.tasks.model : TaskData;
 import cydo.protocol : DraftSaveTrigger, DraftUpdatedMessage, WsMessage, WsRequestType;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraft, AskUserQuestionDraftAnswer, PermissionDraftUpdatedMessage, PermissionPromptDraft;
+import cydo.workflow.tools.agent_dialogs : isFieldObject;
+import cydo.protocol : AgentDialogDraftUpdatedMessage, AskUserDraftUpdatedMessage, AskUserQuestionDraft, AskUserQuestionDraftAnswer, PermissionDraftUpdatedMessage, PermissionPromptDraft;
 
 package(cydo):
 
@@ -29,6 +30,8 @@ struct DraftSyncHost
 		AskUserQuestionDraft draft) replaceAskUserDraft;
 	Nullable!PermissionPromptDraft delegate(int tid, string toolUseId,
 		PermissionPromptDraft draft) replacePermissionDraft;
+	Nullable!OwnedJSONFragment delegate(int tid, string dialogId,
+		JSONFragment draft) replaceAgentDialogDraft;
 }
 
 final class DraftSync
@@ -85,6 +88,19 @@ final class DraftSync
 		host.finishTaskWrite(senderWs, json, null);
 	}
 
+	void setPromptDraft(Client ws, WsMessage json)
+	{
+		if (json.type == WsRequestType.set_ask_user_draft)
+			setAskUserDraft(ws, json);
+		else if (json.type == WsRequestType.set_permission_draft)
+			setPermissionDraft(ws, json);
+		else
+		{
+			assert(json.type == WsRequestType.set_agent_dialog_draft);
+			setAgentDialogDraft(ws, json);
+		}
+	}
+
 	void setAskUserDraft(Client ws, WsMessage json)
 	{
 		auto draft = parsePromptDraft!AskUserQuestionDraft(json.draft);
@@ -101,6 +117,17 @@ final class DraftSync
 		finishPromptDraft(ws, json, oldDraft.isNull ? null : toJson(PermissionDraftUpdatedMessage(
 			"permission_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)),
 			"Permission prompt is no longer active");
+	}
+
+	void setAgentDialogDraft(Client ws, WsMessage json)
+	{
+		enforce(isFieldObject(json.draft, JsonKind.null_, JsonKind.boolean, JsonKind.string),
+			"Invalid agent dialog draft");
+		auto oldDraft = host.replaceAgentDialogDraft(json.tid, json.dialog_id, json.draft);
+		finishPromptDraft(ws, json, oldDraft.isNull ? null : toJson(AgentDialogDraftUpdatedMessage(
+			"agent_dialog_draft_updated", json.tid, json.dialog_id,
+			JSONFragment(oldDraft.get.json), json.draft)),
+			"Form is no longer open");
 	}
 
 	/// `update` tells the other subscribers of an applied draft; null when the
@@ -278,6 +305,69 @@ unittest // Reject malformed permission drafts before passing them to the workfl
 		draft: JSONFragment(`{"reasonOpen":true,"reason":""}`)));
 	assert(replacements == [PermissionPromptDraft(true, "")]);
 	assert(broadcasts == 0);
+}
+
+unittest // Reject malformed form drafts before passing them to the workflow.
+{
+	import std.exception : assertThrown;
+
+	string[] replacements;
+	int broadcasts;
+	auto sync = new DraftSync(DraftSyncHost(
+		replaceAgentDialogDraft: (int tid, string dialogId, JSONFragment draft) {
+			assert(tid == 42 && dialogId == "form");
+			replacements ~= draft.json.idup;
+			return Nullable!OwnedJSONFragment.init;
+		},
+		sendToSubscribedExcept: (int, Client, Data) { broadcasts++; },
+	));
+	foreach (draft; [
+		null, `null`, `[]`, `"x"`, `1`, `true`,
+		`{"a":1}`, `{"a":{}}`, `{"a":[1]}`, `{"a":[null]}`, `{"a":[["b"]]}`, `{"a":"","b":1.5}`,
+	])
+		assertThrown(sync.setPromptDraft(null, WsMessage(type: WsRequestType.set_agent_dialog_draft,
+			tid: 42, dialog_id: "form", draft: JSONFragment(draft))), draft);
+	assert(replacements.length == 0);
+
+	enum accepted = [`{}`, `{"s":"","b":false,"one":null,"many":[]}`, `{"many":["a",""]}`];
+	foreach (draft; accepted)
+		sync.setPromptDraft(null, WsMessage(type: WsRequestType.set_agent_dialog_draft,
+			tid: 42, dialog_id: "form", draft: JSONFragment(draft)));
+	assert(replacements == accepted);
+	assert(broadcasts == 0);
+}
+
+@("A form draft write sends peers the old and new draft, and refuses a closed form")
+unittest
+{
+	import cydo.foundation.client : TestClient;
+	import cydo.foundation.json : ownJson;
+
+	auto sender = new TestClient;
+	scope (exit) sender.disconnect("test complete", DisconnectType.requested);
+	string[] changes;
+	auto sync = new DraftSync(DraftSyncHost(
+		replaceAgentDialogDraft: (int tid, string dialogId, JSONFragment draft) =>
+			dialogId == "form" ? Nullable!OwnedJSONFragment(ownJson(JSONFragment(`{"s":"old"}`)))
+				: Nullable!OwnedJSONFragment.init,
+		sendToSubscribedExcept: (int tid, Client except, Data data) {
+			assert(tid == 42 && except is sender);
+			changes ~= cast(string) data.unsafeContents.idup;
+		},
+		finishTaskWrite: (Client ws, WsMessage json, string error) {
+			assert(ws is sender && json.tid == 42);
+			changes ~= json.correlation_id ~ ":" ~ error;
+		},
+	));
+	foreach (dialogId; ["form", "closed"])
+		sync.setPromptDraft(sender, WsMessage(type: WsRequestType.set_agent_dialog_draft, tid: 42,
+			dialog_id: dialogId, correlation_id: dialogId, draft: JSONFragment(`{"s":"new"}`)));
+	assert(changes == [
+		`{"type":"agent_dialog_draft_updated","tid":42,"dialog_id":"form",`
+			~ `"old_draft":{"s":"old"},"new_draft":{"s":"new"}}`,
+		"form:",
+		"closed:Form is no longer open",
+	], changes.to!string);
 }
 
 @("Prompt draft writes acknowledge their edit after broadcasting to peers")

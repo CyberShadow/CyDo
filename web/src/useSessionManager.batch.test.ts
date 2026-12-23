@@ -3849,6 +3849,8 @@ describe("task event batches", () => {
           onUnsend: noop,
           onAgentDialogResponse: noop,
           onAgentDialogCancelTimeout: noop,
+          onAgentDialogDraftEdit: noop,
+          onAgentDialogDraftSave: noop,
           ordinaryDraftStore: manager.ordinaryDraftStore,
           draftImageUploads: createDraftImageUploads(vi.fn()),
           onAskUserDraftEdit: noop,

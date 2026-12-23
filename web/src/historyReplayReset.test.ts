@@ -1742,3 +1742,48 @@ describe("recovering user text from CyDo-framed history", () => {
     },
   );
 });
+
+describe("a form's draft across a history reset", () => {
+  const dialog: NonNullable<TaskState["pendingAgentDialog"]> = {
+    type: "agent_dialog",
+    tid: 1,
+    dialog_id: "form",
+    kind: "form",
+    title: "",
+    draft: { name: "typed" },
+  };
+  const unsaved = { ...dialog, pendingDraftEdit: "c1" };
+  const holding = (pendingAgentDialog: TaskState["pendingAgentDialog"]) => ({
+    ...makeTaskState(1),
+    pendingAgentDialog,
+  });
+
+  it("carries a form over a full replay", () => {
+    for (const shown of [dialog, unsaved])
+      expect(
+        resetTaskForHistoryReplay(holding(shown), 0).pendingAgentDialog,
+      ).toBe(shown);
+  });
+
+  it("keeps only an unsaved edit over a reload", () => {
+    expect(
+      resetTaskForReload(holding(unsaved), undefined).pendingAgentDialog,
+    ).toBe(unsaved);
+    expect(
+      resetTaskForReload(holding(dialog), undefined).pendingAgentDialog,
+    ).toBeUndefined();
+  });
+
+  it.each(["select", "confirm", "input", "url"] as const)(
+    "leaves a %s dialog to the snapshot",
+    (kind) => {
+      const task = holding({ ...dialog, kind, draft: {} });
+      expect(
+        resetTaskForHistoryReplay(task, 0).pendingAgentDialog,
+      ).toBeUndefined();
+      expect(
+        resetTaskForReload(task, undefined).pendingAgentDialog,
+      ).toBeUndefined();
+    },
+  );
+});

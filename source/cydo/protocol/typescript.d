@@ -311,11 +311,11 @@ alias ServerControlMessages = AliasSeq!(
 	ErrorMessage, UndoPreviewMessage, UndoResultMessage,
 	AgentDialogMessage,
 	TaskStateMessage, TaskStatusFileMessage, AskUserQuestionClearedMessage, PermissionPromptClearedMessage, AskUserQuestionMessage, AskUserDraftUpdatedMessage, PermissionPromptMessage,
-	PermissionPromptTimeoutCancelledMessage, PermissionDraftUpdatedMessage,
+	PermissionPromptTimeoutCancelledMessage, PermissionDraftUpdatedMessage, AgentDialogDraftUpdatedMessage,
 	DraftUpdatedMessage, DraftImagesUpdatedMessage, TaskWriteResultMessage, TaskMcpStatusMessage, TaskDiskUsageMessage,
 	ServerStatusMessage, TaskDeletedMessage, NoticesListMessage, AgentUsageMessage, ScanStatusMessage, QuestionEventLocationMessage);
 alias BrowserRequests = AliasSeq!(AgentDialogResponseRequest, AgentDialogCancelTimeoutRequest, RequestHistory, LocateQuestionEventRequest, UnsubscribeHistory, CreateTaskRequest, SetDraftRequest, SealDraftRequest, RecallOutboxItemRequest, SendNowRequest, RemoveDraftImagesRequest,
-	SetAskUserDraftRequest, SetPermissionDraftRequest, WsMessage, DeniedCall, RetryCommandInput,
+	SetAskUserDraftRequest, SetPermissionDraftRequest, SetAgentDialogDraftRequest, WsMessage, DeniedCall, RetryCommandInput,
 	AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptResponse);
 alias HttpPayloads = AliasSeq!(DirectoryListing, GitCommitView, GitFileDiff,
 	GitCommitSubjectsRequest, GitCommitSubjects, DraftImageUploadResponse, SessionInfo, RawHistorySource, WebSocketAttemptStatus,

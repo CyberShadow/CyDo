@@ -1,4 +1,5 @@
 import type { AgentFormField } from "./generated/protocol";
+import type { AgentDialogDraft } from "./types";
 
 /** What a form answers for one field. */
 export type AgentFormValue = NonNullable<AgentFormField["default"]>;
@@ -117,6 +118,31 @@ const unreadable: Record<string, string> = {
   date: "Enter a complete date",
   "date-time": "Enter a complete date and time",
 };
+
+/** How an input is drafted: what the browser cannot read is drafted empty. */
+export function draftValue(input: AgentFormInput): AgentDialogDraft[string] {
+  return input === null ? "" : (input ?? null);
+}
+
+/** The inputs showing `draft`. One that already holds its drafted value is
+ * left alone, so an unreadable input stays unreadable. */
+export function draftedInputs(
+  inputs: AgentFormInputs,
+  draft: AgentDialogDraft,
+): AgentFormInputs {
+  const changed = Object.entries(draft).filter(
+    ([key, value]) =>
+      JSON.stringify(draftValue(inputs[key])) !== JSON.stringify(value),
+  );
+  if (!changed.length) return inputs;
+  return Object.fromEntries([
+    ...Object.entries(inputs),
+    ...changed.map(([key, value]): [string, AgentFormInput] => [
+      key,
+      value ?? undefined,
+    ]),
+  ]);
+}
 
 /** A field's answer: the exact value to send, why there is none, or neither
  * while the field is unanswered. */

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  draftedInputs,
+  draftValue,
   formContent,
   readFormField,
   initialFormInputs,
@@ -292,5 +294,56 @@ it("sends a time the clocks skipped as the instant after the gap", () => {
   vi.stubEnv("TZ", "Europe/London");
   expect(readFormField(field("dt"), "2026-03-29T01:30")).toEqual({
     value: "2026-03-29T01:30:00.000Z",
+  });
+});
+
+describe("drafted inputs", () => {
+  it.each([
+    ["text", "abc", "abc"],
+    ["emptied text", "", ""],
+    ["unreadable text", null, ""],
+    ["a deselected choice", undefined, null],
+    ["an unchecked box", false, false],
+    ["choices", ["a"], ["a"]],
+  ])("drafts %s", (_name, input, draft) => {
+    expect(draftValue(input)).toEqual(draft);
+  });
+
+  it("keeps the defaults of fields the draft does not name", () => {
+    const fields = [
+      { ...field("dt"), default: "2026-01-02T03:04:05.321Z" },
+      { ...field("num"), default: 1.5 },
+      { ...field("zstr"), default: "abc" },
+    ];
+    const inputs = draftedInputs(initialFormInputs(fields), { zstr: "typed" });
+    expect(formContent(fields, inputs)).toEqual({
+      dt: "2026-01-02T03:04:05.321Z",
+      num: 1.5,
+      zstr: "typed",
+    });
+  });
+
+  it("applies deselection, unchecking and emptied choices", () => {
+    expect(
+      draftedInputs(
+        { one: "a", box: true, many: ["a"] },
+        { one: null, box: false, many: [] },
+      ),
+    ).toEqual({ one: undefined, box: false, many: [] });
+  });
+
+  it("leaves an unreadable input unreadable under its own draft", () => {
+    const inputs = { num: null, many: ["a"] };
+    expect(draftedInputs(inputs, { num: "", many: ["a"] })).toBe(inputs);
+    expect(draftedInputs(inputs, { num: "", many: [] }).num).toBeNull();
+  });
+
+  it("shows input another holder could not read as empty, not the default", () => {
+    const fields = [{ ...field("num"), default: 1.5 }];
+    const inputs = draftedInputs(initialFormInputs(fields), {
+      num: draftValue(null),
+    });
+    expect(inputs.num).toBe("");
+    expect(formContent(fields, inputs)).toEqual({});
   });
 });

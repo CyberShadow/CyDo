@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import { act } from "preact/test-utils";
-import { expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentDialogMessage } from "../generated/protocol";
 import { everyField } from "../test-support/agentFormFields";
 import { ownedRoots } from "../test-support/preactAct";
-import type { PendingAgentDialog } from "../types";
+import type { AgentDialogDraft, PendingAgentDialog } from "../types";
 import { AgentDialogForm } from "./AgentDialogForm";
 import { DevModeContext } from "../devMode";
 
@@ -16,7 +16,8 @@ function mountDialog(
 ) {
   const root = roots.create();
   const onResponse = vi.fn();
-  const dialog: AgentDialogMessage = {
+  const dialog: PendingAgentDialog = {
+    draft: {},
     type: "agent_dialog",
     tid: 7,
     dialog_id: "dialog",
@@ -30,6 +31,8 @@ function mountDialog(
       dialog={dialog}
       disabled={false}
       onResponse={onResponse}
+      onDraftEdit={vi.fn()}
+      onDraftSave={vi.fn()}
       onCancelTimeout={vi.fn()}
     />,
     root,
@@ -118,6 +121,8 @@ function mountElicitation(
   const root = roots.create();
   const onResponse = vi.fn();
   const onCancelTimeout = vi.fn();
+  const onDraftEdit = vi.fn();
+  const onDraftSave = vi.fn();
   const render = (changes: Partial<PendingAgentDialog> = {}) => {
     roots.render(
       <AgentDialogForm
@@ -129,18 +134,28 @@ function mountElicitation(
           server: "fx",
           message: "Please answer",
           can_decline: true,
+          draft: {},
           ...dialog,
           ...changes,
         }}
         disabled={false}
         onResponse={onResponse}
+        onDraftEdit={onDraftEdit}
+        onDraftSave={onDraftSave}
         onCancelTimeout={onCancelTimeout}
       />,
       root,
     );
   };
   render();
-  return { root, onResponse, onCancelTimeout, render };
+  return {
+    root,
+    onResponse,
+    onCancelTimeout,
+    onDraftEdit,
+    onDraftSave,
+    render,
+  };
 }
 
 const buttons = (root: HTMLElement) =>
@@ -459,10 +474,13 @@ it.each([
               can_decline: true,
               source_seq: 1,
               sending,
+              draft: {},
               ...request,
             }}
             disabled={false}
             onResponse={onResponse}
+            onDraftEdit={vi.fn()}
+            onDraftSave={vi.fn()}
             onCancelTimeout={vi.fn()}
           />
         </DevModeContext.Provider>,
@@ -521,3 +539,175 @@ it.each(["choice", "choices"] as const)(
     );
   },
 );
+
+const draft = {
+  "1": "drafted",
+  int: "",
+  bool: false,
+  enum1: null,
+  multi: ["b", "c"],
+};
+
+const checked = (root: HTMLElement) =>
+  root.querySelector<HTMLInputElement>('input[type="checkbox"]')!.checked;
+
+function expectDraftShown(root: HTMLElement) {
+  expect(control(root, "1").value).toBe("drafted");
+  expect(control(root, "int").value).toBe("");
+  // Not in the draft, so still the default.
+  expect(control(root, "Str").value).toBe("abc");
+  expect(checked(root)).toBe(false);
+  expect(pressed(root)).toEqual(["Red", "b", "c", "Bee"]);
+}
+
+it("restores what a draft holds", () => {
+  const { root } = mountElicitation({
+    kind: "form",
+    fields: everyField,
+    draft,
+  });
+  expectDraftShown(root);
+});
+
+it("shows a draft arriving from elsewhere without reporting an edit", () => {
+  const { root, render, onDraftEdit, onDraftSave, onCancelTimeout } =
+    mountElicitation({
+      kind: "form",
+      fields: everyField,
+      deadline_ms: Date.now() + 60_000,
+    });
+  render({ draft });
+  expectDraftShown(root);
+  expect(onDraftEdit).not.toHaveBeenCalled();
+  expect(onDraftSave).not.toHaveBeenCalled();
+  expect(onCancelTimeout).not.toHaveBeenCalled();
+});
+
+it("stays disabled when a draft arrives while sending", () => {
+  const { root, render } = mountElicitation({
+    kind: "form",
+    fields: everyField,
+    sending: "submitted",
+  });
+  render({ draft });
+  expectDraftShown(root);
+  expect(
+    Array.from(
+      root.querySelectorAll("input, button:not(.markdown-toggle-btn)"),
+      (element) => element.matches(":disabled"),
+    ),
+  ).not.toContain(false);
+});
+
+it("keeps typed contents when an answer is refused", () => {
+  const { root, render, onDraftEdit } = mountElicitation({
+    kind: "form",
+    fields: everyField,
+  });
+  type(root, "1", "taken");
+  render({ draft: { "1": "taken" }, sending: "submitted" });
+  render({ draft: { "1": "taken" }, error: "Name is taken" });
+  expect(alerts(root)).toEqual(["Name is taken"]);
+  expect(control(root, "1").value).toBe("taken");
+  expect(onDraftEdit).toHaveBeenCalledOnce();
+});
+
+it("does not overwrite unreadable input with its own draft", () => {
+  const { root, render, onDraftEdit } = mountElicitation({
+    kind: "form",
+    fields: everyField,
+  });
+  // jsdom cannot hold partial number text, so report it as the browser does.
+  const input = control(root, "int");
+  Object.defineProperty(input, "validity", { value: { badInput: true } });
+  const write = vi.spyOn(input, "value", "set");
+  void act(() => {
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(onDraftEdit).toHaveBeenLastCalledWith({ int: "" });
+  render({ draft: { int: "" } });
+  expect(write).not.toHaveBeenCalled();
+  click(root, "Submit");
+  expect(alerts(root)).toEqual(["Enter a whole number"]);
+});
+
+it("drafts every edited field on top of the current draft", () => {
+  const { root, render, onDraftEdit } = mountElicitation({
+    kind: "form",
+    fields: everyField,
+  });
+  type(root, "Str", "hello");
+  expect(onDraftEdit).toHaveBeenLastCalledWith({ zstr: "hello" });
+  render({ draft: { zstr: "hello" } });
+  click(root, "g");
+  expect(onDraftEdit).toHaveBeenLastCalledWith({ zstr: "hello", enum1: null });
+});
+
+describe("saving a draft", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // The owner of the form hands each edited draft back to it.
+  const mountOwned = () => {
+    const form = mountElicitation({ kind: "form", fields: everyField });
+    form.onDraftEdit.mockImplementation((draft: AgentDialogDraft) => {
+      form.render({ draft });
+    });
+    return form;
+  };
+
+  it("waits for typing to pause", () => {
+    const { root, onDraftSave } = mountOwned();
+    type(root, "1", "a");
+    void act(() => {
+      vi.advanceTimersByTime(499);
+    });
+    type(root, "1", "ab");
+    void act(() => {
+      vi.advanceTimersByTime(499);
+    });
+    expect(onDraftSave).not.toHaveBeenCalled();
+    void act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(onDraftSave).toHaveBeenCalledExactlyOnceWith({ "1": "ab" });
+  });
+
+  it.each(["r", "a"])("saves a click on %s at once", (label) => {
+    const { root, onDraftSave } = mountOwned();
+    click(root, label);
+    expect(onDraftSave).toHaveBeenCalledOnce();
+  });
+
+  it("saves a checkbox at once", () => {
+    const { root, onDraftSave } = mountOwned();
+    void act(() => {
+      root.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    });
+    expect(onDraftSave).toHaveBeenCalledExactlyOnceWith({ bool: false });
+  });
+
+  it("saves typed text before sending an answer", () => {
+    const { root, onDraftSave, onResponse } = mountOwned();
+    type(root, "1", "a");
+    click(root, "Dismiss");
+    expect(onDraftSave).toHaveBeenCalledExactlyOnceWith({ "1": "a" });
+    expect(onDraftSave.mock.invocationCallOrder[0]).toBeLessThan(
+      onResponse.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("drops a queued save once a draft from elsewhere replaces it", () => {
+    const { root, render, onDraftSave } = mountOwned();
+    type(root, "1", "a");
+    render({ draft: { "1": "theirs" } });
+    void act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(onDraftSave).not.toHaveBeenCalled();
+  });
+});

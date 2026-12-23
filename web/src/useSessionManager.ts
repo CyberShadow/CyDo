@@ -138,6 +138,7 @@ import {
   type OrdinaryDraftStore,
 } from "./ordinaryDraftStore";
 import type {
+  AgentDialogDraft,
   ComposerSendBlock,
   HistoryRequestKind,
   TaskState,
@@ -449,6 +450,16 @@ export interface TaskManager {
     tid: number,
     toolUseId: string,
     draft: PermissionPromptDraft,
+  ) => void;
+  editAgentDialogDraft: (
+    tid: number,
+    dialogId: string,
+    draft: AgentDialogDraft,
+  ) => void;
+  saveAgentDialogDraft: (
+    tid: number,
+    dialogId: string,
+    draft: AgentDialogDraft,
   ) => void;
   sendPermissionPromptCancelTimeout: (tid: number, toolUseId: string) => void;
   sendPermissionPromptResponse: (
@@ -1914,12 +1925,19 @@ export function useTaskManager(
               write.draft,
               correlation,
             )
-          : connRef.current?.setPermissionDraft(
-              tid,
-              promptId,
-              write.draft,
-              correlation,
-            );
+          : write.field === "pendingPermission"
+            ? connRef.current?.setPermissionDraft(
+                tid,
+                promptId,
+                write.draft,
+                correlation,
+              )
+            : connRef.current?.setAgentDialogDraft(
+                tid,
+                promptId,
+                write.draft,
+                correlation,
+              );
       if (!sent) writeOwnersRef.current.delete(correlation);
     },
     [],
@@ -3650,7 +3668,18 @@ export function useTaskManager(
           );
           break;
         }
-        case "agent_dialog":
+        case "agent_dialog": {
+          const task = findByTid(msg.tid);
+          if (!task) break;
+          commitObservedPromptEdits(
+            msg.tid,
+            applyTaskControl(task, msg),
+            ["pendingAgentDialog"],
+            "always",
+          );
+          break;
+        }
+        case "agent_dialog_draft_updated":
         case "ask_user_draft_updated":
         case "permission_draft_updated":
         case "permission_prompt_timeout_cancelled": {
@@ -5657,6 +5686,20 @@ export function useTaskManager(
     [savePromptDraft],
   );
 
+  const editAgentDialogDraft = useCallback(
+    (tid: number, dialogId: string, draft: AgentDialogDraft) => {
+      editPromptDraft(tid, dialogId, { field: "pendingAgentDialog", draft });
+    },
+    [editPromptDraft],
+  );
+
+  const saveAgentDialogDraft = useCallback(
+    (tid: number, dialogId: string, draft: AgentDialogDraft) => {
+      savePromptDraft(tid, dialogId, { field: "pendingAgentDialog", draft });
+    },
+    [savePromptDraft],
+  );
+
   const sendAgentDialogResponse = useCallback(
     (response: AgentDialogResponseRequest) => {
       if (!connRef.current?.sendAgentDialogResponse(response)) return;
@@ -6126,6 +6169,8 @@ export function useTaskManager(
     sendPermissionPromptResponse,
     editPermissionDraft,
     savePermissionDraft,
+    editAgentDialogDraft,
+    saveAgentDialogDraft,
     sendPermissionPromptCancelTimeout,
     editMessage,
     editRawEvent,

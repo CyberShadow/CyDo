@@ -2200,6 +2200,18 @@ public:
 		return null;
 	}
 
+	Nullable!OwnedJSONFragment replaceAgentDialogDraft(int tid, string dialogId,
+		JSONFragment draft)
+	{
+		auto oldDraft = agentDialogs_ is null ? Nullable!OwnedJSONFragment.init
+			: agentDialogs_.replaceDraft(tid, dialogId, draft);
+		if (oldDraft.isNull)
+			warningf("Ignoring stale agent dialog draft for task %s: %s", tid, dialogId);
+		else if (agentDialogs_.stopCountdown(tid, dialogId))
+			host_.sendAgentDialog(agentDialogs_.head(tid));
+		return oldDraft;
+	}
+
 	Nullable!PermissionPromptDraft replacePermissionDraft(int tid, string toolUseId,
 		PermissionPromptDraft draft)
 	{

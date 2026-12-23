@@ -28,7 +28,11 @@ import {
   resetTaskForReload,
   snapshotUserDrafts,
 } from "./historyReplayReset";
-import { applyPromptControl, applyPromptDraftUpdate } from "./promptControls";
+import {
+  applyPromptControl,
+  applyPromptDraftUpdate,
+  shownAgentDialog,
+} from "./promptControls";
 import {
   beginStoredFrame,
   historyUserIdentity,
@@ -81,6 +85,7 @@ export const controlDisposition = {
   ask_user_draft_updated: "task",
   permission_prompt: "task",
   permission_draft_updated: "task",
+  agent_dialog_draft_updated: "task",
   permission_prompt_timeout_cancelled: "task",
   task_deleted: "task",
   server_status: "global", // Sets dev mode and checks the frontend build ID.
@@ -138,6 +143,7 @@ export const subscriberOnlyControl = {
   ask_user_draft_updated: true,
   permission_prompt: true,
   permission_draft_updated: true,
+  agent_dialog_draft_updated: true,
   permission_prompt_timeout_cancelled: true,
   task_deleted: false,
 } satisfies Record<TaskControlType, boolean>;
@@ -181,6 +187,7 @@ export const heldDuringWarmLoad = {
   ask_user_draft_updated: false,
   permission_prompt: false,
   permission_draft_updated: false,
+  agent_dialog_draft_updated: false,
   permission_prompt_timeout_cancelled: false,
   server_status: false,
   catalog_key: false,
@@ -608,7 +615,11 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
           ...mcpSnapshotFields(working, msg.mcp_status),
           statusFile: msg.status_file,
           pendingAgentDialog: msg.agent_dialog
-            ? { ...msg.agent_dialog, type: "agent_dialog", tid: msg.tid }
+            ? shownAgentDialog(task.pendingAgentDialog, {
+                ...msg.agent_dialog,
+                type: "agent_dialog",
+                tid: msg.tid,
+              })
             : null,
           livePermissionMode: msg.permission_mode ?? undefined,
         },
@@ -670,6 +681,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       return applyPromptControl(task, msg);
     case "ask_user_draft_updated":
     case "permission_draft_updated":
+    case "agent_dialog_draft_updated":
       return applyPromptDraftUpdate(task, msg);
     case "task_history_resume": {
       assertHistoryReplyPhase("start", {

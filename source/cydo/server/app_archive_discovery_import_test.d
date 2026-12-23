@@ -1682,7 +1682,7 @@ unittest
 	foreach (command; ["create_task", "resume", "interrupt", "unsend_message", "send_now",
 		"background_tool_call", "compact_task", "close_stdin", "kill", "dismiss_attention", "fork_task", "undo_task",
 		"edit_message", "edit_raw_event", "set_archived", "set_draft", "delete_task",
-		"ask_user_response", "set_ask_user_draft", "set_permission_draft", "permission_prompt_response", "permission_prompt_cancel_timeout",
+		"ask_user_response", "set_ask_user_draft", "set_permission_draft", "set_agent_dialog_draft", "permission_prompt_response", "permission_prompt_cancel_timeout",
 		"approve_retry", "refresh_workspaces",
 		"set_task_title", "set_task_type", "set_entry_point", "set_agent_name", "request_task_types"])
 	{

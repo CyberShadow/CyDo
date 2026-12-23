@@ -1,3 +1,4 @@
+import type { AgentDialogDraft } from "./types";
 import type {
   AskUserQuestionDraft,
   AskUserQuestionDraftAnswer,
@@ -10,6 +11,21 @@ export function permissionDraftEquals(
   b: PermissionPromptDraft,
 ): boolean {
   return a.reasonOpen === b.reasonOpen && a.reason === b.reason;
+}
+
+export function agentDialogDraftEquals(
+  a: AgentDialogDraft,
+  b: AgentDialogDraft,
+): boolean {
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every(
+      (key) =>
+        Object.hasOwn(b, key) &&
+        JSON.stringify(a[key]) === JSON.stringify(b[key]),
+    )
+  );
 }
 
 export function askUserDraftEquals(

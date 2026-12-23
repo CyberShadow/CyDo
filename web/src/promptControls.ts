@@ -1,16 +1,23 @@
 import type {
+  AgentDialogDraftUpdatedMessage,
   AskUserDraftUpdatedMessage,
   AskUserQuestionDraft,
   ControlMessage,
   PermissionDraftUpdatedMessage,
   PermissionPromptDraft,
 } from "./protocol";
-import { askUserDraftEquals, permissionDraftEquals } from "./promptDrafts";
-import type { TaskState } from "./types";
+import type { AgentDialogMessage } from "./generated/protocol";
+import {
+  agentDialogDraftEquals,
+  askUserDraftEquals,
+  permissionDraftEquals,
+} from "./promptDrafts";
+import type { AgentDialogDraft, PendingAgentDialog, TaskState } from "./types";
 
 type PromptDrafts = {
   pendingAskUser: AskUserQuestionDraft;
   pendingPermission: PermissionPromptDraft;
+  pendingAgentDialog: AgentDialogDraft;
 };
 
 export type PromptField = keyof PromptDrafts;
@@ -23,6 +30,7 @@ const draftEquals: {
 } = {
   pendingAskUser: askUserDraftEquals,
   pendingPermission: permissionDraftEquals,
+  pendingAgentDialog: agentDialogDraftEquals,
 };
 
 type PromptEdit<Draft> = { promptId: string; draft: Draft };
@@ -52,7 +60,7 @@ export function livePrompt<Field extends PromptField>(
   const prompt = task[field];
   if (!prompt) return prompt;
   return {
-    promptId: prompt.toolUseId,
+    promptId: "dialog_id" in prompt ? prompt.dialog_id : prompt.toolUseId,
     draft: prompt.draft as PromptDrafts[Field],
     pendingDraftEdit: prompt.pendingDraftEdit,
   };
@@ -67,8 +75,9 @@ export function withPromptDraft<Field extends PromptField>(
   return { ...task, [field]: { ...task[field]!, ...state } };
 }
 
-/** The pending prompts a history reset carries over: all of them, or only
- * those with an edit still being written. */
+/** The pending prompts a history reset carries over: all that hold a draft, or
+ * only those with an edit still being written. A dialog without a draft comes
+ * back from the snapshot alone. */
 export function carriedPrompts(
   task: TaskState,
   which: "all" | "unsaved",
@@ -76,7 +85,12 @@ export function carriedPrompts(
   return Object.fromEntries(
     promptFields.map((field) => [
       field,
-      which === "all" || task[field]?.pendingDraftEdit
+      (
+        which === "all"
+          ? field !== "pendingAgentDialog" ||
+            task.pendingAgentDialog?.kind === "form"
+          : task[field]?.pendingDraftEdit
+      )
         ? task[field]
         : undefined,
     ]),
@@ -157,6 +171,22 @@ function retainPromptDraft<Draft>(
     : { draft };
 }
 
+/** The dialog a frame shows, keeping an edit still being written. */
+export function shownAgentDialog(
+  previous: PendingAgentDialog | null | undefined,
+  message: AgentDialogMessage,
+): PendingAgentDialog {
+  return {
+    ...message,
+    ...retainPromptDraft(
+      previous,
+      previous?.dialog_id,
+      message.dialog_id,
+      message.draft ?? {},
+    ),
+  };
+}
+
 // A write result, successful or refused, settles its own edit only.
 export function settlePromptDraft(
   task: TaskState,
@@ -193,11 +223,15 @@ export function applyPromptControl(
     const counting =
       shown?.dialog_id === message.dialog_id &&
       shown.deadline_ms !== message.deadline_ms;
-    const next =
-      counting && shown.sending
-        ? { ...message, sending: shown.sending }
-        : message;
-    return { ...task, pendingAgentDialog: message.dialog_id ? next : null };
+    const next = shownAgentDialog(shown, message);
+    return {
+      ...task,
+      pendingAgentDialog: !message.dialog_id
+        ? null
+        : counting && shown.sending
+          ? { ...next, sending: shown.sending }
+          : next,
+    };
   }
 
   const { tool_use_id } = message;
@@ -256,7 +290,10 @@ export function applyPromptControl(
 
 export function applyPromptDraftUpdate(
   task: TaskState,
-  message: AskUserDraftUpdatedMessage | PermissionDraftUpdatedMessage,
+  message:
+    | AskUserDraftUpdatedMessage
+    | PermissionDraftUpdatedMessage
+    | AgentDialogDraftUpdatedMessage,
 ): TaskState {
   const apply = <Field extends PromptField>(
     field: Field,
@@ -285,6 +322,13 @@ export function applyPromptDraftUpdate(
       return apply(
         "pendingPermission",
         message.tool_use_id,
+        message.old_draft,
+        message.new_draft,
+      );
+    case "agent_dialog_draft_updated":
+      return apply(
+        "pendingAgentDialog",
+        message.dialog_id,
         message.old_draft,
         message.new_draft,
       );

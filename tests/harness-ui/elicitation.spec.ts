@@ -1,12 +1,22 @@
 import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentDialogMessage } from "../../web/src/generated/protocol";
-import { enterSession, expect, sendMessage, test } from "./fixtures";
+import type {
+  AgentDialogMessage,
+  SetAgentDialogDraftRequest,
+} from "../../web/src/generated/protocol";
+import {
+  assistantText,
+  enterSession,
+  expect,
+  sendMessage,
+  test,
+  type Page,
+} from "./fixtures";
 
 const repo = "/tmp/cydo-test-workspace";
 const replyLog = join(repo, "elicitation-replies.jsonl");
 
-function installServer() {
+function installServer(env: Record<string, string> = {}) {
   const script = join(repo, "elicitation-mcp-fixture.mjs");
   copyFileSync("elicitation-mcp-fixture.mjs", script);
   writeFileSync(
@@ -16,7 +26,7 @@ function installServer() {
         fx: {
           command: process.execPath,
           args: [script],
-          env: { FIXTURE_LOG: replyLog },
+          env: { FIXTURE_LOG: replyLog, ...env },
         },
       },
     }),
@@ -201,3 +211,279 @@ test(
     });
   },
 );
+
+/** Follow the page's draft writes; `saved` is the newest one the server has
+ * acknowledged, unset while it still owes the answer. */
+function watchFrames(page: Page) {
+  let written: SetAgentDialogDraftRequest | undefined;
+  const acknowledged = new Set<string>();
+  let historiesReceived = 0;
+  page.on("websocket", (socket) => {
+    socket.on("framesent", ({ payload }) => {
+      const frame = JSON.parse(payload.toString()) as { type: string };
+      if (frame.type === "set_agent_dialog_draft")
+        written = frame as SetAgentDialogDraftRequest;
+    });
+    socket.on("framereceived", ({ payload }) => {
+      const frame = JSON.parse(payload.toString()) as {
+        type?: string;
+        correlation_id?: string;
+      };
+      if (frame.type === "task_write_result")
+        acknowledged.add(frame.correlation_id!);
+      if (frame.type === "task_history_end") historiesReceived++;
+    });
+  });
+  return {
+    saved: () =>
+      written && acknowledged.has(written.correlation_id)
+        ? written.draft
+        : undefined,
+    historiesReceived: () => historiesReceived,
+  };
+}
+
+test.describe("Form drafts", () => {
+  test.use({
+    cydoConfig: `default_agent: claude
+workspaces:
+  local:
+    root: ${repo}
+    permissions: {policy: ask, prompt_timeout: 3600}
+`,
+  });
+
+  // Claude-only: only Claude's driver handles MCP elicitation requests so far.
+  test(
+    "keeps typed answers across a reload, another tab and a permission prompt",
+    { tag: "@claude-only" },
+    async ({ page, context }) => {
+      const trigger = join(repo, "elicitation-trigger.json");
+      installServer({ ELICIT_TRIGGER: trigger });
+      const writes = watchFrames(page);
+      await enterSession(page);
+      await sendMessage(page, 'reply with "ready"');
+      await expect(assistantText(page, "ready")).toBeVisible();
+      // A tab that stops hearing from the server before the form is asked
+      // keeps its composer, so it can still send a message later.
+      let lagging = false;
+      const behind = await context.newPage();
+      await behind.routeWebSocket(
+        (url) => url.pathname === "/_/ws",
+        (browser) => {
+          const server = browser.connectToServer();
+          server.onMessage((payload) => {
+            if (!lagging) browser.send(payload);
+          });
+        },
+      );
+      await behind.goto(page.url());
+      await expect(assistantText(behind, "ready")).toBeVisible();
+      lagging = true;
+      // Asked outside any tool call, so no permission prompt precedes it.
+      const text = (title: string, more: object = {}) => ({
+        type: "string",
+        title,
+        ...more,
+      });
+      writeFileSync(
+        trigger,
+        JSON.stringify({
+          mode: "form",
+          message: "Take your time",
+          requestedSchema: {
+            type: "object",
+            properties: {
+              kept: text("Kept", { default: "untouched default" }),
+              edited: text("Edited", { default: "old value" }),
+              short: text("Short", { minLength: 5 }),
+              count: { type: "integer", title: "Count", default: 3 },
+              notify: { type: "boolean", title: "Notify" },
+            },
+          },
+        }),
+      );
+
+      const controls = (view: Page) => {
+        const form = view.locator(".agent-dialog-form");
+        return {
+          form,
+          kept: form.getByRole("textbox", { name: "Kept" }),
+          edited: form.getByRole("textbox", { name: "Edited" }),
+          short: form.getByRole("textbox", { name: "Short" }),
+          count: form.getByRole("spinbutton", { name: "Count" }),
+          notify: form.getByRole("checkbox", { name: "Notify" }),
+          submit: form.getByRole("button", { name: "Submit" }),
+        };
+      };
+      const { form, kept, edited, short, count, notify, submit } =
+        controls(page);
+      const badInput = () =>
+        count.evaluate(
+          (input) => (input as HTMLInputElement).validity.badInput,
+        );
+      const typePartialNumber = async () => {
+        await count.click();
+        await page.keyboard.press("Control+a");
+        await page.keyboard.type("1e");
+      };
+      const typed = { edited: "new value", short: "ab" };
+
+      await edited.fill(typed.edited);
+      await short.fill(typed.short);
+      await typePartialNumber();
+      await expect.poll(writes.saved).toEqual({ ...typed, count: "" });
+      expect(await badInput()).toBe(true);
+      await submit.click();
+      await expect(form.getByRole("alert")).toHaveText([
+        "At least 5 characters",
+        "Enter a whole number",
+      ]);
+      // The partial text is still there to be completed.
+      await count.focus();
+      await page.keyboard.press("End");
+      await page.keyboard.type("3");
+      await expect(count).toHaveValue("1e3");
+      expect(
+        await count.evaluate(
+          (input) => (input as HTMLInputElement).valueAsNumber,
+        ),
+      ).toBe(1000);
+      // Each wait names a draft that differs from the one saved before it.
+      await expect.poll(writes.saved).toEqual({ ...typed, count: "1e3" });
+      await typePartialNumber();
+      await expect.poll(writes.saved).toEqual({ ...typed, count: "" });
+
+      // A second tab shows the draft, and its edit reaches the first one.
+      const second = await context.newPage();
+      await second.goto(page.url());
+      const other = controls(second);
+      await expect(other.edited).toHaveValue(typed.edited);
+      await expect(other.short).toHaveValue(typed.short);
+      await expect(other.kept).toHaveValue("untouched default");
+      await expect(other.count).toHaveValue("");
+      await other.notify.check();
+      await expect(notify).toBeChecked();
+      // That update named the number empty, and left its partial text alone.
+      expect(await badInput()).toBe(true);
+      await second.close();
+
+      const expectTypedText = async () => {
+        await expect(edited).toHaveValue(typed.edited);
+        await expect(short).toHaveValue(typed.short);
+        await expect(kept).toHaveValue("untouched default");
+        await expect(notify).toBeChecked();
+        // What cannot be read is restored empty, not as the server's default.
+        await expect(count).toHaveValue("");
+        expect(await badInput()).toBe(false);
+      };
+      await page.reload();
+      await expectTypedText();
+
+      // A permission prompt takes the form's place.
+      await short.fill("abcdef");
+      typed.short = "abcdef";
+      await sendMessage(behind, "run command echo displaced > displaced.txt");
+      const permission = page.locator(".permission-prompt-form");
+      await expect(permission).toBeVisible();
+      await expect(form).toBeHidden();
+      await page.locator(".permission-allow-btn").click();
+      await expect(permission).toBeHidden();
+      await behind.close();
+      await expectTypedText();
+
+      await submit.click();
+      await expect(form).toBeHidden();
+      await expect
+        .poll(() => JSON.parse(readFileSync(replyLog, "utf8")) as unknown)
+        .toEqual({
+          message: "Take your time",
+          reply: {
+            action: "accept",
+            content: {
+              kept: "untouched default",
+              edited: typed.edited,
+              short: typed.short,
+              notify: true,
+            },
+          },
+        });
+    },
+  );
+});
+
+test.describe("Form drafts in a windowed history", () => {
+  test.use({
+    cydoConfig: `default_agent: claude
+ui:
+  history:
+    initial_events: 10
+workspaces:
+  local:
+    root: ${repo}
+    permissions: {policy: allow, prompt_timeout: 3600}
+`,
+  });
+
+  // Claude-only: only Claude's driver handles MCP elicitation requests so far.
+  test(
+    "keeps an unsaved answer while loading all history",
+    { tag: "@claude-only" },
+    async ({ page, context }) => {
+      const trigger = join(repo, "elicitation-trigger.json");
+      installServer({ ELICIT_TRIGGER: trigger });
+      const frames = watchFrames(page);
+      await enterSession(page);
+      const markers = ["first-turn", "second-turn", "third-turn", "last-turn"];
+      for (const marker of markers) {
+        await sendMessage(page, `reply with "${marker}"`);
+        await expect(assistantText(page, marker)).toBeVisible();
+      }
+      await page.reload();
+      const loadAll = page.getByTestId("history-load-all");
+      await expect(loadAll).toBeEnabled();
+      await expect(assistantText(page, markers[0]!)).toHaveCount(0);
+      writeFileSync(
+        trigger,
+        JSON.stringify({
+          mode: "form",
+          message: "Take your time",
+          requestedSchema: {
+            type: "object",
+            properties: { text: { type: "string", title: "Text" } },
+          },
+        }),
+      );
+      const answer = page
+        .locator(".agent-dialog-form")
+        .getByRole("textbox", { name: "Text" });
+      await expect(answer).toBeVisible();
+
+      // Stop the page's clock, so that the whole history arrives before the
+      // typed text is due to be saved.
+      const now = new Date();
+      await page.clock.install({ time: now });
+      await page.clock.pauseAt(new Date(now.getTime() + 60_000));
+      await answer.fill("Still typing");
+      const received = frames.historiesReceived();
+      await loadAll.click();
+      // The page applies frames in animation frames, which the stopped clock
+      // runs only when advanced: advance it once they have all arrived.
+      await expect.poll(frames.historiesReceived).toBeGreaterThan(received);
+      await page.clock.runFor(100);
+      await expect(assistantText(page, markers[0]!)).toBeVisible();
+      expect(frames.saved()).toBeUndefined();
+      await page.clock.runFor(600);
+      await page.clock.resume();
+      await expect.poll(frames.saved).toEqual({ text: "Still typing" });
+
+      const peer = await context.newPage();
+      await peer.goto(page.url());
+      await expect(
+        peer
+          .locator(".agent-dialog-form")
+          .getByRole("textbox", { name: "Text" }),
+      ).toHaveValue("Still typing");
+    },
+  );
+});

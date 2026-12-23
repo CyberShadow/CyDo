@@ -6,14 +6,17 @@ import {
   recoverPromptEdits,
   settlePromptDraft,
 } from "./promptControls";
-import type { AgentDialogMessage } from "./generated/protocol";
+import type {
+  AgentDialogDraftUpdatedMessage,
+  AgentDialogMessage,
+} from "./generated/protocol";
 import type {
   AskUserDraftUpdatedMessage,
   AskUserQuestionMessage,
   PermissionDraftUpdatedMessage,
   PermissionPromptMessage,
 } from "./protocol";
-import { makeTaskState } from "./types";
+import { makeTaskState, type TaskState } from "./types";
 
 const prompt: AskUserQuestionMessage = {
   type: "ask_user_question",
@@ -414,5 +417,130 @@ describe("a dialog whose answer is being sent", () => {
     ["the next dialog", { deadline_ms: 5 }, { dialog_id: "b" }],
   ])("is no longer sending after %s", (_name, before, after) => {
     expect(sendingAfter(before, after)).toBeUndefined();
+  });
+});
+
+describe("a form dialog's draft", () => {
+  const frame: AgentDialogMessage = {
+    type: "agent_dialog",
+    tid: 1,
+    dialog_id: "form",
+    kind: "form",
+    title: "",
+  };
+  const draftUpdate: AgentDialogDraftUpdatedMessage = {
+    type: "agent_dialog_draft_updated",
+    tid: 1,
+    dialog_id: "form",
+    old_draft: { name: "old", many: ["a"] },
+    new_draft: { name: "new", many: ["a"] },
+  };
+  const clean = applyPromptControl(base, {
+    ...frame,
+    draft: { many: ["a"], name: "old" },
+  });
+  const edit = { name: "mine" };
+  const edited: TaskState = {
+    ...clean,
+    pendingAgentDialog: {
+      ...clean.pendingAgentDialog!,
+      draft: edit,
+      pendingDraftEdit: "c1",
+    },
+  };
+  const draftOf = (task: TaskState) => task.pendingAgentDialog?.draft;
+
+  it("starts empty", () => {
+    expect(draftOf(applyPromptControl(base, frame))).toEqual({});
+  });
+
+  it("applies an update to the draft it replaces", () => {
+    expect(draftOf(applyPromptDraftUpdate(clean, draftUpdate))).toEqual(
+      draftUpdate.new_draft,
+    );
+  });
+
+  it.each<[string, TaskState, Partial<AgentDialogDraftUpdatedMessage>]>([
+    ["another previous value", clean, { old_draft: { name: "old" } }],
+    [
+      "another previous choice",
+      clean,
+      { old_draft: { name: "old", many: ["b"] } },
+    ],
+    ["another dialog", clean, { dialog_id: "stale" }],
+    ["a pending edit", edited, { old_draft: edit }],
+    ["no dialog", base, {}],
+  ])("ignores an update for %s", (_name, task, changes) => {
+    expect(applyPromptDraftUpdate(task, { ...draftUpdate, ...changes })).toBe(
+      task,
+    );
+  });
+
+  it("keeps a pending edit across a re-sent head", () => {
+    const next = applyPromptControl(edited, {
+      ...frame,
+      draft: { name: "theirs" },
+      error: "refused",
+    });
+    expect(next.pendingAgentDialog).toMatchObject({
+      draft: edit,
+      pendingDraftEdit: "c1",
+      error: "refused",
+    });
+  });
+
+  it("drops a pending edit when the next dialog is shown", () => {
+    const next = applyPromptControl(edited, { ...frame, dialog_id: "next" });
+    expect(draftOf(next)).toEqual({});
+    expect(next.pendingAgentDialog?.pendingDraftEdit).toBeUndefined();
+  });
+
+  it("takes later updates once its write settles", () => {
+    const settled = settlePromptDraft(edited, "c1");
+    expect(settled.pendingAgentDialog?.pendingDraftEdit).toBeUndefined();
+    expect(
+      draftOf(
+        applyPromptDraftUpdate(settled, { ...draftUpdate, old_draft: edit }),
+      ),
+    ).toEqual(draftUpdate.new_draft);
+  });
+
+  it("recovers an unsaved edit after a reconnect", () => {
+    const interrupted = interruptPromptEdits(edited, undefined);
+    expect(interrupted).toEqual({
+      pendingAgentDialog: { promptId: "form", draft: edit },
+    });
+    const result = recoverPromptEdits(
+      clean,
+      interrupted!,
+      ["pendingAgentDialog"],
+      () => "c2",
+    );
+    expect(result.task.pendingAgentDialog).toMatchObject({
+      draft: edit,
+      pendingDraftEdit: "c2",
+    });
+    expect(result.writes).toEqual([
+      {
+        field: "pendingAgentDialog",
+        promptId: "form",
+        draft: edit,
+        correlation: "c2",
+      },
+    ]);
+    expect(result.remaining).toBeUndefined();
+  });
+
+  it("discards an unsaved edit when another dialog took its place", () => {
+    const replaced = applyPromptControl(base, { ...frame, dialog_id: "next" });
+    const result = recoverPromptEdits(
+      replaced,
+      interruptPromptEdits(edited, undefined)!,
+      ["pendingAgentDialog"],
+      () => "c2",
+    );
+    expect(result.task).toBe(replaced);
+    expect(result.writes).toEqual([]);
+    expect(result.remaining).toBeUndefined();
   });
 });

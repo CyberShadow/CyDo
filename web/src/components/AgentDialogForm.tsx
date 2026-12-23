@@ -1,7 +1,9 @@
 import viewSourceIcon from "../icons/view-source-14.svg?raw";
-import { useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 
 import {
+  draftedInputs,
+  draftValue,
   formContent,
   initialFormInputs,
   readFormField,
@@ -13,7 +15,8 @@ import type {
   AgentDialogResponseRequest,
   AgentFormField,
 } from "../generated/protocol";
-import type { PendingAgentDialog } from "../types";
+import type { AgentDialogDraft, PendingAgentDialog } from "../types";
+import { usePromptDraftSave } from "../usePromptDraftSave";
 import { LocalFileContext } from "./LocalFileContext";
 import { Markdown } from "./Markdown";
 import { PromptCountdown } from "./PromptCountdown";
@@ -23,6 +26,8 @@ interface Props {
   dialog: PendingAgentDialog;
   disabled: boolean;
   onResponse: (response: AgentDialogResponseRequest) => void;
+  onDraftEdit: (draft: AgentDialogDraft) => void;
+  onDraftSave: (draft: AgentDialogDraft) => void;
   onCancelTimeout: (tid: number, dialogId: string) => void;
 }
 
@@ -49,9 +54,16 @@ function FormField({
   disabled: boolean;
   onInput: (input: AgentFormInput) => void;
 }) {
-  // Inputs are uncontrolled: the browser reports no value for one it cannot
-  // read, and writing that back would erase what the user typed.
+  // Text inputs are uncontrolled: the browser reports no value for one it
+  // cannot read, and writing that back would erase what the user typed. Only a
+  // value from elsewhere is written into them.
   const [initial] = useState(input);
+  const inputRef = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    const element = inputRef.current;
+    if (element && input !== null && element.value !== input)
+      element.value = input as string;
+  }, [input]);
   const numeric = field.type === "number" || field.type === "integer";
   const toggle = (value: string) => {
     if (field.type === "choice")
@@ -124,6 +136,7 @@ function FormField({
       )}
       {(field.type === "text" || numeric) && (
         <input
+          ref={inputRef}
           class="text-input"
           type={numeric ? "number" : (inputTypes[field.format ?? ""] ?? "text")}
           step={
@@ -158,13 +171,19 @@ export function AgentDialogForm({
   dialog,
   disabled,
   onResponse,
+  onDraftEdit,
+  onDraftSave,
   onCancelTimeout,
 }: Props) {
   const [selected, setSelected] = useState<string>();
   const [text, setText] = useState("");
   const [inputs, setInputs] = useState<AgentFormInputs>(() =>
-    initialFormInputs(dialog.fields ?? []),
+    draftedInputs(initialFormInputs(dialog.fields ?? []), dialog.draft),
   );
+  useLayoutEffect(() => {
+    setInputs((inputs) => draftedInputs(inputs, dialog.draft));
+  }, [dialog.draft]);
+  const save = usePromptDraftSave(dialog.draft, onDraftSave);
   const [submitted, setSubmitted] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
   const devMode = useDevMode();
@@ -179,6 +198,8 @@ export function AgentDialogForm({
     outcome: AgentDialogResponseRequest["outcome"],
     answer?: Pick<AgentDialogResponseRequest, "value" | "content">,
   ) => {
+    // A refused answer leaves the form open, with its draft up to date.
+    save.flush();
     onResponse({
       type: "agent_dialog_response",
       tid: dialog.tid,
@@ -195,9 +216,14 @@ export function AgentDialogForm({
     if (dialog.deadline_ms !== undefined)
       onCancelTimeout(dialog.tid, dialog.dialog_id);
   };
-  const editField = (key: string, input: AgentFormInput) => {
+  const editField = (field: AgentFormField, input: AgentFormInput) => {
     cancelTimeout();
-    setInputs((inputs) => ({ ...inputs, [key]: input }));
+    setInputs((inputs) => ({ ...inputs, [field.key]: input }));
+    const draft = { ...dialog.draft, [field.key]: draftValue(input) };
+    onDraftEdit(draft);
+    // Typing is saved once it pauses, a click right away.
+    if (field.type === "boolean" || field.options) save.now(draft);
+    else save.later(draft);
   };
 
   const submit = (form: HTMLFormElement) => {
@@ -301,7 +327,7 @@ export function AgentDialogForm({
                 error={submitted ? answers[index]!.error : undefined}
                 disabled={locked}
                 onInput={(input) => {
-                  editField(field.key, input);
+                  editField(field, input);
                 }}
               />
             ))}

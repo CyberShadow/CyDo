@@ -325,6 +325,7 @@ class App : CatalogObserver
 			finishTaskWrite: (ws, json, error) => clientHub.finishTaskWrite(ws, json, error),
 			replaceAskUserDraft: (tid, id, draft) => workflowTools.replaceAskUserDraft(tid, id, draft),
 			replacePermissionDraft: (tid, id, draft) => workflowTools.replacePermissionDraft(tid, id, draft),
+			replaceAgentDialogDraft: (tid, id, draft) => workflowTools.replaceAgentDialogDraft(tid, id, draft),
 		));
 		taskSettings = new TaskSettings(TaskSettingsHost(
 			reply: &clientHub.reply,
@@ -1536,8 +1537,7 @@ class App : CatalogObserver
 			case WsRequestType.delete_task:       handleDeleteTaskMsg(json); break;
 			case WsRequestType.ask_user_response: clientHub.finishTaskWrite(ws, json, workflowTools.handleAskUserResponse(json)); break;
 			case WsRequestType.agent_dialog_response, WsRequestType.agent_dialog_cancel_timeout: workflowTools.handleAgentDialogRequest(json.type, text); break;
-			case WsRequestType.set_ask_user_draft: draftSync.setAskUserDraft(ws, json); break;
-			case WsRequestType.set_permission_draft: draftSync.setPermissionDraft(ws, json); break;
+			case WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft, WsRequestType.set_agent_dialog_draft: draftSync.setPromptDraft(ws, json); break;
 			case WsRequestType.permission_prompt_response: clientHub.finishTaskWrite(ws, json, workflowTools.handlePermissionPromptResponse(json)); break;
 			case WsRequestType.permission_prompt_cancel_timeout: workflowTools.handlePermissionPromptTimeoutCancel(json); break;
 			case WsRequestType.approve_retry:     sessionSteering.approveRetry(ws, json); break;

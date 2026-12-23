@@ -14,7 +14,7 @@ import type {
   PermissionPromptResponse,
 } from "../protocol";
 import { PaneContext } from "../mountedPanes";
-import type { FileEdit, TaskState } from "../types";
+import type { AgentDialogDraft, FileEdit, TaskState } from "../types";
 import type { DraftImageUploads } from "../draftImageUploads";
 import { agentPickerReady } from "../draftReconciler";
 import type { ComponentProps, RefObject } from "preact";
@@ -170,6 +170,16 @@ interface SessionViewProps {
   ) => void;
   onAgentDialogResponse?: (response: AgentDialogResponseRequest) => void;
   onAgentDialogCancelTimeout?: (tid: number, dialogId: string) => void;
+  onAgentDialogDraftEdit?: (
+    tid: number,
+    dialogId: string,
+    draft: AgentDialogDraft,
+  ) => void;
+  onAgentDialogDraftSave?: (
+    tid: number,
+    dialogId: string,
+    draft: AgentDialogDraft,
+  ) => void;
   onAskUserResponse: (
     tid: number,
     toolUseId: string,
@@ -331,6 +341,8 @@ function SessionViewInner({
   onAskUserDraftSave,
   onAgentDialogResponse,
   onAgentDialogCancelTimeout,
+  onAgentDialogDraftEdit,
+  onAgentDialogDraftSave,
   onAskUserResponse,
   onPermissionPromptResponse,
   onPermissionDraftEdit,
@@ -1133,6 +1145,8 @@ function SessionViewInner({
         onAskUserDraftSave={onAskUserDraftSave}
         onAgentDialogResponse={onAgentDialogResponse}
         onAgentDialogCancelTimeout={onAgentDialogCancelTimeout}
+        onAgentDialogDraftEdit={onAgentDialogDraftEdit}
+        onAgentDialogDraftSave={onAgentDialogDraftSave}
         onAskUserResponse={onAskUserResponse}
         onPermissionDraftEdit={onPermissionDraftEdit}
         onPermissionDraftSave={onPermissionDraftSave}
@@ -1632,6 +1646,8 @@ type ComposerAreaProps = Pick<
   | "onAskUserDraftSave"
   | "onAgentDialogResponse"
   | "onAgentDialogCancelTimeout"
+  | "onAgentDialogDraftEdit"
+  | "onAgentDialogDraftSave"
   | "onAskUserResponse"
   | "onPermissionDraftEdit"
   | "onPermissionDraftSave"
@@ -1668,6 +1684,8 @@ const ComposerArea = memo(function ComposerArea({
   onAskUserDraftSave,
   onAgentDialogResponse,
   onAgentDialogCancelTimeout,
+  onAgentDialogDraftEdit,
+  onAgentDialogDraftSave,
   onAskUserResponse,
   onPermissionDraftEdit,
   onPermissionDraftSave,
@@ -1838,6 +1856,8 @@ const ComposerArea = memo(function ComposerArea({
     ) : task.agentDialog &&
       onAgentDialogResponse &&
       onAgentDialogCancelTimeout &&
+      onAgentDialogDraftEdit &&
+      onAgentDialogDraftSave &&
       !exportMode ? (
       <AgentDialogForm
         key={task.agentDialog.dialog_id}
@@ -1845,6 +1865,12 @@ const ComposerArea = memo(function ComposerArea({
         disabled={connectionStatus !== "connected"}
         onResponse={onAgentDialogResponse}
         onCancelTimeout={onAgentDialogCancelTimeout}
+        onDraftEdit={(draft) => {
+          onAgentDialogDraftEdit(tid, task.agentDialog!.dialog_id, draft);
+        }}
+        onDraftSave={(draft) => {
+          onAgentDialogDraftSave(tid, task.agentDialog!.dialog_id, draft);
+        }}
       />
     ) : exportMode || !task.canCompose ? null : (
       <>

@@ -436,6 +436,8 @@ function AppContent() {
     sendAskUserResponse,
     editPermissionDraft,
     savePermissionDraft,
+    editAgentDialogDraft,
+    saveAgentDialogDraft,
     sendPermissionPromptResponse,
     sendPermissionPromptCancelTimeout,
     editMessage,
@@ -1125,6 +1127,8 @@ function AppContent() {
                           onAskUserDraftEdit={editAskUserDraft}
                           onAskUserDraftSave={saveAskUserDraft}
                           onAgentDialogResponse={sendAgentDialogResponse}
+                          onAgentDialogDraftEdit={editAgentDialogDraft}
+                          onAgentDialogDraftSave={saveAgentDialogDraft}
                           onAgentDialogCancelTimeout={
                             sendAgentDialogCancelTimeout
                           }
