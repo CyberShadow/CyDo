@@ -1308,6 +1308,7 @@ static assert(isOwnedJson!CydoMeta);
 @WireSemantics("Introduces a content item.")
 @WireSemantics("Copilot MCP tool starts identify the server from mcpServerName and the tool from mcpToolName when supplied.")
 @WireSemantics("Antigravity unwraps valid call_mcp_tool calls into the target MCP tool's name, tool_server, tool_source, and Arguments input; malformed calls remain raw call_mcp_tool.")
+@WireSemantics("Antigravity can emit a mid-turn user_message item without correlation_id for user text CyDo did not send.")
 struct ItemStartedEvent
 {
 	string type = "item/started";

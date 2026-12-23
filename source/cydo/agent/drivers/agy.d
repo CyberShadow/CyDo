@@ -392,10 +392,11 @@ package(cydo.agent) final class AgyUpdateTranslator
 		resetTurnText();
 	}
 
-	TranslatedEvent[] userMessage(const ref AcpSessionUpdate upd, string rawJson)
+	TranslatedEvent[] userMessage(const ref AcpSessionUpdate upd, string rawJson, bool midTurn = false)
 	{
 		auto item = upd.contentItem();
-		auto historyBoundary = cuts_ is null ? HistoryBoundary.init : cuts_.takeUserBoundary(item.text);
+		auto historyBoundary = cuts_ is null
+			? HistoryBoundary.init : cuts_.takeUserBoundary(item.text, midTurn);
 		if (item.type == "text" && item.text.length > 0)
 		{
 			ItemStartedEvent ev;
@@ -1124,6 +1125,16 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		QueuedPrompt prompt;
 		AcpSentRequest sent;
 		bool steered;
+		/// Prompt texts that agy has not echoed back yet, in send order.
+		string[] unechoed;
+
+		bool takeEcho(string text)
+		{
+			if (!unechoed.length || unechoed[0] != text)
+				return false;
+			unechoed = unechoed[1 .. $];
+			return true;
+		}
 	}
 
 	static foreach (field; FieldNameTuple!PromptRequest)
@@ -1164,7 +1175,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private Nullable!ExecFailure execFailure_;
 	private Nullable!MemoryKill memoryKill_;
 	private Vec!QueuedPrompt pendingPrompts_;
-	private string pendingOwnerEcho_;
+	/// Matched live echoes that the next prompt row or turn result takes as source.
+	private string[] unplacedEchoes_;
 
 	private void delegate() onWorkerSpawned_;
 	private void delegate(string) onNativeSessionStarted_;
@@ -1635,8 +1647,12 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	{
 		auto request = new PromptRequest;
 		request.prompt = prompt;
+		auto blocks = promptBlocks(jsonParse!(ContentBlock[])(prompt.content.json));
+		foreach (ref block; blocks)
+			if (block.type == "text" && block.text.length > 0)
+				request.unechoed ~= block.text;
 		request.sent = server_.request("session/prompt",
-			toJson(AcpSessionPromptParams(server_.boundSessionId, promptBlocks(jsonParse!(ContentBlock[])(prompt.content.json)))),
+			toJson(AcpSessionPromptParams(server_.boundSessionId, blocks)),
 			(reply) { onPromptReply(request, reply); });
 		return request;
 	}
@@ -1678,10 +1694,9 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		auto raw = request.sent.raw;
 		if (steering)
 		{
-			raw = pendingOwnerEcho_.length > 0
-				? toJson([JSONFragment(raw), JSONFragment(pendingOwnerEcho_), JSONFragment(handoff)])
-				: toJson([JSONFragment(raw), JSONFragment(handoff)]);
-			pendingOwnerEcho_ = null;
+			raw = toJson([JSONFragment(raw)] ~ unplacedEchoes_.map!(echo => JSONFragment(echo)).array
+				~ JSONFragment(handoff));
+			unplacedEchoes_ = null;
 			foreach (ev; translator_.closeOpenRow())
 				output_.publish(ev);
 			if (resumeSessionId_.length == 0)
@@ -1710,6 +1725,18 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		output_.publish(echo);
 		if (!steering)
 			output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), null, AbsTime.init, 0));
+	}
+
+	/// Publish a live user message that no CyDo submission accounts for.
+	private void publishUnmatchedUserMessage(const ref AcpSessionUpdate upd, string raw)
+	{
+		if (resumeSessionId_.length == 0)
+			appendReplayAfterHeld(replayTranslator_.closeOpenRow()
+				~ replayTranslator_.userMessage(upd, raw, true));
+		foreach (ev; translator_.closeOpenRow() ~ translator_.userMessage(upd, raw, true))
+			output_.publish(ev);
+		scopeContentChanged_ = true;
+		notifyInputState();
 	}
 
 	private void onPromptReply(PromptRequest request, AcpReply reply)
@@ -1829,12 +1856,13 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		}
 		if (subagents_ !is null && !lost)
 			subagents_.settleAll(result);
-		if (pendingOwnerEcho_.length > 0)
+		if (unplacedEchoes_.length > 0)
 		{
-			rawResponse = rawResponse.length > 0
-				? toJson([JSONFragment(pendingOwnerEcho_), JSONFragment(rawResponse)])
-				: pendingOwnerEcho_;
-			pendingOwnerEcho_ = null;
+			auto sources = unplacedEchoes_.map!(echo => JSONFragment(echo)).array;
+			if (rawResponse.length > 0)
+				sources ~= JSONFragment(rawResponse);
+			rawResponse = toJson(sources);
+			unplacedEchoes_ = null;
 		}
 		scopeContentChanged_ = true;
 		output_.publish(TranslatedEvent(toJson(result), rawResponse));
@@ -2377,13 +2405,11 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		case AgyAdmission.turnOutput:
 			if (upd.sessionUpdate == "user_message_chunk")
 			{
-				if (!lifecycle_.admitsOwnerEcho)
-				{
-					protocolFailure("Antigravity produced turn output without a CyDo prompt (user_message_chunk)", raw);
-					return;
-				}
-				lifecycle_.ownerEchoed();
-				pendingOwnerEcho_ = raw;
+				auto item = upd.contentItem();
+				if (owner_.takeEcho(item.text) || (steer_ !is null && steer_.takeEcho(item.text)))
+					unplacedEchoes_ ~= raw;
+				else
+					publishUnmatchedUserMessage(upd, raw);
 				break;
 			}
 			if (resumeSessionId_.length == 0)
@@ -5334,8 +5360,27 @@ unittest
 	f.finish();
 }
 
-// agy 1.5.31 captures: three prompts queued before the session was bound.
+// agy 1.5.31 captures: three prompts queued before the session was bound. agy
+// can omit the echo of a steer, or send it on either side of the reply that
+// hands the turn over to that steer.
 version (unittest) private enum agyFirstOutput = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"outbox-first"},"messageId":"step-1"}}}`;
+
+version (unittest) private string agyEchoFrame(string text)
+{
+	return format(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":%s}}`,
+		agyBoundaryChunk("user", text));
+}
+
+version (unittest) private void assertAgyAlive(AgyLifecycleFixture f)
+{
+	import std.algorithm : canFind, map;
+	import std.array : array;
+
+	auto diagnostics = f.published("cydo/task_diagnostic")
+		.map!(event => translatedEventAs!TaskDiagnosticEvent(event.translated).body).array;
+	assert(diagnostics.length == 0, format("Session failed: %s", diagnostics));
+	assert(!f.methods.canFind("session/cancel"));
+}
 
 version (unittest) private void startAgyBurst(AgyLifecycleFixture f)
 {
@@ -5350,18 +5395,287 @@ version (unittest) private void startAgyBurst(AgyLifecycleFixture f)
 	assert(f.promptIds == [2L, 3]);
 }
 
-version (unittest) private void finishAgyBurst(AgyLifecycleFixture f)
+/// Returns the replies to the second and third prompts.
+version (unittest) private string[2] finishAgyBurst(AgyLifecycleFixture f)
 {
 	import std.algorithm : map;
 	import std.array : array;
 
-	f.replyTo(3, agyEndTurn);
-	f.replyTo(4, agyEndTurn);
+	string[2] replies = [f.replyTo(3, agyEndTurn), f.replyTo(4, agyEndTurn)];
 	assert(agyUserRows(f.events).map!(row => translatedEventAs!ItemStartedEvent(row.translated).text).array
 		== ["first", "second", "third"]);
 	assert(f.published("turn/result").length == 1);
 	f.session.end(EndMode.finishTurn);
 	f.finish();
+	return replies;
+}
+
+@("Antigravity accepts a steer echo before the handoff reply")
+unittest
+{
+	auto dir = TestDir("agy-steer-echo-before-handoff");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (success) f.assertWritesComplete();
+	auto echo = agyEchoFrame("second");
+	startAgyBurst(f);
+	f.conn.feed(echo);
+	socketManager.loop();
+	assertAgyAlive(f);
+	auto handoff = f.replyTo(2, agyEndTurn);
+	f.update("X");
+	assert(f.promptIds == [2L, 3, 4]);
+	assertAgyEcho(agyUserRows(f.events)[1], "second",
+		toJson([JSONFragment(f.sentLine(3)), JSONFragment(echo), JSONFragment(handoff)]), true);
+	auto replies = finishAgyBurst(f);
+	assert(f.published("turn/result")[0].raw == replies[1]);
+}
+
+@("Antigravity accepts a steer echo after the handoff reply with another steer written")
+unittest
+{
+	auto dir = TestDir("agy-steer-echo-after-handoff");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (success) f.assertWritesComplete();
+	auto echo = agyEchoFrame("second");
+	startAgyBurst(f);
+	feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call","toolCallId":"command","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"sleep 30"}}`);
+	f.replyTo(2, agyEndTurn);
+	assert(f.promptIds == [2L, 3, 4]);
+	f.conn.feed(echo);
+	socketManager.loop();
+	assertAgyAlive(f);
+	auto replies = finishAgyBurst(f);
+	assertAgyEcho(agyUserRows(f.events)[2], "third",
+		toJson([JSONFragment(f.sentLine(4)), JSONFragment(echo), JSONFragment(replies[0])]), true);
+}
+
+@("Antigravity releases the next steer on the echo of a handed-off prompt")
+unittest
+{
+	auto dir = TestDir("agy-steer-echo-releases");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (success) f.assertWritesComplete();
+	auto echo = agyEchoFrame("second");
+	startAgyBurst(f);
+	f.replyTo(2, agyEndTurn);
+	assert(f.promptIds == [2L, 3]);
+	f.conn.feed(echo);
+	socketManager.loop();
+	assert(f.promptIds == [2L, 3, 4]);
+	assertAgyAlive(f);
+	auto replies = finishAgyBurst(f);
+	assertAgyEcho(agyUserRows(f.events)[2], "third",
+		toJson([JSONFragment(f.sentLine(4)), JSONFragment(echo), JSONFragment(replies[0])]), true);
+}
+
+@("Antigravity matches live echoes to unechoed prompt text")
+unittest
+{
+	import std.algorithm : map;
+	import std.array : array;
+
+	static string[] rowTexts(AgyLifecycleFixture f)
+	{
+		return agyUserRows(f.events).map!(row => translatedEventAs!ItemStartedEvent(row.translated).text).array;
+	}
+
+	static void feed(AgyLifecycleFixture f, string[] frames...)
+	{
+		foreach (frame; frames)
+			f.conn.feed(frame);
+		socketManager.loop();
+		assertAgyAlive(f);
+	}
+
+	static AgyLifecycleFixture open(ref TestDir dir, ContentBlock[] content)
+	{
+		auto f = new AgyLifecycleFixture(dir.path);
+		bindAgy(f);
+		f.session.sendMessage(content).ignoreResult();
+		socketManager.loop();
+		return f;
+	}
+
+	static void finish(AgyLifecycleFixture f, string[] echoes)
+	{
+		auto reply = f.replyTo(f.promptIds[$ - 1], agyEndTurn);
+		auto sources = echoes.map!(echo => JSONFragment(echo)).array ~ JSONFragment(reply);
+		assert(f.published("turn/result")[0].raw == (echoes.length ? toJson(sources) : reply));
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+		f.assertWritesComplete();
+	}
+
+	{
+		// Owner and steer are both echoed before the handoff.
+		auto dir = TestDir("agy-echo-both");
+		auto f = new AgyLifecycleFixture(dir.path);
+		startAgyBurst(f);
+		auto owner = agyEchoFrame("first"), steer = agyEchoFrame("second");
+		feed(f, owner, steer);
+		assert(rowTexts(f) == ["first"]);
+		auto handoff = f.replyTo(2, agyEndTurn);
+		assertAgyEcho(agyUserRows(f.events)[1], "second", toJson([JSONFragment(f.sentLine(3)),
+			JSONFragment(owner), JSONFragment(steer), JSONFragment(handoff)]), true);
+		f.update("X");
+		finishAgyBurst(f);
+		f.assertWritesComplete();
+	}
+	{
+		// Equal texts are matched once per prompt.
+		auto dir = TestDir("agy-echo-equal");
+		auto f = open(dir, [ContentBlock("text", "same")]);
+		f.update("X");
+		sendAgy(f, "same").ignoreResult();
+		socketManager.loop();
+		feed(f, agyEchoFrame("same"), agyEchoFrame("same"));
+		assert(rowTexts(f) == ["same"]);
+		feed(f, agyEchoFrame("same"));
+		assert(rowTexts(f) == ["same", "same"]);
+		f.replyTo(2, agyEndTurn);
+		f.replyTo(3, agyEndTurn);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+		f.assertWritesComplete();
+	}
+	{
+		// Two text blocks around an image.
+		auto dir = TestDir("agy-echo-blocks");
+		ContentBlock image;
+		image.type = "image";
+		image.data = "aW1hZ2U=";
+		image.media_type = "image/png";
+		auto f = open(dir, [ContentBlock("text", "before"), image, ContentBlock("text", "after")]);
+		auto echoes = [agyEchoFrame("before"), agyEchoFrame("after")];
+		feed(f, echoes);
+		assert(rowTexts(f).length == 1);
+		finish(f, echoes);
+	}
+	{
+		// agy never echoes images, so an image-only prompt expects no text.
+		auto dir = TestDir("agy-echo-image");
+		ContentBlock image;
+		image.type = "image";
+		image.data = "aW1hZ2U=";
+		image.media_type = "image/png";
+		auto f = open(dir, [image]);
+		feed(f, agyEchoFrame("injected"));
+		assert(rowTexts(f) == [null, "injected"]);
+		finish(f, null);
+	}
+	{
+		// Matching is verbatim.
+		auto dir = TestDir("agy-echo-padded");
+		auto f = open(dir, [ContentBlock("text", "  x \n")]);
+		feed(f, agyEchoFrame("x"));
+		assert(rowTexts(f) == ["  x \n", "x"]);
+		auto echo = agyEchoFrame("  x \n");
+		feed(f, echo);
+		assert(rowTexts(f).length == 2);
+		finish(f, [echo]);
+	}
+}
+
+@("Antigravity publishes an unmatched live user message as its own row")
+unittest
+{
+	import std.algorithm : map;
+	import std.array : array;
+
+	auto dir = TestDir("agy-unmatched-row");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (success) f.assertWritesComplete();
+	bindAgy(f);
+	sendAgy(f, "owner").ignoreResult();
+	socketManager.loop();
+	feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call","toolCallId":"command","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"sleep 30"}}`);
+	bool accepted;
+	sendAgy(f, "steer").then((AgentSubmissionReceipt) { accepted = true; }).ignoreResult();
+	socketManager.loop();
+	auto injected = agyEchoFrame("injected");
+	f.conn.feed(injected);
+	socketManager.loop();
+
+	static void assertInjected(TranslatedEvent event, string raw)
+	{
+		auto row = translatedEventAs!ItemStartedEvent(event.translated);
+		assert(row.text == "injected" && !row.correlation_id.length && !row.is_steering);
+		assert(event.raw == raw);
+	}
+
+	auto rows = agyUserRows(f.events);
+	assert(rows.length == 2);
+	assertInjected(rows[1], injected);
+	assertAgyAlive(f);
+	feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call_update","toolCallId":"command","status":"completed","content":[{"type":"content","content":{"type":"text","text":"done"}}]}`);
+	assert(f.published("item/result").length == 1);
+	f.replyTo(2, agyEndTurn);
+	assert(accepted);
+
+	DriverHistory history;
+	f.read(() => f.session).then((DriverHistory h) { history = h; },
+		(Exception e) { assert(false, e.msg); }).ignoreResult();
+	socketManager.loop();
+	auto historyRows = agyUserRows(history.events);
+	assert(historyRows.map!(row => translatedEventAs!ItemStartedEvent(row.translated).text).array
+		== ["owner", "injected", "steer"]);
+	assertInjected(historyRows[1], injected);
+
+	f.replyTo(3, agyEndTurn);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
+@("Antigravity keeps fork boundaries around an unmatched user message")
+unittest
+{
+	auto dir = TestDir("agy-boundary-unmatched");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	auto stream = new AgyBoundaryFixture(f);
+	stream.prompt(`reply with "ONE"`);
+	stream.assistant("ONE", "step-1");
+	f.reply(agyEndTurn);
+	stream.prompt("probe text then tool");
+	stream.assistant("BEFORE-TOOL", "step-3");
+	enum tool = `"toolCallId":"call_mock_00001","name":"call_mcp_tool","rawInput":{"Arguments":{},"ServerName":"probe","ToolName":"block"}`;
+	enum completed = tool ~ `,"status":"completed","rawOutput":"probe tool result marker"}`;
+	stream.update(`{"sessionUpdate":"tool_call",` ~ tool ~ `,"status":"in_progress"}`,
+		`{"sessionUpdate":"tool_call",` ~ completed);
+	agyBoundaryUpdate(f.conn, "X", `{"sessionUpdate":"tool_call_update",` ~ completed);
+	stream.update(agyBoundaryChunk("user", `reply with "HOOKED"`));
+	stream.assistant("HOOKED", "step-6");
+	f.reply(agyEndTurn);
+	stream.prompt(`reply with "THREE"`);
+	stream.assistant("THREE", "step-8");
+	f.reply(agyEndTurn);
+	stream.check(["user ", "root stop through:step-1", "user before:step-1", "stop ", "user ",
+			"root stop through:step-6", "user before:step-6", "root stop through:step-8"],
+		["user ", "root stop through:step-1", "user before:step-1", "root stop through:step-3",
+			"user before:step-3", "root stop through:step-6", "user before:step-6", "root stop through:step-8"]);
+}
+
+@("Antigravity fails on a user message outside a turn")
+unittest
+{
+	foreach (text; ["unknown", "owner"])
+	{
+		auto dir = TestDir("agy-user-outside-turn");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		bindAgy(f);
+		sendAgy(f, "owner").ignoreResult();
+		socketManager.loop();
+		f.replyTo(2, agyEndTurn);
+		auto frame = agyEchoFrame(text);
+		f.conn.feed(frame);
+		socketManager.loop();
+		auto diagnostics = f.published("cydo/task_diagnostic");
+		assert(diagnostics.length == 1 && diagnostics[0].raw == frame);
+		assert(agyUserRows(f.events).length == 1);
+		assert(f.endings == [EndingCause.lost]);
+		f.finish();
+	}
 }
 
 @("Antigravity waits for turn output after a handoff without an open tool")
@@ -5787,8 +6101,7 @@ unittest
 		sendAgy(f, "steer").then((AgentSubmissionReceipt) { accepted = true; }).ignoreResult();
 		if (fail)
 		{
-			f.conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"unexpected"}}}}`);
-			socketManager.loop();
+			feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call","toolCallId":"unknown:call","name":"read_file","status":"in_progress"}`);
 			assert(f.published("cydo/task_diagnostic").length == 1);
 			assert(f.methods[$ - 1] == "session/cancel");
 		}
@@ -5847,7 +6160,7 @@ unittest
 	}
 }
 
-@("Antigravity rejects a second live owner echo")
+@("Antigravity publishes a repeated owner echo as its own row")
 unittest
 {
 	auto dir = TestDir("agy-duplicate-owner-echo");
@@ -5858,13 +6171,20 @@ unittest
 	socketManager.loop();
 	enum raw = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"owner"}}}}`;
 	f.conn.feed(raw);
-	assert(f.published("cydo/task_diagnostic").length == 0);
+	socketManager.loop();
+	assert(agyUserRows(f.events).length == 1);
+	// An open undo preview must be refreshed by the new row.
+	int scopeChanges;
+	(cast(AgySession) f.session).onNativeUndoScopeChanged = () { ++scopeChanges; };
 	f.conn.feed(raw);
 	socketManager.loop();
-	auto diagnostics = f.published("cydo/task_diagnostic");
-	assert(agyUserRows(f.events).length == 1 && diagnostics.length == 1 && diagnostics[0].raw == raw);
-	assert(f.methods[$ - 1] == "session/cancel");
-	f.replyTo(2, agyCancelled);
+	assert(scopeChanges == 1);
+	f.assertNativeHistorySampled();
+	auto rows = agyUserRows(f.events);
+	assert(rows.length == 2 && rows[1].raw == raw);
+	assertAgyAlive(f);
+	f.replyTo(2, agyEndTurn);
+	f.session.end(EndMode.finishTurn);
 	f.finish();
 }
 
@@ -7449,7 +7769,7 @@ unittest
 
 		auto beforeTurn = f.events.length;
 		feedUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"first"},"messageId":"step-1"}`);
-		feedUpdate(`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"mid-prompt"}}`);
+		feedUpdate(`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"go"}}`);
 		feedUpdate(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"second"},"messageId":"step-1"}`);
 		f.reply(`{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5}}`);
 
@@ -7459,7 +7779,7 @@ unittest
 			"completed", "stop", "turn/result",
 		]);
 		assert(f.published("cydo/task_diagnostic").length == 0);
-		assert(f.events[$ - 1].raw.canFind("mid-prompt"));
+		assert(f.events[$ - 1].raw.canFind("user_message_chunk"));
 
 		DriverHistory liveHist;
 		f.read(() => f.session).then((DriverHistory h) { liveHist = h; },

@@ -62,7 +62,7 @@ struct AgyWorkerLifecycle
 	private bool failed_;
 	private bool interrupted_;
 	private Nullable!long owner_, steer_;
-	private bool turnConfirmed_, ownerEchoed_, interruptOwed_, draining_;
+	private bool turnConfirmed_, interruptOwed_, draining_;
 
 	@property AgyPhase phase() const { return phase_; }
 	@property Nullable!AgyOp outstanding() const { return op_; }
@@ -115,7 +115,7 @@ struct AgyWorkerLifecycle
 		if (op == AgyOp.prompt)
 		{
 			assert(owner_.isNull && steer_.isNull);
-			interrupted_ = turnConfirmed_ = ownerEchoed_ = interruptOwed_ = draining_ = false;
+			interrupted_ = turnConfirmed_ = interruptOwed_ = draining_ = false;
 		}
 	}
 
@@ -160,7 +160,6 @@ struct AgyWorkerLifecycle
 		{
 			owner_ = steer_;
 			steer_.nullify();
-			ownerEchoed_ = false;
 			return AgyPromptOutcome(AgyPromptVerdict.handoff);
 		}
 		owner_.nullify();
@@ -194,17 +193,6 @@ struct AgyWorkerLifecycle
 			return false;
 		turnConfirmed_ = true;
 		return true;
-	}
-
-	@property bool admitsOwnerEcho() const
-	{
-		return op_ == AgyOp.prompt && steer_.isNull && !ownerEchoed_ && !failed_;
-	}
-
-	void ownerEchoed()
-	{
-		assert(admitsOwnerEcho);
-		ownerEchoed_ = true;
 	}
 
 	void opened()
@@ -555,23 +543,17 @@ unittest
 	assert(worker.next(true, true, true) == AgyStep.wait);
 }
 
-@("Antigravity classifies prompt replies and admits one echo per owner")
+@("Antigravity classifies prompt replies")
 unittest
 {
 	AgyWorkerLifecycle worker;
 	worker.leaseGranted();
 	worker.handshakeDone();
 	worker.opened();
-	assert(!worker.admitsOwnerEcho);
 	worker.beginPrompt(2);
-	assert(worker.admitsOwnerEcho);
-	worker.ownerEchoed();
-	assert(!worker.admitsOwnerEcho);
 	worker.confirmTurn();
 	worker.beginSteer(3);
-	assert(!worker.admitsOwnerEcho);
 	assert(worker.promptReplied(2, AgyPromptReply.result) == AgyPromptOutcome(AgyPromptVerdict.handoff));
-	assert(worker.admitsOwnerEcho);
 	worker.beginSteer(4);
 	assert(worker.promptReplied(4, AgyPromptReply.error) == AgyPromptOutcome(AgyPromptVerdict.rejected, true));
 	assert(worker.next(true, true, true) == AgyStep.steerPrompt);
@@ -580,10 +562,7 @@ unittest
 	worker.beginSteer(6);
 	assert(worker.promptReplied(3, AgyPromptReply.error) == AgyPromptOutcome(AgyPromptVerdict.handoff));
 	assert(worker.promptReplied(6, AgyPromptReply.result) == AgyPromptOutcome(AgyPromptVerdict.completed, false, true));
-	assert(worker.outstanding.isNull && !worker.admitsOwnerEcho);
-	worker.beginPrompt(7);
-	worker.fail();
-	assert(!worker.admitsOwnerEcho);
+	assert(worker.outstanding.isNull);
 }
 
 @("Antigravity drains failed prompt replies once in either order")

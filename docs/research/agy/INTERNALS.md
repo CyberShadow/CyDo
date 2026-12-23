@@ -63,8 +63,15 @@ tasks 66105 and 66140 recorded the reordered bursts.
 
 **Code**, the stream callback calls `MarkOwnInput` at `prompt.go:257`;
 `sendStepUpdatesForGen` tests `IsOwnInput` at `updates.go:286` before
-emitting user text. **Observed**, eight successful text blocker steers
-produced zero live user echoes. In seven message-ID trials, neither
+emitting user text. A steer can still be echoed live, because agy hands it to
+the backend before `FinishSteer` raises the count of expected own inputs
+(`prompt.go:152,160`, `turn.go:262,268`, `updates.go:290`). The echo has no ID
+and can come before or after the predecessor's reply (tasks 71693 and 71694).
+Eight successful text blocker steers produced zero live user echoes, but each
+of those runs held a tool open. That gives agy time to record the steer as its
+own input, so an echo is unlikely there. **Observed** in task
+71760, an echo repeats the text verbatim, with one chunk per non-empty text
+block and nothing for images. In seven message-ID trials, neither
 `params.messageId` nor `params._meta.messageId` propagated to received
 frames, provider contents or brain transcripts. The queue store's UUID is
 worker-generated (task 66131).
@@ -149,9 +156,10 @@ to the next prompt, including text plus PNG. None produced a tool update
 after the cancelled reply.
 
 The accepted steer's user row keeps the sent `session/prompt` request and
-the handoff reply as its raw source. If the outgoing prompt had a folded live
-echo, the same source includes that echo between the request and reply. A
-folded echo for the final owner is retained with the final turn result.
+the handoff reply as its raw source. CyDo folds a live user chunk that matches
+the next unechoed text of an outstanding prompt into the source of the next
+prompt row, between its request and reply, or else into the source of the turn
+result. Any other live user chunk during a turn becomes its own user row.
 
 A hard Kill after handoff can lose a steer before the model consumes it.
 In the continuation test in task 69188, agy acknowledged the handoff,
@@ -220,7 +228,9 @@ binding the fork with its regular `session/load` launch.
 gates command hooks in mock OAuth. The enabled blocker fixture in 65910
 exercised `SessionStart`, `PreInvocation`, `PostInvocation`, `PreToolUse`,
 `PostToolUse`, and `Stop`. A `PreInvocation` hook can return
-`injectSteps` and cause a model-visible user step with a live ACP echo.
+`injectSteps` and cause a model-visible user step with a live ACP echo,
+which CyDo shows as its own row. **Observed** in task 71835, forks split
+around that step as they do around a steer.
 A private `--add-dir` workspace with `.agents/hooks.json` can carry the
 hook while retaining the profile. In two new runs the second command hook
 saw the original prompt in `lastUserInput` and only that user input in the

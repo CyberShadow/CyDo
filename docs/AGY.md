@@ -110,6 +110,7 @@ Antigravity agents.
 
 - After reloading from Antigravity’s own history, a steered message appears where Antigravity read it. Live steers have no fork or undo actions. A steered message that follows assistant output gains those actions after reload.
 - The first prompt and any prompt after a turn with no assistant text or thought have no fork or undo action. You can cut before the prompt that first launched a native subagent. Its reply and all later rows have no cut. Antigravity's subagent tasks have no fork or undo actions.
+- A user message that did not come from CyDo, such as one injected by a hook, appears as its own message. It has no live fork or undo action.
 - Antigravity omits image-only prompts from native replay. A cut at such a prompt is available only in the live history.
 - A hard Kill or worker crash can lose a steer that Antigravity accepted but had yet to consume. A message still queued in CyDo returns to the composer when the worker stops.
 
