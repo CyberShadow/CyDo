@@ -1,8 +1,20 @@
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { serveStdio } from "./third-party-mcp-fixture.mjs";
 
 const [mode, path, initializeLog] = process.argv.slice(2);
+
+function publishMarker(path, value) {
+  const temporary = `${path}.tmp`;
+  writeFileSync(temporary, value);
+  renameSync(temporary, path);
+}
+
 switch (mode) {
   case "stdio":
     switch (readFileSync(path, "utf8").trim()) {
@@ -50,7 +62,7 @@ switch (mode) {
       response.end(JSON.stringify(metadata));
     });
     server.listen(0, "127.0.0.1", () => {
-      writeFileSync(path, `http://127.0.0.1:${server.address().port}/mcp\n`);
+      publishMarker(path, `http://127.0.0.1:${server.address().port}/mcp\n`);
     });
     break;
   }
