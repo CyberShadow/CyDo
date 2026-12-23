@@ -153,6 +153,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 		string rawToolName;
 		OpenToolState state;
 		size_t turn;
+		bool daemon;
 	}
 	// A bare failed update leaves a placeholder for one full failed follow-up.
 	// Both use the same record as the unfinished tool, regardless of cancellation
@@ -195,6 +196,21 @@ package(cydo.agent) final class AgyUpdateTranslator
 		return open !is null && open.state == OpenToolState.running;
 	}
 
+	/// Whether a tool proves that the current turn is still running. agy can
+	/// finish a turn while a daemon command is still running.
+	private bool holdsTurn(const ref OpenTool open) const
+	{
+		return open.state == OpenToolState.running && open.turn == turn_ && !open.daemon;
+	}
+
+	bool hasRunningToolInTurn() const
+	{
+		foreach (ref open; openTools_.byValue)
+			if (holdsTurn(open))
+				return true;
+		return false;
+	}
+
 	string toolName(const ref AcpSessionUpdate update) const
 	{
 		if (update.name.length)
@@ -210,7 +226,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 		if (update.sessionUpdate != "tool_call_update")
 			return false;
 		auto open = update.toolCallId in openTools_;
-		return open !is null && open.turn == turn_;
+		return open !is null && holdsTurn(*open);
 	}
 
 	bool acceptsTerminalToolUpdate(const ref AcpSessionUpdate upd) const
@@ -496,7 +512,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 				out_ ~= TranslatedEvent(toJson(resEv), rawJson, AbsTime.init, 0);
 			}
 			else
-				openTools_[callId] = OpenTool(upd.name, OpenToolState.running, turn_);
+				openTools_[callId] = OpenTool(upd.name, OpenToolState.running, turn_,
+					isDaemonCommand(upd.name, rawInput));
 			return out_;
 		}
 
@@ -559,6 +576,16 @@ package(cydo.agent) final class AgyUpdateTranslator
 				makeUnrecognizedEvent("unknown ACP sessionUpdate: " ~ upd.sessionUpdate),
 				rawJson, AbsTime.init, 0)];
 		}
+	}
+
+	private static bool isDaemonCommand(string rawToolName, JSONFragment rawInput)
+	{
+		@JSONPartial static struct RunCommandInput
+		{
+			bool IsDaemon;
+		}
+
+		return rawToolName == "run_command" && jsonParse!RunCommandInput(rawInput.json).IsDaemon;
 	}
 
 	private static struct AgyToolResult
@@ -1731,6 +1758,11 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			owner_.steered = true;
 			steer_ = null;
 			publishPromptEcho(owner_, reply.raw);
+			// The predecessor may have ended by itself, leaving this prompt to
+			// compete for the next turn. A tool holding the turn shows that it
+			// is still running.
+			if (!translator_.hasRunningToolInTurn)
+				lifecycle_.awaitTurnConfirmation();
 			break;
 		case AgyPromptVerdict.outOfOrder:
 			protocolFailure(failure.msg, reply.raw);
@@ -5291,13 +5323,215 @@ unittest
 	assert(f.promptIds == [2L, 3] && f.session.inputState == InputState.busy);
 	assert(agyUserRows(f.events).length == 1);
 	auto handoff2 = f.replyTo(2, agyEndTurn);
-	assert(f.promptIds == [2L, 3, 4] && f.session.inputState == InputState.busy);
+	assert(f.promptIds == [2L, 3] && f.session.inputState == InputState.busy);
 	assertAgyEcho(agyUserRows(f.events)[$ - 1], "first", toJson([JSONFragment(f.sentLine(3)), JSONFragment(handoff2)]), true);
+	f.update("X");
+	assert(f.promptIds == [2L, 3, 4]);
 	auto handoff3 = f.replyTo(3, agyEndTurn);
 	assertAgyEcho(agyUserRows(f.events)[$ - 1], "second", toJson([JSONFragment(f.sentLine(4)), JSONFragment(handoff3)]), true);
 	f.replyTo(4, agyEndTurn);
 	f.session.end(EndMode.finishTurn);
 	f.finish();
+}
+
+// agy 1.5.31 captures: three prompts queued before the session was bound.
+version (unittest) private enum agyFirstOutput = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"outbox-first"},"messageId":"step-1"}}}`;
+
+version (unittest) private void startAgyBurst(AgyLifecycleFixture f)
+{
+	f.start();
+	foreach (prompt; ["first", "second", "third"])
+		sendAgy(f, prompt).ignoreResult();
+	socketManager.loop();
+	f.reply(`{"sessionId":"X"}`);
+	assert(f.promptIds == [2L] && agyUserRows(f.events).length == 1);
+	f.conn.feed(agyFirstOutput);
+	socketManager.loop();
+	assert(f.promptIds == [2L, 3]);
+}
+
+version (unittest) private void finishAgyBurst(AgyLifecycleFixture f)
+{
+	import std.algorithm : map;
+	import std.array : array;
+
+	f.replyTo(3, agyEndTurn);
+	f.replyTo(4, agyEndTurn);
+	assert(agyUserRows(f.events).map!(row => translatedEventAs!ItemStartedEvent(row.translated).text).array
+		== ["first", "second", "third"]);
+	assert(f.published("turn/result").length == 1);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
+@("Antigravity waits for turn output after a handoff without an open tool")
+unittest
+{
+	foreach (output; [
+		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"next"},"messageId":"step-3"}`,
+		`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hmm"},"messageId":"step-3"}`,
+		`{"sessionUpdate":"tool_call","toolCallId":"next","name":"read_file","status":"in_progress","rawInput":{}}`,
+	])
+	{
+		auto dir = TestDir("agy-handoff-wait");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (success) f.assertWritesComplete();
+		startAgyBurst(f);
+		f.replyTo(2, agyEndTurn);
+		assert(f.promptIds == [2L, 3] && f.session.inputState == InputState.busy);
+		feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"usage_update","used":10,"size":100}`);
+		assert(f.promptIds == [2L, 3] && f.session.inputState == InputState.busy);
+		feedAgyRouteUpdate(f, "X", output);
+		assert(f.promptIds == [2L, 3, 4]);
+		assert(f.published("cydo/task_diagnostic").length == 0);
+		finishAgyBurst(f);
+	}
+}
+
+@("Antigravity does not count a tool from an earlier turn at a handoff")
+unittest
+{
+	auto dir = TestDir("agy-handoff-earlier-tool");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (success) f.assertWritesComplete();
+	bindAgy(f);
+	sendAgy(f, "zero").ignoreResult();
+	socketManager.loop();
+	feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call","toolCallId":"old","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"sleep 30"}}`);
+	f.replyTo(2, agyEndTurn);
+	foreach (prompt; ["first", "second", "third"])
+		sendAgy(f, prompt).ignoreResult();
+	socketManager.loop();
+	f.update("X");
+	assert(f.promptIds == [2L, 3, 4]);
+	f.replyTo(3, agyEndTurn);
+	assert(f.promptIds == [2L, 3, 4]);
+	feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call_update","toolCallId":"old","status":"completed","content":[{"type":"content","content":{"type":"text","text":"done"}}]}`);
+	assert(f.published("item/result").length == 1);
+	assert(f.promptIds == [2L, 3, 4]);
+	f.update("X");
+	assert(f.promptIds == [2L, 3, 4, 5]);
+	f.replyTo(4, agyEndTurn);
+	f.replyTo(5, agyEndTurn);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
+@("Antigravity sends the next steer at once while a root tool is open")
+unittest
+{
+	enum command = `{"sessionUpdate":"tool_call","toolCallId":"command","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"sleep 30"}}`;
+	enum daemon = `{"sessionUpdate":"tool_call","toolCallId":"daemon","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"sleep 30","IsDaemon":true}}`;
+	enum completed = `{"sessionUpdate":"tool_call_update","toolCallId":"command","status":"completed","content":[{"type":"content","content":{"type":"text","text":"done"}}]}`;
+
+	static struct Case
+	{
+		string[] updates;
+		bool atOnce;
+	}
+
+	foreach (testCase; [
+		Case([command], true),
+		Case([command, completed], false),
+		Case([daemon], false),
+		Case([daemon, command], true),
+	])
+	{
+		auto dir = TestDir("agy-handoff-open-tool");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (success) f.assertWritesComplete();
+		startAgyBurst(f);
+		foreach (update; testCase.updates)
+			feedAgyRouteUpdate(f, "X", update);
+		f.replyTo(2, agyEndTurn);
+		assert(f.promptIds == (testCase.atOnce ? [2L, 3, 4] : [2L, 3]), testCase.updates.to!string);
+		if (!testCase.atOnce)
+			f.update("X");
+		finishAgyBurst(f);
+	}
+}
+
+@("Antigravity does not release a steer on a leftover tool's later updates")
+unittest
+{
+	static struct Case
+	{
+		string[] beforeHandoff;
+		string later;
+		size_t results;
+	}
+
+	foreach (testCase; [
+		Case([`{"sessionUpdate":"tool_call","toolCallId":"daemon","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"sleep 30","IsDaemon":true}}`],
+			`{"sessionUpdate":"tool_call_update","toolCallId":"daemon","status":"completed","rawOutput":{"output":"done","exit_code":0}}`,
+			1),
+		// A bare failed update leaves a placeholder for its full follow-up.
+		Case([`{"sessionUpdate":"tool_call","toolCallId":"command","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"sleep 30"}}`,
+				`{"sessionUpdate":"tool_call_update","toolCallId":"command","status":"failed"}`],
+			`{"sessionUpdate":"tool_call_update","toolCallId":"command","status":"failed","rawOutput":{"output":"canceled","exit_code":-1}}`,
+			2),
+	])
+	{
+		auto dir = TestDir("agy-handoff-leftover-tool");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (success) f.assertWritesComplete();
+		startAgyBurst(f);
+		foreach (update; testCase.beforeHandoff)
+			feedAgyRouteUpdate(f, "X", update);
+		f.replyTo(2, agyEndTurn);
+		assert(f.promptIds == [2L, 3]);
+		feedAgyRouteUpdate(f, "X", testCase.later);
+		assert(f.published("item/result").length == testCase.results);
+		assert(f.promptIds == [2L, 3] && f.session.inputState == InputState.busy);
+		f.update("X");
+		assert(f.promptIds == [2L, 3, 4]);
+		finishAgyBurst(f);
+	}
+}
+
+@("Antigravity releases a steer after a daemon permission on the next model output")
+unittest
+{
+	auto dir = TestDir("agy-daemon-permission");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (success) f.assertWritesComplete();
+	bindAgy(f);
+	auto permissions = cast(PermissionPromptSession) f.session;
+	permissions.onPreToolUse = (ToolPermissionRequest) => ToolCallRuling(ToolCallDecision.allow);
+	sendAgy(f, "owner").ignoreResult();
+	socketManager.loop();
+	feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call","toolCallId":"wire-call","name":"run_command","status":"pending","rawInput":{"CommandLine":"sleep 30","IsDaemon":true}}`);
+	f.conn.feed(agyPermissionRequest(9, "run_command"));
+	socketManager.loop();
+	sendAgy(f, "steer").ignoreResult();
+	socketManager.loop();
+	feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call_update","toolCallId":"wire-call","status":"in_progress"}`);
+	assert(f.promptIds == [2L]);
+	f.update("X");
+	assert(f.promptIds == [2L, 3]);
+	f.replyTo(2, agyEndTurn);
+	f.replyTo(3, agyEndTurn);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
+@("Antigravity keeps a pending permission confirmation across a handoff with an open tool")
+unittest
+{
+	auto dir = TestDir("agy-handoff-permission");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (success) f.assertWritesComplete();
+	startAgyBurst(f);
+	auto permissions = cast(PermissionPromptSession) f.session;
+	permissions.onPreToolUse = (ToolPermissionRequest) => ToolCallRuling(ToolCallDecision.allow);
+	feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call","toolCallId":"wire-call","name":"read_file","status":"pending"}`);
+	f.conn.feed(agyPermissionRequest(9));
+	socketManager.loop();
+	f.replyTo(2, agyEndTurn);
+	assert(f.promptIds == [2L, 3] && f.session.inputState == InputState.busy);
+	feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call_update","toolCallId":"wire-call","status":"in_progress"}`);
+	assert(f.promptIds == [2L, 3, 4]);
+	finishAgyBurst(f);
 }
 
 @("Antigravity settles the steer receipt before a later result in the same read")

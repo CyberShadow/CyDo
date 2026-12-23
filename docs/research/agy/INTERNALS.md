@@ -69,10 +69,37 @@ produced zero live user echoes. In seven message-ID trials, neither
 frames, provider contents or brain transcripts. The queue store's UUID is
 worker-generated (task 66131).
 
-A handoff reply follows backend queue insertion. With one steer in flight,
-waiting for each handoff preserves send order in the queue. In task 69161
-all five sequential B, C, D runs preserved that order at the provider and
-in native replay. agy 1.5.31 supplied worker-generated `step-N` assistant
+The predecessor's reply means either a handoff or a natural end, and the
+protocol does not say which. A handoff reply follows backend queue
+insertion, so waiting for each one preserves send order: in task 69161 all
+five sequential B, C, D runs preserved it at the provider and in native
+replay. After a natural end, the waiting prompts compete for the free turn
+without order. `AcquireTurn` (`turn.go:136-166`) wakes its waiters and makes
+them retry, with no queue. **Observed** in task 71835 on 1.5.31, pinned to
+one CPU, with an owner prompt, a steer at its first text and a third prompt
+after the owner's reply:
+
+| Third prompt sent | Runs | Third answered before second |
+|:--|--:|--:|
+| At once | 302 | 200 |
+| After the next output | 219 | 0 |
+| At once, with a daemon command open | 65 | 25 |
+
+CyDo therefore writes the next prompt at once after a handoff reply only if a
+root tool that started in the current turn is still running, because the turn
+cannot have completed then. A daemon command does not count, and neither does
+a tool that a bare failed update has already closed. Otherwise CyDo waits for
+new current-turn output, and a later update from such a daemon or closed tool
+does not count as that output.
+
+**Observed** in task 71835, an ordinary command moved to the background
+(`WaitMsBeforeAsync`) holds the turn: `end_turn` came 7 ms after the
+follow-up output, once the command had finished. A daemon command
+(`IsDaemon: true` in the tool input) does not hold it: `end_turn` came 5 ms
+after the text, about 3.5 s before the command finished. When a daemon
+finishes while agy is idle, agy writes output outside any prompt.
+
+agy 1.5.31 supplied worker-generated `step-N` assistant
 message IDs. Initialize advertised `turnUsage`, and sampled usage updates
 reported it at `update._meta.antigravity.turnUsage`. The updated mock routed
 MCP calls through `call_mcp_tool` with kind `execute`. The old flat tool name

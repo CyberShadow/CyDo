@@ -87,7 +87,7 @@ Antigravity agents.
 | Feature | Supported |
 | --- | :---: |
 | Live sessions with text prompts and images | ✔ |
-| Prompts sent during a response | ✔ Delivered into the running turn, one at a time. If a root tool permission is awaiting your answer in CyDo, messages stay queued. CyDo waits for current-turn output after answering a root permission. A message that Antigravity refuses while opening a permission or waiting for an internal answer returns to the composer. |
+| Prompts sent during a response | ✔ Delivered into the running turn, one at a time. After one message is delivered, CyDo sends the next at once if a root tool from this turn is still running, otherwise after new output. A daemon command does not count as a running tool. If a root tool permission is awaiting your answer in CyDo, messages stay queued. CyDo waits for current-turn output after answering a root permission. A message that Antigravity refuses while opening a permission or waiting for an internal answer returns to the composer. |
 | Interrupt, end and resume, including after a CyDo restart | ✔ |
 | Importing existing Antigravity sessions | ✔ |
 | Conversation titles and inline reply chips | ✔ Uses Antigravity's native conversation title by default (set `native_titles: false` to use CyDo's generated titles instead). |
