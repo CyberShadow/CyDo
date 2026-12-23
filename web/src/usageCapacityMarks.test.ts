@@ -67,7 +67,6 @@ function segment(
   return {
     start: FIRST + first * DAY,
     end: FIRST + last * DAY,
-    fittedDays: last - first,
     provisional,
     averageMix: { value, range },
     raw: null,
@@ -114,9 +113,11 @@ const view = (range: [number, number] | null): CapacityView => ({
       at: FIRST + 3 * DAY,
       variable: { type: "allowance" },
       factor: 3,
+      confidence: 1,
       range: null,
     },
   ],
+  possible: null,
   models: ["opus"],
   borrowedFrom: null,
   uncalibrated: false,
@@ -192,6 +193,7 @@ function labelBoxes(
     at: FIRST + day * DAY,
     variable,
     factor: 0.11,
+    confidence: 1,
     range: null,
   }));
   return draw(capacity, plot).calls.flatMap((call) =>

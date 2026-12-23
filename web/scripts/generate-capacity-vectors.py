@@ -9,8 +9,16 @@ Run in web/, with NumPy available, for example:
 
 This is the reference implementation of the model, independent of the
 TypeScript one: cost = A(t) M_model(t) K_kind(t) D_model,kind(t) in percent of
-the limit per MTok, fitted in logs by Levenberg-Marquardt on day grams, with
-greedy single-variable breaks. All data is synthetic.
+the limit per MTok, fitted in logs by Levenberg-Marquardt on day grams. All
+data is synthetic.
+
+It does not search for breaks. Each case lists the breaks the scan test of
+scan.ts is to find, and this fits them: fits, ranges, costs and day values are
+checked given those breaks. For the scan it only computes, before any break, the
+gain of every (variable, day) that may break, under the weights of the test.
+The search itself and its p-values are left to the TypeScript tests. They rest
+on a random generator and on stopping rules, so a port would repeat the same
+code rather than check it against anything independent.
 
 It departs from the original reference (greedy.py of the spike) where the plan
 does or where that code was wrong:
@@ -25,21 +33,13 @@ does or where that code was wrong:
   as the first point.
 - A suspect day is valued with the costs in force on its date, not with those of
   the nearest day with evidence.
-- Every proposed break is cleaned of unmeasurable factors before it is compared
-  with any other; the original ranked the dates of a variable on uncleaned fits.
-- A break pays for each factor it lets the fit try again, and earns nothing for
-  the ones dropped. The original charged the net change in their number.
 - A cost cell without tokens in its segment is blank, even with tokens elsewhere.
 - A token kind is active on a day with any of its tokens, a cell when its model
   is active and it has tokens. The original counted every day for a kind, and
   every active day of the model for a cell.
-- A break is only proposed on a day its variable is active.
-- A break has no size limit of its own (the original rejected factors beyond
-  e^3). No factor with a log beyond 7, break or not, is kept: the solver stops
-  at 8.
-- A narrower variable must beat the best candidate of every broader one by more
-  than the margin. The original took the broadest within the margin of the best.
+- No factor with a log beyond 7, break or not, is kept: the solver stops at 8.
 """
+import copy
 import json
 import math
 
@@ -48,13 +48,12 @@ import numpy as np
 KINDS = ["input", "cacheRead", "cacheWrite", "output"]
 NK = len(KINDS)
 CACHE_READ, OUTPUT = 1, 3
-SEMAX, MINDAYS, MINACT, MAXB = 0.5, 4, 3, 8
+SEMAX, MINDAYS, MINACT = 0.5, 4, 3
 LOGMAX = 7
-TIE, SCALE, Z80, DAY = 6, 2.0, 1.2816, 86400
+Z80, DAY = 1.2816, 86400
 # A factor keeping less than this share of its squared effect, after the others
 # have reproduced what they can, is indistinguishable from them.
 OWN_SHARE = 1e-8
-RANK = {"A": 0, "M": 1, "K": 1, "D": 2}
 REPS = 200
 
 
@@ -116,7 +115,8 @@ class Row:
     def yd(self):
         return np.bincount(self.ix, self.y, len(self.days))
 
-    def set_noise(self, p):
+    def set_noise(self, p, day_scatter=0):
+        """With day_scatter, the blocks of a day also share a relative error."""
         if p is None:
             x = self.X.sum((1, 2))
             p = np.zeros(self.n)
@@ -135,6 +135,7 @@ class Row:
                 if best is None or l < best[0]:
                     best = (l, v)
         v = best[1]
+        self.p, self.v, self.tau2 = p, v, day_scatter**2
         Z = self.X.reshape(self.n, -1)
         k = Z.shape[1]
         D = len(self.days)
@@ -144,6 +145,15 @@ class Row:
         np.add.at(self.G, self.ix, Z[:, :, None] * Z[:, None, :] / v[:, None, None])
         np.add.at(self.g, self.ix, Z * (self.y / v)[:, None])
         np.add.at(self.yy, self.ix, self.y**2 / v)
+        # (V + tau^2 pp')^-1 of each day, by Sherman-Morrison.
+        for d in range(D):
+            q = self.ix == d
+            w = p[q] / v[q]
+            k_ = self.tau2 / (1 + self.tau2 * (w * p[q]).sum())
+            along, rise = w @ Z[q], w @ self.y[q]
+            self.G[d] -= k_ * np.outer(along, along)
+            self.g[d] -= k_ * along * rise
+            self.yy[d] -= k_ * rise**2
 
     def mask(self, var, t):
         S = np.zeros((len(self.days), self.M, NK))
@@ -289,52 +299,69 @@ def used_days(R, var):
     return R.active[:, var[1]] & (R.Xd[:, var[1], var[2]] > 0)
 
 
-def choose(candidates):
-    """The lowest (score, rank, ...) that beats every broader rank by more than TIE."""
-    qualified = [
-        c for c in candidates if all(c[0] < other[0] - TIE for other in candidates if other[1] < c[1])
-    ]
-    return min(qualified, key=lambda c: c[0])
-
-
-def proposals(R, F, W, top=3):
+def allowed(R, F, var):
+    """The days the variable may break on, given the breaks it already has."""
     D = len(R.days)
-    on = W > 0
-    GW = W[:, None, None] * R.G
-    th = F.th
-    B = F.S * th
-    res = W[:, None] * (R.g - np.einsum("dij,dj->di", R.G, th))
-    Hi = np.linalg.pinv(F.H)
+    act = used_days(R, var)
+    need = MINDAYS if var[0] == "A" else MINACT
+    same = [0] + sorted(t for v, t in F.P if v == var and t) + [D]
     out = []
-    for var in R.variables():
-        b = R.mask(var, 0) * th
-        Gb = np.einsum("dij,dj->di", GW, b)
-        hb = (b * Gb).sum(1)
-        gb = (b * res).sum(1)
-        c = np.einsum("adi,di->ad", B, Gb)
-        tail = lambda z: np.cumsum(z[..., ::-1], -1)[..., ::-1]
-        hb, gb, c = tail(hb), tail(gb), tail(c)
-        sch = hb - np.einsum("ad,ab,bd->d", c, Hi, c)
-        gain = np.where(sch > 1, gb**2 / np.maximum(sch, 1e-9), -1)
-        act = on & used_days(R, var)
-        need = MINDAYS if var[0] == "A" else MINACT
-        same = [0] + [t for v, t in F.P if v == var and t] + [D]
-        cnt = lambda i, j: act[i:j].sum()
-        C = []
-        for t in range(1, D):
-            if not act[t] or gain[t] <= 0:
-                continue
-            i = max(z for z in same if z <= t)
-            j = min(z for z in same if z > t)
-            if (
-                i != t
-                and cnt(i, t) >= need
-                and cnt(t, j) >= need
-                and on[i:t].sum() >= MINDAYS
-                and on[t:j].sum() >= MINDAYS
-            ):
-                C.append((gain[t], t))
-        out += [(g, var, t) for g, t in sorted(C, reverse=True)[:top]]
+    for t in range(1, D):
+        i = max(z for z in same if z <= t)
+        j = min(z for z in same if z > t)
+        if (
+            act[t]
+            and i != t
+            and act[i:t].sum() >= need
+            and act[t:j].sum() >= need
+            and t - i >= MINDAYS
+            and j - t >= MINDAYS
+        ):
+            out.append(t)
+    return out
+
+
+def scan_gains(R, K):
+    """G^2 / schur of every allowed break, before any break, as the test weighs.
+
+    An approximation of the gain: the day error in G and schur is proportional
+    to the rise the weights were built from, that in the residual moments to
+    the rise of the current fit.
+    """
+    R = copy.copy(R)
+    R.set_noise(None)
+    F = start(R, np.ones(len(R.days)), K)
+    T = copy.copy(R)
+    T.set_noise(None, floor_s(R, F))
+    W = np.ones(len(R.days))
+    F = lm(T, F.P, W, F.off, F.x, 25)
+    D = len(T.days)
+    # The observed residuals: each day's relative error is taken in logs.
+    moments = np.zeros_like(T.g)
+    X = T.X.reshape(T.n, -1)
+    for d in range(D):
+        q = T.ix == d
+        p = X[q] @ F.th[d]
+        v, y = T.v[q], T.y[q]
+        info = (p**2 / v).sum()
+        effect = (p / v * (y - p)).sum() / info
+        sd = math.sqrt(T.tau2 + 1 / info)
+        z = math.log(max(1 + effect, 0.01)) / sd
+        rest = y - p * (1 + effect)
+        moments[d] = ((z * sd / (1 + T.tau2 * info) * p + rest) / v) @ X[q]
+    B = F.S * F.th
+    Hi = np.linalg.pinv(F.H)
+    g = (B * moments).sum((1, 2))
+    out = []
+    for var in T.variables():
+        b = T.mask(var, 0) * F.th
+        Gb = np.einsum("dij,dj->di", T.G, b)
+        for t in allowed(T, F, var):
+            c = np.einsum("adi,di->a", B[:, t:], Gb[t:])
+            schur = (b[t:] * Gb[t:]).sum() - c @ Hi @ c
+            G = (b[t:] * moments[t:]).sum() - c @ Hi @ g
+            gain = G**2 / schur if schur > 1 else 0
+            out.append({"variable": variable(T, var), "at": T.wire[t]["start"], "gain": float(gain)})
     return out
 
 
@@ -348,10 +375,10 @@ def predicted(R, th):
     return (th * R.Xd.reshape(len(R.days), -1)).sum(1)
 
 
-def floor_s(R, F, W):
+def floor_s(R, F):
     C = predicted(R, F.th)
     y = R.yd
-    ok = (W > 0) & (y >= 1) & (C > 0)
+    ok = (y >= 1) & (C > 0)
     t = R.days
     e, q = [], []
     for i in np.flatnonzero(ok):
@@ -363,48 +390,22 @@ def floor_s(R, F, W):
     return cal(np.array(e), np.array(q)) if len(e) >= 5 else 0.1
 
 
-def excess(R, F, W, s):
-    p = predicted(R, F.th)
-    y = R.yd
-    ok = (W > 0) & (y >= 1) & (p > 1e-9)
-    z = np.sort(abs(np.log(p[ok] / y[ok])) / np.sqrt(1 / 6 / y[ok] ** 2 + s * s))
-    n = len(z)
-    return z[min(n - 1, math.ceil(0.8 * (n + 1)) - 1)] / Z80 if n else 0
-
-
-def greedy(R, W, K=None):
+def with_breaks(R, W, K, breaks):
     F = start(R, W, K)
-    log = []
-    n = (W[R.ix] > 0).sum()
-    pen = SCALE * 2 * math.log(n)
-    while len(log) < MAXB:
-        if excess(R, F, W, floor_s(R, F, W)) <= 1:
-            break
-        T = []
-        for _, v, t in proposals(R, F, W):
-            proposed = lm(R, F.P + [(v, t)], W, F.off, np.r_[F.x, 0], 15)
-            f = settle(R, proposed, W, K)
-            if f is None:
-                continue
-            restored = len(set(f.P) - set(proposed.P))
-            T.append((f.sse + 1.5 * math.log(n) * restored, RANK[v[0]], f, v, t))
-        if not T:
-            break
-        f = choose(T)
-        if F.sse - f[0] < pen:
-            break
-        log.append((f[3], f[4]))
-        F = f[2]
-    F.log = log
+    for b in breaks:
+        F = settle(R, lm(R, F.P + [b], W, F.off, np.r_[F.x, 0], 15), W, K)
+        assert F is not None, f"unmeasurable break {b}"
+    F.log = breaks
     return F
 
 
-def fitall(R, K=None):
+def fitall(R, K=None, breaks=()):
+    """Two rounds: the noise weights of the second come from the first fit."""
     W = np.ones(len(R.days))
     R.set_noise(None)
-    first = greedy(R, W, K)
+    first = with_breaks(R, W, K, list(breaks))
     R.set_noise((R.X.reshape(R.n, -1) * first.th[R.ix]).sum(1))
-    return greedy(R, W, K)
+    return with_breaks(R, W, K, list(breaks))
 
 
 def kinds(F):
@@ -420,6 +421,7 @@ def measures(F):
 
 
 def borrow(siblings):
+    """No sibling of the cases has a break."""
     best = None
     for wire in siblings:
         if sum(map(is_fit_day, wire["days"])) < 10:
@@ -470,13 +472,16 @@ def day_ranges(points):
     return out
 
 
-def fit_response(response):
+def fit_response(response, breaks):
+    """breaks: (variable, day index), in the order the scan finds them."""
     wire_days = response["row"]["days"]
     R = Row(wire_days)
-    F = fitall(R)
+    F = fitall(R, breaks=breaks)
     source = None if measures(F) else borrow(response["siblings"])
+    K = kinds(source[2]) if source else None
     if source:
-        F = fitall(R, kinds(source[2]))
+        F = fitall(R, K, breaks)
+    gains = scan_gains(R, K)
     D = len(R.days)
     mix = (R.tot / R.tot.sum()).ravel()
     level = lambda th: 1 / (th @ mix)
@@ -501,8 +506,8 @@ def fit_response(response):
         off = F.off
         if source:
             _, A, FA, _ = source
-            K = kinds(lm(A, FA.P, draw(A), FA.off, FA.x, 12))
-            off = np.tile(np.tile(K, R.M), (D, 1))
+            sampled = kinds(lm(A, FA.P, draw(A), FA.off, FA.x, 12))
+            off = np.tile(np.tile(sampled, R.M), (D, 1))
         w = draw(R)
         f = lm(R, F.P, w, off, F.x, 12)
         U.append(raw_levels(w))
@@ -585,6 +590,8 @@ def fit_response(response):
     return {
         "models": R.names,
         "borrowedFrom": source[3] if source else None,
+        "kindRatios": None if K is None else [float(k) for k in K],
+        "gains": gains,
         "segments": segments,
         "changes": changes,
         "costs": costs,
@@ -663,25 +670,42 @@ LOCKSTEP = dict(spread=0.02, noise=0.03)
 CODEX = {"input": 30, "cacheRead": 600, "output": 3}
 
 
+ALLOWANCE = ("A",)
+
+
 def cases():
+    """name -> (response, breaks as (variable, day index))."""
     return {
-        "noChange": response(synthetic_row(11, 30)),
-        "allowanceDoubled": response(synthetic_row(12, 30, changes=[(16, 2, {})])),
-        "cacheWriteHalved": response(synthetic_row(13, 34, spread=0.9, noise=0.04, changes=[(17, None, {"cacheWrite": 0.5})])),
-        "secondModel": response(
-            synthetic_row(14, 32, models=("opus", "fable"), model_costs=(1, 3), suspect=(9,))
+        "noChange": (response(synthetic_row(11, 30)), []),
+        "allowanceDoubled": (response(synthetic_row(12, 30, changes=[(16, 2, {})])), [(ALLOWANCE, 16)]),
+        "cacheWriteHalved": (
+            response(synthetic_row(13, 34, spread=0.9, noise=0.04, changes=[(17, None, {"cacheWrite": 0.5})])),
+            [(("K", KINDS.index("cacheWrite")), 17)],
         ),
-        "twoAllowanceChanges": response(synthetic_row(15, 45, changes=[(14, 2, {}), (30, 0.6, {})])),
-        "borrowedRatios": response(
-            synthetic_row(16, 24, row_id="seven_day", **LOCKSTEP),
-            [synthetic_row(17, 30, spread=0.9, noise=0.03)],
+        "secondModel": (
+            response(synthetic_row(14, 32, models=("opus", "fable"), model_costs=(1, 3), suspect=(9,))),
+            [],
         ),
-        "kindWithoutTokens": response(synthetic_row(18, 30, row_id="codex:primary", volume=CODEX)),
+        "twoAllowanceChanges": (
+            response(synthetic_row(15, 45, changes=[(14, 2, {}), (30, 0.6, {})])),
+            [(ALLOWANCE, 14), (ALLOWANCE, 30)],
+        ),
+        "borrowedRatios": (
+            response(
+                synthetic_row(16, 24, row_id="seven_day", **LOCKSTEP),
+                [synthetic_row(17, 30, spread=0.9, noise=0.03)],
+            ),
+            [],
+        ),
+        "kindWithoutTokens": (response(synthetic_row(18, 30, row_id="codex:primary", volume=CODEX)), []),
     }
 
 
 if __name__ == "__main__":
-    vectors = [{"name": name, "response": r, "expected": fit_response(r)} for name, r in cases().items()]
+    vectors = [
+        {"name": name, "response": r, "expected": fit_response(r, breaks)}
+        for name, (r, breaks) in cases().items()
+    ]
     with open("src/testing/usage-capacity-vectors.json", "w") as f:
         json.dump(vectors, f, default=float)
         f.write("\n")

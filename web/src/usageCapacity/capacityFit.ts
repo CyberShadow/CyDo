@@ -18,6 +18,7 @@ import {
   Z80,
   type Fit,
   type GreedyFit,
+  type Param,
   type Variable,
 } from "./fit";
 import {
@@ -29,6 +30,7 @@ import {
   type TokenKind,
 } from "./fitRow";
 import { dot } from "./linalg";
+import { generator } from "./scan";
 import type {
   CapacityDay,
   CapacityResult,
@@ -197,17 +199,6 @@ function notEnoughData(wireDays: UsageCapacityDay[]): CapacityResult {
       averageMix: null,
       raw: values.get(i) ?? null,
     })),
-  };
-}
-
-/** A small seeded generator (mulberry32), so ranges do not flicker. */
-function generator(seed: number): () => number {
-  let state = seed;
-  return () => {
-    state = (state + 0x6d2b79f5) | 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
@@ -382,19 +373,22 @@ export function fitCapacity(response: UsageCapacityResponse): CapacityFit {
     }));
   };
 
-  const segments: CapacitySegment[] = cuts.map((cut, s) => {
-    const fittedDays = (cuts[s + 1] ?? row.days.length) - cut;
-    return {
-      start: starts[s]!,
-      end: starts[s + 1] ?? fitDays.at(-1)!.end,
-      fittedDays,
-      provisional: fittedDays < SETTLED_DAYS,
-      averageMix: { value: level(thetaAt(fit, cut)), range: null },
-      raw: raw[s] === null ? null : { value: raw[s]!, range: null },
-      costs: costs(s, null),
-    };
-  });
+  const segments: CapacitySegment[] = cuts.map((cut, s) => ({
+    start: starts[s]!,
+    end: starts[s + 1] ?? fitDays.at(-1)!.end,
+    provisional: (cuts[s + 1] ?? row.days.length) - cut < SETTLED_DAYS,
+    averageMix: { value: level(thetaAt(fit, cut)), range: null },
+    raw: raw[s] === null ? null : { value: raw[s]!, range: null },
+    costs: costs(s, null),
+  }));
 
+  /** The change that a break of log factor `x` makes, noise giving it with `p`. */
+  const change = ({ variable, start }: Param, x: number, p: number) => ({
+    at: fitDays[start]!.start,
+    variable: changeVariable(variable, row.models),
+    factor: factor(variable, x),
+    confidence: 1 - p,
+  });
   const breaks = [...fit.breaks].sort((a, b) => a.start - b.start);
   const paramOf = (b: (typeof breaks)[number]) => fit.params.indexOf(b);
   const result: CapacityResult = {
@@ -402,11 +396,12 @@ export function fitCapacity(response: UsageCapacityResponse): CapacityFit {
     days,
     segments,
     changes: breaks.map((b) => ({
-      at: fitDays[b.start]!.start,
-      variable: changeVariable(b.variable, row.models),
-      factor: factor(b.variable, fit.x[paramOf(b)]!),
+      ...change(b, fit.x[paramOf(b)]!, fit.p[fit.breaks.indexOf(b)]!),
       range: null,
     })),
+    possible:
+      fit.possible &&
+      change(fit.possible.added, fit.possible.x, fit.possible.p),
     models: row.models,
     borrowedFrom: source && {
       account: source.wire.account,

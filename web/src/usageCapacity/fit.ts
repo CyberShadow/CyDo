@@ -1,25 +1,18 @@
 /**
  * The factored cost model, cost = A(t) M_model(t) K_kind(t) D_model,kind(t) in
  * percent of the limit per MTok, fitted in logs by damped least squares, with
- * single-variable breaks added greedily.
+ * single-variable breaks added while the scan test of `scan.ts` finds more
+ * than noise.
  *
  * The dominant model has M = 1 and the reference kind has K = 1. A port of
- * `GRow`, `Fit`, `lm`, `start`, `refresh`, `proposals`, `floor_s`, `excess`,
- * `greedy(rule="clear", scale=2)` and `set_noise` of the Python reference.
- * Unlike it, every factor of a returned fit but the overall scale is one the
- * data can measure, a break is only dated on a day its variable was used, and
- * the size of a change has no limit of its own.
+ * `GRow`, `Fit`, `lm`, `start`, `refresh`, `floor_s` and `set_noise` of the
+ * Python reference. Unlike it, every factor of a returned fit but the overall
+ * scale is one the data can measure, a break is only dated on a day its
+ * variable was used, and the size of a change has no limit of its own.
  */
 import { KINDS, type FitRow } from "./fitRow";
-import {
-  dot,
-  eigen,
-  pseudoInverse,
-  solve,
-  times,
-  zeros,
-  type Matrix,
-} from "./linalg";
+import { dot, eigen, solve, times, zeros, type Matrix } from "./linalg";
+import { Scanner, type ScanVariable } from "./scan";
 
 /**
  * A factor whose log standard error exceeds this stays at 1: the data cannot
@@ -45,24 +38,38 @@ const INDISTINCT = 1e-8;
 /** A factor takes part in such a combination from this weight in it on. */
 const TAKES_PART = 1e-4;
 /**
- * Stop when the 80th percentile of the day errors is within the noise floor's
- * 80% range: more breaks would explain noise. This is the bound, in those units.
+ * A break is added while noise alone would give a gain as large as the best one
+ * with a probability below this: about 1 to 2 false changes per 100 looks at
+ * a row.
  */
-const NOISE_BOUND = 1;
+const ALPHA = 0.01;
+/** Below this probability, a break not added is reported as possible. */
+const ALPHA_POSSIBLE = 0.05;
 /**
- * A break must improve the fit by this many BIC penalties. That does not rule
- * out false breaks. Of synthetic 30-day histories without any change, one was
- * reported in 1.5 to 4% at a day scatter of 6% (log standard deviation), 7 to
- * 10% at 13% and 9 to 13% at 20 to 27%; with two models, in 5% at 6% rising to
- * 12% at 27%. 40-day ones of another design had up to 10% at 6%. The factor
- * and range of a change say how far to trust it.
+ * The breaks fitted to take the residuals of a test from, so that changes not
+ * yet added do not count as noise. With one, a temporary change, which needs
+ * two, counts as noise and hides itself.
  */
-const BREAK_PENALTY = 2;
+const TENTATIVE_BREAKS = 2;
 /**
- * A narrower variable must beat a broader one by this much squared error, a
- * likelihood ratio of about 20: mix changes imitate kind and cell changes.
+ * A narrower variable is preferred to a broader one if it fits better and,
+ * beside the broader break, still adds a gain with a probability below this. It
+ * can be loose because a narrow label must pass both. It is a preference, not a
+ * confidence, and is not shown.
  */
-const NARROWER_MARGIN = 6;
+const NARROWER_P = 0.2;
+/** A narrower explanation of a break is looked for this many calendar days
+ * around it. */
+const NEAR = 3;
+/** Dates refitted per variable: the best ones by estimated gain. */
+const REFITTED = 3;
+/**
+ * The most breaks, best estimated gain first, refitted in search of one that
+ * can be measured, to take the residuals of a test from. It bounds the refits
+ * of a history with many breaks that cannot; with none among them, no further
+ * break is looked for.
+ */
+const TENTATIVE_TRIED = 20;
 /**
  * Days with evidence required on each side of a break of any variable. Shorter
  * segments fit single odd days.
@@ -108,6 +115,13 @@ export interface Fit {
 export interface GreedyFit extends Fit {
   /** The parameters added as breaks, in the order found. */
   breaks: Param[];
+  /** For each break, the probability that noise alone gives its step's gain. */
+  p: number[];
+  /**
+   * A further break that is not certain enough to add: its log factor, and the
+   * probability that noise alone gives the gain it is judged by.
+   */
+  possible: { added: Param; x: number; p: number } | null;
 }
 
 const RANK = { allowance: 0, model: 1, kind: 1, cell: 2 } as const;
@@ -130,6 +144,11 @@ function cellsOf(row: FitRow, v: Variable): number[] {
       ? 1
       : 0;
   });
+}
+
+/** The cells the variable multiplies. */
+function cellsIn(row: FitRow, v: Variable): number[] {
+  return cellsOf(row, v).flatMap((used, cell) => (used ? [cell] : []));
 }
 
 /** Index of the stretch containing the day. */
@@ -159,7 +178,8 @@ export function breakCuts(params: Param[]): number[] {
 export function lm(
   row: FitRow,
   params: Param[],
-  weights: number[],
+  /** Null: every day once, which needs no pass over the days. */
+  weights: number[] | null,
   offset: number[],
   initial: number[],
   iterations: number,
@@ -170,16 +190,32 @@ export function lm(
   const grams = cuts.map(() => zeros(n, n));
   const moments = zeros(cuts.length, n);
   let square = 0;
-  row.days.forEach((_, day) => {
-    const s = stretchOf(cuts, day);
-    const w = weights[day]!;
-    const gram = grams[s]!;
-    for (let a = 0; a < n; a++) {
-      moments[s]![a]! += w * row.moment[day]![a]!;
-      for (let b = 0; b < n; b++) gram[a]![b]! += w * row.gram[day]![a]![b]!;
-    }
-    square += w * row.square[day]!;
-  });
+  if (weights)
+    row.days.forEach((_, day) => {
+      const s = stretchOf(cuts, day);
+      const w = weights[day]!;
+      const gram = grams[s]!;
+      for (let a = 0; a < n; a++) {
+        moments[s]![a]! += w * row.moment[day]![a]!;
+        for (let b = 0; b < n; b++) gram[a]![b]! += w * row.gram[day]![a]![b]!;
+      }
+      square += w * row.square[day]!;
+    });
+  else {
+    const size = n * n + n + 1;
+    const totals = row.totalsBefore;
+    cuts.forEach((cut, s) => {
+      const from = cut * size;
+      const to = (cuts[s + 1] ?? row.days.length) * size;
+      let k = 0;
+      for (let a = 0; a < n; a++)
+        for (let b = 0; b < n; b++, k++)
+          grams[s]![a]![b] = totals[to + k]! - totals[from + k]!;
+      for (let a = 0; a < n; a++, k++)
+        moments[s]![a] = totals[to + k]! - totals[from + k]!;
+      square += totals[to + k]! - totals[from + k]!;
+    });
+  }
   const active = cuts.map((cut) =>
     params.flatMap((p, a) => (p.start <= cut ? [a] : [])),
   );
@@ -336,7 +372,6 @@ function measurable(x: number, se: number): boolean {
 function dropUnmeasurable(
   row: FitRow,
   fit: Fit,
-  weights: number[],
   initial: (param: Param) => number,
   iterations: number,
 ): Fit {
@@ -350,7 +385,7 @@ function dropUnmeasurable(
     });
     if (worst === undefined) return fit;
     const params = removeAt(fit.params, worst);
-    fit = lm(row, params, weights, fit.offset, params.map(initial), iterations);
+    fit = lm(row, params, null, fit.offset, params.map(initial), iterations);
   }
 }
 
@@ -365,20 +400,16 @@ function breaksMeasurable(fit: Fit): boolean {
  * Fit without breaks, dropping factors that cannot be measured. `kindRatios`
  * are log kind ratios taken from another row.
  */
-export function startFit(
-  row: FitRow,
-  weights: number[],
-  kindRatios: number[] | null,
-): Fit {
+export function startFit(row: FitRow, kindRatios: number[] | null): Fit {
   const offset = Array.from({ length: row.cells }, (_, cell) =>
     kindRatios ? kindRatios[cell % KINDS.length]! : 0,
   );
   let rise = 0;
   let cost = 0;
   row.days.forEach((_, day) => {
-    rise += weights[day]! * row.rise[day]!;
+    rise += row.rise[day]!;
     row.tokens[day]!.forEach((value, cell) => {
-      cost += weights[day]! * value * Math.exp(offset[cell]!);
+      cost += value * Math.exp(offset[cell]!);
     });
   });
   const level = Math.log(Math.max(rise, 1e-9) / cost);
@@ -390,8 +421,7 @@ export function startFit(
     param.variable.type === "allowance" ? level : 0;
   return dropUnmeasurable(
     row,
-    lm(row, params, weights, offset, params.map(initial), 60),
-    weights,
+    lm(row, params, null, offset, params.map(initial), 60),
     initial,
     60,
   );
@@ -403,16 +433,11 @@ export function startFit(
  * could not separate, so the factors held at 1 are tried again, unless that
  * leaves a break unusable. Null if a break is unmeasurable either way.
  */
-function settle(
-  row: FitRow,
-  candidate: Fit,
-  weights: number[],
-  borrowed: boolean,
-): Fit | null {
+function settle(row: FitRow, candidate: Fit, borrowed: boolean): Fit | null {
   const initial = (param: Param) =>
     candidate.x[candidate.params.indexOf(param)] ?? 0;
   const attempt = (fit: Fit) => {
-    const kept = dropUnmeasurable(row, fit, weights, initial, 40);
+    const kept = dropUnmeasurable(row, fit, initial, 40);
     return breaksMeasurable(kept) ? kept : null;
   };
   const missing = baseParams(row, borrowed).filter(
@@ -421,7 +446,7 @@ function settle(
   if (missing.length) {
     const params = [...candidate.params, ...missing];
     const retried = attempt(
-      lm(row, params, weights, candidate.offset, params.map(initial), 40),
+      lm(row, params, null, candidate.offset, params.map(initial), 40),
     );
     if (retried) return retried;
   }
@@ -445,72 +470,37 @@ function activeDays(row: FitRow, variable: Variable): boolean[] {
   });
 }
 
-/** The best break days of each variable, by the gain of adding it alone. */
-function proposals(row: FitRow, fit: Fit, weights: number[]): Param[] {
+/** The days a variable may break on, given the breaks it already has. */
+function allowedStarts(row: FitRow, fit: Fit, variable: Variable): number[] {
   const D = row.days.length;
-  const on = weights.map((w) => w > 0);
-  const theta = row.days.map((_, day) => thetaAt(fit, day));
-  const masks = fit.params.map((p) => cellsOf(row, p.variable));
-  const gram = row.gram.map((g, day) =>
-    g.map((line) => line.map((v) => v * weights[day]!)),
-  );
-  const basis = theta.map((t, day) =>
-    fit.params.map((p, a) =>
-      t.map((v, cell) => (p.start <= day ? v * masks[a]![cell]! : 0)),
-    ),
-  );
-  const residual = theta.map((t, day) =>
-    times(row.gram[day]!, t).map(
-      (v, i) => weights[day]! * (row.moment[day]![i]! - v),
-    ),
-  );
-  const inverse = pseudoInverse(fit.hessian);
-  const out: Param[] = [];
-  for (const variable of variables(row)) {
-    const mask = cellsOf(row, variable);
-    // Sums over the days from each day on.
-    const h = new Array<number>(D + 1).fill(0);
-    const g = new Array<number>(D + 1).fill(0);
-    const c = zeros(D + 1, fit.params.length);
-    for (let day = D - 1; day >= 0; day--) {
-      const b = theta[day]!.map((v, cell) => v * mask[cell]!);
-      const product = times(gram[day]!, b);
-      h[day] = h[day + 1]! + dot(b, product);
-      g[day] = g[day + 1]! + dot(b, residual[day]!);
-      c[day] = basis[day]!.map((own, a) => c[day + 1]![a]! + dot(own, product));
-    }
-    const gain = row.days.map((_, day) => {
-      const schur = h[day]! - dot(c[day]!, times(inverse, c[day]!));
-      return schur > 1 ? g[day]! ** 2 / schur : -1;
-    });
-    const used = activeDays(row, variable);
-    const active = on.map((value, day) => value && used[day]!);
-    const need = variable.type === "allowance" ? MIN_DAYS : MIN_ACTIVE;
-    const same = [
-      0,
-      ...fit.params
-        .filter((p) => p.start > 0 && sameVariable(p.variable, variable))
-        .map((p) => p.start),
-      D,
-    ];
-    const count = (flags: boolean[], from: number, to: number) =>
-      flags.slice(from, to).filter(Boolean).length;
-    const found: { gain: number; start: number }[] = [];
-    for (let start = 1; start < D; start++) {
-      if (!active[start] || gain[start]! <= 0) continue;
-      const from = Math.max(...same.filter((z) => z <= start));
-      const to = Math.min(...same.filter((z) => z > start));
-      if (
-        from !== start &&
-        count(active, from, start) >= need &&
-        count(active, start, to) >= need &&
-        count(on, from, start) >= MIN_DAYS &&
-        count(on, start, to) >= MIN_DAYS
-      )
-        found.push({ gain: gain[start]!, start });
-    }
-    found.sort((a, b) => b.gain - a.gain || b.start - a.start);
-    for (const { start } of found.slice(0, 3)) out.push({ variable, start });
+  const active = activeDays(row, variable);
+  /** Active days before each day. */
+  const before = [0];
+  for (const a of active) before.push(before.at(-1)! + (a ? 1 : 0));
+  const need = variable.type === "allowance" ? MIN_DAYS : MIN_ACTIVE;
+  const same = [
+    0,
+    ...fit.params
+      .filter((p) => p.start > 0 && sameVariable(p.variable, variable))
+      .map((p) => p.start)
+      .sort((a, b) => a - b),
+    D,
+  ];
+  const out: number[] = [];
+  let s = 0;
+  for (let start = 1; start < D; start++) {
+    while (same[s + 1]! <= start) s++;
+    const from = same[s]!;
+    const to = same[s + 1]!;
+    if (
+      active[start] &&
+      from !== start &&
+      before[start]! - before[from]! >= need &&
+      before[to]! - before[start]! >= need &&
+      start - from >= MIN_DAYS &&
+      to - start >= MIN_DAYS
+    )
+      out.push(start);
   }
   return out;
 }
@@ -528,11 +518,9 @@ export function calibrate(errors: number[], rounding: number[]): number {
 }
 
 /** Noise floor: scatter of each day against its neighbours. */
-function noiseFloor(row: FitRow, fit: Fit, weights: number[]): number {
+function noiseFloor(row: FitRow, fit: Fit): number {
   const cost = predictedRise(row, fit);
-  const usable = row.days.map(
-    (_, i) => weights[i]! > 0 && row.rise[i]! >= 1 && cost[i]! > 0,
-  );
+  const usable = row.days.map((_, i) => row.rise[i]! >= 1 && cost[i]! > 0);
   const errors: number[] = [];
   const rounding: number[] = [];
   row.days.forEach((day, i) => {
@@ -552,97 +540,185 @@ function noiseFloor(row: FitRow, fit: Fit, weights: number[]): number {
 }
 
 /**
- * 80th percentile of the day errors in units of the noise floor's 80% range.
- * Without any day of a whole point there is nothing to explain.
+ * The evidence as the test weighs it: each day's blocks also share an error, of
+ * the noise floor of `fit`. The shown fit keeps its own weights.
  */
-function excess(
+export function testRowOf(
   row: FitRow,
+  predicted: number[] | null,
   fit: Fit,
-  weights: number[],
-  floor: number,
-): number {
-  const predicted = predictedRise(row, fit);
-  const z: number[] = [];
-  row.days.forEach((_, i) => {
-    const rise = row.rise[i]!;
-    if (weights[i]! > 0 && rise >= 1 && predicted[i]! > 1e-9)
-      z.push(
-        Math.abs(Math.log(predicted[i]! / rise)) /
-          Math.sqrt(1 / 6 / rise ** 2 + floor * floor),
-      );
-  });
-  if (!z.length) return 0;
-  z.sort((a, b) => a - b);
-  return z[Math.min(z.length - 1, Math.ceil(0.8 * (z.length + 1)) - 1)]! / Z80;
+): FitRow {
+  const testRow = row.copy();
+  testRow.setNoise(predicted, noiseFloor(row, fit));
+  return testRow;
 }
 
-export interface Candidate {
-  added: Param;
-  /** Squared error, with the charge for restored factors. */
-  score: number;
+/** The factors of `fit`, fitted with the weights of the test. */
+export function testFit(testRow: FitRow, fit: Fit): Fit {
+  return lm(testRow, fit.params, null, fit.offset, fit.x, 25);
 }
 
 /**
- * The lowest score among the candidates that qualify: a narrower variable must
- * beat the best of every broader rank by more than the margin.
+ * The gains of every break `test` may still get, of the variables and days that
+ * `keep` accepts, ready to be tested. Undefined if there is none.
  */
-export function chooseBreak<T extends Candidate>(candidates: T[]): T {
-  const rank = (c: T) => RANK[c.added.variable.type];
-  return candidates
-    .filter((c) =>
-      candidates.every(
-        (other) =>
-          rank(other) >= rank(c) || c.score < other.score - NARROWER_MARGIN,
+export function openScan(
+  scanner: Scanner,
+  row: FitRow,
+  test: Fit,
+  keep: (variable: Variable, start: number) => boolean = () => true,
+) {
+  const scanned: ScanVariable[] = variables(row)
+    .map((variable) => ({
+      variable,
+      cells: cellsIn(row, variable),
+      starts: allowedStarts(row, test, variable).filter((start) =>
+        keep(variable, start),
       ),
-    )
-    .reduce((a, b) => (b.score < a.score ? b : a));
+    }))
+    .filter((v) => v.starts.length);
+  if (!scanned.length) return undefined;
+  const opened = scanner.open(
+    test,
+    (day) => thetaAt(test, day),
+    test.params.map((p) => cellsIn(row, p.variable)),
+    scanned,
+  );
+  return { ...opened, variables: scanned.map((v) => v.variable) };
 }
 
+/**
+ * Adds breaks while the scan statistic is significant. A break may represent
+ * its variable's breadth only if its own gain is significant; of the broadest
+ * breadth that has one, the best-fitting is taken. A narrower variable within
+ * a few days replaces it if it fits better and that variable, on that day,
+ * adds a gain beside it, by the same test run on the fit with the broader
+ * break. A break that is only nearly significant is named the same way, and
+ * reported as possible. So is one when the step is significant but no break
+ * can be named that is: it is then judged by its own gain.
+ */
 function greedy(
   row: FitRow,
-  weights: number[],
+  testRow: FitRow,
   kindRatios: number[] | null,
 ): GreedyFit {
   const borrowed = kindRatios !== null;
-  let fit = startFit(row, weights, kindRatios);
-  const n = row.blocks.filter((block) => weights[block.day]! > 0).length;
-  const penalty = BREAK_PENALTY * 2 * Math.log(n);
+  const scanner = new Scanner(testRow);
+  let fit = startFit(row, kindRatios);
+  let test = testFit(testRow, fit);
   const breaks: Param[] = [];
+  const p: number[] = [];
+  let possible: GreedyFit["possible"] = null;
+
+  /** The fits with `added` as a further break, unless it cannot be measured. */
+  const withBreak = (from: Fit, added: Param) => {
+    const next = settle(
+      row,
+      lm(row, [...from.params, added], null, from.offset, [...from.x, 0], 15),
+      borrowed,
+    );
+    if (!next) return undefined;
+    const nextTest = testFit(testRow, next);
+    return { added, fit: next, test: nextTest, score: nextTest.error };
+  };
+
+  /** Of several such fits, the one with the smallest error. */
+  const bestFit = <T extends { score: number }>(fits: T[]) =>
+    fits.reduce((x, y) => (y.score < x.score ? y : x));
+
   while (breaks.length < MAX_BREAKS) {
-    if (excess(row, fit, weights, noiseFloor(row, fit, weights)) <= NOISE_BOUND)
-      break;
-    // Every proposal is judged by the fit that would be kept, before any choice
-    // between them.
-    const candidates = proposals(row, fit, weights).flatMap((added) => {
-      const proposed = lm(
+    const opened = openScan(scanner, row, test);
+    if (!opened) break;
+    const ranked = (gains: typeof opened.gains) =>
+      gains.filter((g) => g.gain > 0).sort((x, y) => y.gain - x.gain);
+    const ordered = ranked(opened.gains);
+    if (!ordered.length) break;
+    const highest = ordered[0]!.gain;
+    const firstUsable = (gains: typeof ordered, from: Fit) => {
+      for (const g of gains.slice(0, TENTATIVE_TRIED)) {
+        const found = withBreak(from, g.param);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    // The residuals of the test are those beside the most promising breaks.
+    // Without a significant gain these are the only refits.
+    let clean = firstUsable(ordered, fit);
+    if (!clean) break;
+    let tentative = 1;
+    for (; tentative < TENTATIVE_BREAKS; tentative++) {
+      const further = openScan(scanner, row, clean.test);
+      if (!further) break;
+      const next = firstUsable(ranked(further.gains), clean.fit);
+      if (!next) break;
+      clean = next;
+    }
+    const beyond = clean.test;
+    const noise = scanner.noiseOf(
+      beyond,
+      (day) => thetaAt(beyond, day),
+      tentative,
+    );
+    const pOf = opened.test(highest, noise);
+    const stepP = pOf(highest);
+    if (stepP >= ALPHA_POSSIBLE) break;
+
+    const candidates = opened.variables.flatMap((variable) =>
+      ordered
+        .filter((g) => g.param.variable === variable)
+        .slice(0, REFITTED)
+        .flatMap((g) => {
+          const refitted = withBreak(fit, g.param);
+          return refitted ? [{ ...refitted, gain: g.gain }] : [];
+        }),
+    );
+    const qualifying = (alpha: number) =>
+      candidates.filter((c) => pOf(c.gain) < alpha);
+    let able = stepP < ALPHA ? qualifying(ALPHA) : [];
+    const add = able.length > 0;
+    if (!add) able = qualifying(ALPHA_POSSIBLE);
+    if (!able.length) break;
+    const broadest = Math.min(...able.map((c) => RANK[c.added.variable.type]));
+    let pick: NonNullable<ReturnType<typeof withBreak>> = bestFit(
+      able.filter((c) => RANK[c.added.variable.type] === broadest),
+    );
+    for (const rank of [RANK.model, RANK.cell]) {
+      if (rank <= broadest) continue;
+      const day = row.days[pick.added.start]!;
+      const beside = openScan(
+        scanner,
         row,
-        [...fit.params, added],
-        weights,
-        fit.offset,
-        [...fit.x, 0],
-        15,
+        pick.test,
+        (v, t) => RANK[v.type] === rank && Math.abs(row.days[t]! - day) <= NEAR,
       );
-      const next = settle(row, proposed, weights, borrowed);
-      if (!next) return [];
-      // Factors tried again are charged; dropped ones earn nothing.
-      const restored = next.params.filter(
-        (p) => !proposed.params.includes(p),
-      ).length;
-      return [
-        {
-          score: next.error + 1.5 * Math.log(n) * restored,
-          fit: next,
-          added,
-        },
-      ];
-    });
-    if (!candidates.length) break;
-    const chosen = chooseBreak(candidates);
-    if (fit.error - chosen.score < penalty) break;
-    breaks.push(chosen.added);
-    fit = chosen.fit;
+      if (!beside) continue;
+      const highestBeside = Math.max(...beside.gains.map((g) => g.gain));
+      const pBeside = beside.test(highestBeside, noise);
+      const narrower = beside.gains
+        .filter((g) => pBeside(g.gain) < NARROWER_P)
+        .flatMap((g) => {
+          const refitted = withBreak(fit, g.param);
+          return refitted && refitted.score < pick.score ? [refitted] : [];
+        });
+      if (narrower.length) pick = bestFit(narrower);
+    }
+
+    if (!add) {
+      // A significant step says nothing about a break it could not name.
+      const own = opened.gains.find((g) => isSameParam(g.param, pick.added))!;
+      const judged = stepP < ALPHA ? pOf(own.gain) : stepP;
+      if (judged < ALPHA_POSSIBLE) {
+        const x = pick.fit.x[pick.fit.params.indexOf(pick.added)]!;
+        possible = { added: pick.added, x, p: judged };
+      }
+      break;
+    }
+    breaks.push(pick.added);
+    p.push(stepP);
+    fit = pick.fit;
+    test = pick.test;
   }
-  return { ...fit, breaks };
+  return { ...fit, breaks, p, possible };
 }
 
 /** Two rounds: the noise weights of the second come from the first fit. */
@@ -650,11 +726,15 @@ export function fitRow(
   row: FitRow,
   kindRatios: number[] | null = null,
 ): GreedyFit {
-  const weights = row.days.map(() => 1);
   row.setNoise(null);
-  const first = greedy(row, weights, kindRatios);
-  row.setNoise(
-    row.blocks.map((block) => dot(block.tokens, thetaAt(first, block.day))),
+  const first = greedy(
+    row,
+    testRowOf(row, null, startFit(row, kindRatios)),
+    kindRatios,
   );
-  return greedy(row, weights, kindRatios);
+  const predicted = row.blocks.map((block) =>
+    dot(block.tokens, thetaAt(first, block.day)),
+  );
+  row.setNoise(predicted);
+  return greedy(row, testRowOf(row, predicted, first), kindRatios);
 }

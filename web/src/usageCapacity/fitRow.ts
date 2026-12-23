@@ -77,6 +77,15 @@ export class FitRow {
   gram: Matrix[] = [];
   moment: Matrix = [];
   square: number[] = [];
+  /**
+   * Running totals of the above before each day, so that any stretch of days
+   * can be summed without adding them again: per day one number for each pair
+   * of cells (gram), for each cell (moment) and for the square.
+   */
+  totalsBefore = new Float64Array(0);
+  /** Variance of each block's rise, and of a day's shared relative error. */
+  variance: number[] = [];
+  dayVariance = 0;
 
   constructor(wireDays: UsageCapacityDay[]) {
     const fitDays = wireDays.filter(isFitDay);
@@ -146,6 +155,11 @@ export class FitRow {
     this.setNoise(null);
   }
 
+  /** The same evidence, for another noise model. */
+  copy(): FitRow {
+    return Object.assign(Object.create(FitRow.prototype) as FitRow, this);
+  }
+
   kindTotal(kind: number): number {
     return sum(
       this.models.map((_, m) => this.totals[m * KINDS.length + kind]!),
@@ -155,9 +169,11 @@ export class FitRow {
   /**
    * Chooses the variance of a block's rise, 1/6 + b p + (s p)^2 around the
    * predicted rise p, and rebuilds the equations with it. Without predictions,
-   * p is the block's share of the rise within 3 days either side.
+   * p is the block's share of the rise within 3 days either side. With a
+   * `dayScatter`, the blocks of a day also share a relative error of that
+   * standard deviation.
    */
-  setNoise(predicted: number[] | null): void {
+  setNoise(predicted: number[] | null, dayScatter = 0): void {
     const blockTokens = this.blocks.map((block) => sum(block.tokens));
     const rates = this.days.map((day) => {
       let rise = 0;
@@ -202,6 +218,54 @@ export class FitRow {
         });
       });
       this.square[block.day]! += block.rise ** 2 / v;
+    });
+    this.variance = best.variance;
+    this.dayVariance = dayScatter ** 2;
+    if (dayScatter) this.shareErrors(p, best.variance);
+    this.accumulate();
+  }
+
+  private accumulate(): void {
+    const n = this.cells;
+    const size = n * n + n + 1;
+    const out = new Float64Array((this.days.length + 1) * size);
+    this.days.forEach((_, d) => {
+      const from = d * size;
+      const to = from + size;
+      let k = 0;
+      for (const line of this.gram[d]!)
+        for (const v of line) out[to + k] = out[from + k++]! + v;
+      for (const v of this.moment[d]!) out[to + k] = out[from + k++]! + v;
+      out[to + k] = out[from + k]! + this.square[d]!;
+    });
+    this.totalsBefore = out;
+  }
+
+  /**
+   * Takes the day's shared error out of its equations: (V + s^2 pp')^-1 by
+   * Sherman-Morrison.
+   */
+  private shareErrors(p: number[], variance: number[]): void {
+    const info = new Array<number>(this.days.length).fill(0);
+    const along = zeros(this.days.length, this.cells);
+    const rise = new Array<number>(this.days.length).fill(0);
+    this.blocks.forEach((block, i) => {
+      const w = p[i]! / variance[i]!;
+      info[block.day]! += w * p[i]!;
+      rise[block.day]! += w * block.rise;
+      block.tokens.forEach((value, a) => {
+        along[block.day]![a]! += w * value;
+      });
+    });
+    this.days.forEach((_, d) => {
+      const k = this.dayVariance / (1 + this.dayVariance * info[d]!);
+      const x = along[d]!;
+      for (let a = 0; a < this.cells; a++) {
+        this.moment[d]![a]! -= k * x[a]! * rise[d]!;
+        for (let c = 0; c < this.cells; c++)
+          this.gram[d]![a]![c]! -= k * x[a]! * x[c]!;
+      }
+      this.square[d]! -= k * rise[d]! ** 2;
     });
   }
 }

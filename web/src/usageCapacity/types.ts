@@ -60,7 +60,6 @@ export interface CapacitySegment {
   /** Unix seconds, from the first day with fitted evidence to the next change. */
   start: number;
   end: number;
-  fittedDays: number;
   /** Too few days with fitted evidence to be settled. */
   provisional: boolean;
   averageMix: Level;
@@ -75,7 +74,7 @@ export type ChangeVariable =
   | { type: "tokenKind"; kind: TokenKind }
   | { type: "cell"; model: string; kind: TokenKind };
 
-export interface CapacityChange {
+export interface PossibleChange {
   /** Unix seconds: the start of the first day with the new value. */
   at: number;
   variable: ChangeVariable;
@@ -84,6 +83,15 @@ export interface CapacityChange {
    * more. Otherwise the cost of what the variable names: above 1 is dearer.
    */
   factor: number;
+  /**
+   * One minus the probability that noise alone gives a change this large
+   * somewhere: how sure it is that something changed, not of its name, date or
+   * size.
+   */
+  confidence: number;
+}
+
+export interface CapacityChange extends PossibleChange {
   /** Null until the bands are computed. */
   range: Range | null;
 }
@@ -96,6 +104,8 @@ export type CapacityResult =
       segments: CapacitySegment[];
       /** In order of time. */
       changes: CapacityChange[];
+      /** A further change, not certain enough to split the level. */
+      possible: PossibleChange | null;
       /**
        * Models with their own factor, the dominant one first. Other models
        * count as the dominant one.

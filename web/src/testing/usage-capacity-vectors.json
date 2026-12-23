@@ -1378,6 +1378,584 @@
     "expected": {
       "models": ["opus"],
       "borrowedFrom": null,
+      "kindRatios": null,
+      "gains": [
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800316800,
+          "gain": 0.03583574238424673
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800403200,
+          "gain": 0.007773192942252825
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800489600,
+          "gain": 0.09058601584709425
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800576000,
+          "gain": 0.13513398048461542
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800662400,
+          "gain": 0.09668003322947792
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800748800,
+          "gain": 0.004303199873522251
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800835200,
+          "gain": 0.11068850279314073
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800921600,
+          "gain": 0.22477413572129099
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801008000,
+          "gain": 0.1834218472390608
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801094400,
+          "gain": 0.08410741975144344
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801180800,
+          "gain": 0.013707327069133007
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801267200,
+          "gain": 0.07572355398004395
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801353600,
+          "gain": 0.027605490029447777
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801440000,
+          "gain": 0.03832013850599152
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801526400,
+          "gain": 0.2910732403376562
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801612800,
+          "gain": 0.21909015787122083
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801699200,
+          "gain": 0.2786946415119638
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801785600,
+          "gain": 0.13133936416851377
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801872000,
+          "gain": 0.02852667251515767
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801958400,
+          "gain": 0.09748894960844148
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802044800,
+          "gain": 0.16594610521908879
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802131200,
+          "gain": 0.28751327699124724
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802217600,
+          "gain": 0.15545944920410734
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800316800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800403200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800489600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800576000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800662400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800748800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800835200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800921600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801008000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801094400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801180800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801267200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801353600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801440000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801526400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801612800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801699200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801785600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801872000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801958400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802044800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802131200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802217600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800316800,
+          "gain": 0.10001730537497366
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800403200,
+          "gain": 0.00032160917677817726
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800489600,
+          "gain": 0.06914484148962528
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800576000,
+          "gain": 0.06173663191990396
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800662400,
+          "gain": 0.04786923089754868
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800748800,
+          "gain": 0.0023016438120614414
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800835200,
+          "gain": 0.03938600315948567
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800921600,
+          "gain": 0.16893787417544112
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801008000,
+          "gain": 0.16999157947226315
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801094400,
+          "gain": 0.13576041482631765
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801180800,
+          "gain": 0.03500383125493855
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801267200,
+          "gain": 0.09657797019099722
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801353600,
+          "gain": 0.03560632545978153
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801440000,
+          "gain": 0.03383552194028174
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801526400,
+          "gain": 0.23123690456075405
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801612800,
+          "gain": 0.1597621574971276
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801699200,
+          "gain": 0.21643402051490596
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801785600,
+          "gain": 0.1182459411707294
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801872000,
+          "gain": 0.03470124533480033
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801958400,
+          "gain": 0.13211617803142744
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802044800,
+          "gain": 0.1911082840376941
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802131200,
+          "gain": 0.24128151759398384
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802217600,
+          "gain": 0.14700514958578603
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800316800,
+          "gain": 0.02530085447842387
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800403200,
+          "gain": 0.01749572129008543
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800489600,
+          "gain": 0.10615999673468178
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800576000,
+          "gain": 0.179376529993775
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800662400,
+          "gain": 0.14972095092974966
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800748800,
+          "gain": 0.04722050290431573
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800835200,
+          "gain": 0.21286800466921724
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800921600,
+          "gain": 0.2655049992078185
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801008000,
+          "gain": 0.21487700992546285
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801094400,
+          "gain": 0.055967801696961784
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801180800,
+          "gain": 0.019971483163633563
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801267200,
+          "gain": 0.10908700057033756
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801353600,
+          "gain": 0.02877083034558626
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801440000,
+          "gain": 0.053807032896011804
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801526400,
+          "gain": 0.19923457882805812
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801612800,
+          "gain": 0.1707771355402474
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801699200,
+          "gain": 0.1937822173473738
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801785600,
+          "gain": 0.06762344497883148
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801872000,
+          "gain": 0.014807709002326377
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801958400,
+          "gain": 0.07862042194658195
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802044800,
+          "gain": 0.1968416932761854
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802131200,
+          "gain": 0.33964866584097564
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802217600,
+          "gain": 0.20695888195094111
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800316800,
+          "gain": 2.6535213640030274e-5
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800403200,
+          "gain": 0.028700947443846537
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800489600,
+          "gain": 0.03694467551328633
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800576000,
+          "gain": 0.07858759593934934
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800662400,
+          "gain": 0.0456481519691978
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800748800,
+          "gain": 0.0009223951735516271
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800835200,
+          "gain": 0.04922764525631242
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800921600,
+          "gain": 0.13295238549882538
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801008000,
+          "gain": 0.08977900645884977
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801094400,
+          "gain": 0.043708103694886015
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801180800,
+          "gain": 1.8952488129764199e-6
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801267200,
+          "gain": 0.014762038338084963
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801353600,
+          "gain": 0.011089130702424416
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801440000,
+          "gain": 0.01596309368279264
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801526400,
+          "gain": 0.294418288174087
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801612800,
+          "gain": 0.21878400776780602
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801699200,
+          "gain": 0.2880310338094173
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801785600,
+          "gain": 0.14319046278549857
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801872000,
+          "gain": 0.022948633565650627
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801958400,
+          "gain": 0.04863039403109203
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802044800,
+          "gain": 0.06804640074507211
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802131200,
+          "gain": 0.19057965071190788
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802217600,
+          "gain": 0.06643243210700457
+        }
+      ],
       "segments": [
         {
           "start": 1799971200,
@@ -3001,6 +3579,584 @@
     "expected": {
       "models": ["opus"],
       "borrowedFrom": null,
+      "kindRatios": null,
+      "gains": [
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800316800,
+          "gain": 7.120577440442228
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800403200,
+          "gain": 9.321693074909597
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800489600,
+          "gain": 11.70266534703372
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800576000,
+          "gain": 13.488463745790977
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800662400,
+          "gain": 15.32330364840092
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800748800,
+          "gain": 15.867078486273789
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800835200,
+          "gain": 19.397327206425125
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800921600,
+          "gain": 22.900437170406878
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801008000,
+          "gain": 23.398638388180597
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801094400,
+          "gain": 25.778339045458903
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801180800,
+          "gain": 29.322292064266595
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801267200,
+          "gain": 35.59884559580604
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801353600,
+          "gain": 37.92003235785905
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801440000,
+          "gain": 36.63128215912834
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801526400,
+          "gain": 31.608167868265433
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801612800,
+          "gain": 25.75445991346307
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801699200,
+          "gain": 20.41744414072868
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801785600,
+          "gain": 17.766600807753342
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801872000,
+          "gain": 13.595435632540756
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801958400,
+          "gain": 13.349093318208206
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802044800,
+          "gain": 11.066085660432275
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802131200,
+          "gain": 8.614289320074793
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802217600,
+          "gain": 6.091410423866262
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800316800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800403200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800489600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800576000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800662400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800748800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800835200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800921600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801008000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801094400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801180800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801267200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801353600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801440000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801526400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801612800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801699200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801785600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801872000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801958400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802044800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802131200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802217600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800316800,
+          "gain": 7.777948661944992
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800403200,
+          "gain": 9.964980017353822
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800489600,
+          "gain": 12.058450770254806
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800576000,
+          "gain": 14.059669533172118
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800662400,
+          "gain": 16.55908755791704
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800748800,
+          "gain": 17.53200729596606
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800835200,
+          "gain": 21.565224596833996
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800921600,
+          "gain": 22.66203445547045
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801008000,
+          "gain": 22.97976741863955
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801094400,
+          "gain": 25.725123994908508
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801180800,
+          "gain": 29.634650937248168
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801267200,
+          "gain": 36.211869339837534
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801353600,
+          "gain": 39.280056711862635
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801440000,
+          "gain": 35.52771227323398
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801526400,
+          "gain": 29.5649903783754
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801612800,
+          "gain": 22.724031824141257
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801699200,
+          "gain": 19.011539511372565
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801785600,
+          "gain": 15.404114426538484
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801872000,
+          "gain": 12.665055835911085
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801958400,
+          "gain": 11.458029395850641
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802044800,
+          "gain": 8.545416973648942
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802131200,
+          "gain": 6.115953673567449
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802217600,
+          "gain": 4.422017520864626
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800316800,
+          "gain": 5.077446556318727
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800403200,
+          "gain": 6.946765057330505
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800489600,
+          "gain": 8.824286641884791
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800576000,
+          "gain": 11.140476504299487
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800662400,
+          "gain": 11.9422137643669
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800748800,
+          "gain": 11.710578951108905
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800835200,
+          "gain": 15.724714192607642
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800921600,
+          "gain": 17.001306241425883
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801008000,
+          "gain": 17.016829977275517
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801094400,
+          "gain": 18.465156732823296
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801180800,
+          "gain": 22.748982689240044
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801267200,
+          "gain": 28.4119545693249
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801353600,
+          "gain": 29.826604038818157
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801440000,
+          "gain": 29.424249242770788
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801526400,
+          "gain": 24.878110604583476
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801612800,
+          "gain": 19.09588194325222
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801699200,
+          "gain": 12.476266521672764
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801785600,
+          "gain": 10.691118670376188
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801872000,
+          "gain": 7.699856547857159
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801958400,
+          "gain": 7.499219698112742
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802044800,
+          "gain": 6.68318173661878
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802131200,
+          "gain": 5.670887673995508
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802217600,
+          "gain": 4.501214126663072
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800316800,
+          "gain": 4.264157718589455
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800403200,
+          "gain": 6.012635028353688
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800489600,
+          "gain": 8.21276817159711
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800576000,
+          "gain": 9.311709483356625
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800662400,
+          "gain": 10.250651272655874
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800748800,
+          "gain": 10.850108497032641
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800835200,
+          "gain": 12.292947844872778
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800921600,
+          "gain": 14.81511249126328
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801008000,
+          "gain": 15.629108757342093
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801094400,
+          "gain": 17.10575025445289
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801180800,
+          "gain": 18.856410129048104
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801267200,
+          "gain": 22.770524194941824
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801353600,
+          "gain": 24.701578968424393
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801440000,
+          "gain": 24.36670920233252
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801526400,
+          "gain": 21.77992334024706
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801612800,
+          "gain": 19.022119835587
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801699200,
+          "gain": 15.793947807413751
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801785600,
+          "gain": 14.724960286236705
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801872000,
+          "gain": 10.980199938848715
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801958400,
+          "gain": 11.488667968662089
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802044800,
+          "gain": 9.94673737220406
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802131200,
+          "gain": 8.072317762742603
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802217600,
+          "gain": 5.502722541846745
+        }
+      ],
       "segments": [
         {
           "start": 1799971200,
@@ -4770,18 +5926,696 @@
     "expected": {
       "models": ["opus"],
       "borrowedFrom": null,
+      "kindRatios": null,
+      "gains": [
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800316800,
+          "gain": 1.128282128054962
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800403200,
+          "gain": 1.0916073437111797
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800489600,
+          "gain": 1.0631190669582842
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800576000,
+          "gain": 2.1241467676750436
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800662400,
+          "gain": 2.7127320069029306
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800748800,
+          "gain": 2.456900452447694
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800835200,
+          "gain": 2.512508206649919
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800921600,
+          "gain": 2.8993375697497052
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801008000,
+          "gain": 3.5239770699739954
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801094400,
+          "gain": 4.066229599062602
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801180800,
+          "gain": 4.7631123906455475
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801267200,
+          "gain": 4.866397277047832
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801353600,
+          "gain": 6.058080308750388
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801440000,
+          "gain": 6.565909891707288
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801526400,
+          "gain": 6.118458805232617
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801612800,
+          "gain": 6.17741075250463
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801699200,
+          "gain": 4.93558441075979
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801785600,
+          "gain": 3.856872863494961
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801872000,
+          "gain": 3.424773067504222
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801958400,
+          "gain": 3.378466554067833
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802044800,
+          "gain": 3.0648248016032977
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802131200,
+          "gain": 3.1171901216609474
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802217600,
+          "gain": 1.933183819812724
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802304000,
+          "gain": 1.8800571166257198
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802390400,
+          "gain": 1.8588942580429388
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802476800,
+          "gain": 1.8509194247531233
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802563200,
+          "gain": 1.365560218653887
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800316800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800403200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800489600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800576000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800662400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800748800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800835200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800921600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801008000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801094400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801180800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801267200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801353600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801440000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801526400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801612800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801699200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801785600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801872000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801958400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802044800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802131200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802217600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802304000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802390400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802476800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802563200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800316800,
+          "gain": 0.701831305216621
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800403200,
+          "gain": 0.621693110107946
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800489600,
+          "gain": 0.6535908769940825
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800576000,
+          "gain": 1.1093584623763764
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800662400,
+          "gain": 1.0253145453922847
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800748800,
+          "gain": 1.1016255182441632
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800835200,
+          "gain": 1.161716293110018
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800921600,
+          "gain": 1.299826730293638
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801008000,
+          "gain": 1.8486837249121457
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801094400,
+          "gain": 1.9303471453648435
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801180800,
+          "gain": 2.246778437689912
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801267200,
+          "gain": 2.3398809888175363
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801353600,
+          "gain": 2.232729277148051
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801440000,
+          "gain": 2.623505599051946
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801526400,
+          "gain": 2.3748254736532557
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801612800,
+          "gain": 2.464994806509359
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801699200,
+          "gain": 1.752430134460694
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801785600,
+          "gain": 1.3043520889267768
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801872000,
+          "gain": 1.091444819290638
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801958400,
+          "gain": 1.0803195168619124
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802044800,
+          "gain": 0.8562900351342596
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802131200,
+          "gain": 0.828433186402449
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802217600,
+          "gain": 0.46324087100584727
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802304000,
+          "gain": 0.39778037258534593
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802390400,
+          "gain": 0.4683591679347006
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802476800,
+          "gain": 0.974084851950852
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802563200,
+          "gain": 0.4937498479961373
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800316800,
+          "gain": 0.5983384179931622
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800403200,
+          "gain": 0.5651397575332747
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800489600,
+          "gain": 0.5177332867048705
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800576000,
+          "gain": 1.7398228225193313
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800662400,
+          "gain": 2.2776704676126327
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800748800,
+          "gain": 2.3086108952374476
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800835200,
+          "gain": 2.2917531933254662
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800921600,
+          "gain": 2.8254574192953927
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801008000,
+          "gain": 3.3877474831878076
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801094400,
+          "gain": 4.372204817276065
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801180800,
+          "gain": 4.902009222597521
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801267200,
+          "gain": 4.98626442064648
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801353600,
+          "gain": 8.938431405075582
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801440000,
+          "gain": 9.585352147127395
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801526400,
+          "gain": 8.991346796745159
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801612800,
+          "gain": 9.01138239279772
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801699200,
+          "gain": 7.267238873632872
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801785600,
+          "gain": 5.675408538671067
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801872000,
+          "gain": 5.318127980529817
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801958400,
+          "gain": 5.317684260347834
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802044800,
+          "gain": 4.992331429419377
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802131200,
+          "gain": 5.005568053615881
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802217600,
+          "gain": 3.073669706457173
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802304000,
+          "gain": 3.058211888586422
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802390400,
+          "gain": 2.9721726804440736
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802476800,
+          "gain": 2.8300058282408362
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802563200,
+          "gain": 2.0445801160984916
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800316800,
+          "gain": 1.0122758159083103
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800403200,
+          "gain": 1.0137393144403506
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800489600,
+          "gain": 0.9935795736051776
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800576000,
+          "gain": 1.1286268813925204
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800662400,
+          "gain": 1.4045336942330906
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800748800,
+          "gain": 0.9962546845958695
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800835200,
+          "gain": 1.0092672593688747
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800921600,
+          "gain": 1.0897679865222838
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801008000,
+          "gain": 1.2388784607962728
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801094400,
+          "gain": 1.239957358757089
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801180800,
+          "gain": 1.6632726476436102
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801267200,
+          "gain": 1.7078102987023005
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801353600,
+          "gain": 1.6015556548899033
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801440000,
+          "gain": 1.7129569498084485
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801526400,
+          "gain": 1.6405230439462337
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801612800,
+          "gain": 1.6712297813018056
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801699200,
+          "gain": 1.5051880827258637
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801785600,
+          "gain": 1.3349105959831613
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801872000,
+          "gain": 1.1602549467175107
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801958400,
+          "gain": 1.1405067937826736
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802044800,
+          "gain": 1.0613054070808836
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802131200,
+          "gain": 1.1004273366765962
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802217600,
+          "gain": 0.9183656773979972
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802304000,
+          "gain": 0.9105624706401256
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802390400,
+          "gain": 0.8880118907999954
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802476800,
+          "gain": 0.7037172326559807
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802563200,
+          "gain": 0.6610565081862467
+        }
+      ],
       "segments": [
         {
           "start": 1799971200,
-          "level": 21.323649772369222,
-          "range": [20.87250589332542, 21.677607868502488],
+          "level": 21.31117920677461,
+          "range": [20.859000447346865, 21.65986086365587],
           "raw": 19.765375597484276,
           "rawRange": [16.579351389619436, 23.91068580778376]
         },
         {
           "start": 1801440000,
-          "level": 25.91629147495773,
-          "range": [25.5766249837567, 26.272136800727274],
+          "level": 25.854944913359258,
+          "range": [25.536301016693002, 26.231157252864847],
           "raw": 27.27775217112299,
           "rawRange": [20.620689793488342, 31.928631427480244]
         }
@@ -4790,8 +6624,8 @@
         {
           "at": 1801440000,
           "variable": { "type": "tokenKind", "kind": "cacheWrite" },
-          "factor": 0.46431715643580534,
-          "range": [0.43123137909716225, 0.4970855894915785]
+          "factor": 0.4679103937486175,
+          "range": [0.43030244516281946, 0.5007587094221746]
         }
       ],
       "costs": [
@@ -4799,20 +6633,20 @@
           "model": "opus",
           "cells": {
             "input": {
-              "value": 1.6269650174266455,
-              "range": [1.27253519913454, 2.7559141331692008]
+              "value": 1.6060479101018204,
+              "range": [1.2539346244939953, 2.620574097752399]
             },
             "cacheRead": {
-              "value": 49.94020282162239,
-              "range": [48.71305587372312, 51.57872912335221]
+              "value": 49.87746044994052,
+              "range": [48.79971813109215, 51.228190515151105]
             },
             "cacheWrite": {
-              "value": 4.365490539432301,
-              "range": [4.1338303179768845, 4.613848259475436]
+              "value": 4.336361353064619,
+              "range": [4.115887286906843, 4.562062646676317]
             },
             "output": {
-              "value": 0.5006782395720447,
-              "range": [0.4820247936638243, 0.516969800417481]
+              "value": 0.5003125016874462,
+              "range": [0.47781590293912046, 0.5169299449310576]
             }
           }
         }
@@ -4820,239 +6654,239 @@
       "days": [
         {
           "start": 1799971200,
-          "value": 20.130692927134497,
-          "range": [18.34867992840318, 22.08577397980967],
+          "value": 20.13712435175757,
+          "range": [18.359555392780905, 22.08679722808508],
           "raw": 13.7089569,
           "rawRange": [7.134131860086098, 26.34314909954433]
         },
         {
           "start": 1800057600,
-          "value": 20.517545841983438,
-          "range": [19.32866890363003, 21.779548787181685],
+          "value": 20.52635747356338,
+          "range": [19.34518916575569, 21.779644929931212],
           "raw": 18.60402022857143,
           "rawRange": [9.71896664264855, 35.61176629069851]
         },
         {
           "start": 1800144000,
-          "value": 20.512042028673864,
-          "range": [19.343320089372114, 21.75137805930504],
+          "value": 20.516487755699217,
+          "range": [19.355881122597673, 21.74668604150143],
           "raw": 26.773361034482758,
           "rawRange": [13.988037799731224, 51.24470432132611]
         },
         {
           "start": 1800230400,
-          "value": 20.127059508854558,
-          "range": [18.933552139314315, 21.39580156392373],
+          "value": 20.135765150044442,
+          "range": [18.94960194923478, 21.3961770418147],
           "raw": 14.211190857142856,
           "rawRange": [7.423105600954572, 27.20666476200608]
         },
         {
           "start": 1800316800,
-          "value": 23.36522480437162,
-          "range": [21.50043888367464, 25.39174819232887],
+          "value": 23.3596590864891,
+          "range": [21.50186252434494, 25.37797235096111],
           "raw": 28.724413249999998,
           "rawRange": [14.967339370053246, 55.12615810713993]
         },
         {
           "start": 1800403200,
-          "value": 21.55548162717062,
-          "range": [19.886363264372058, 23.36469378550105],
+          "value": 21.566794626931475,
+          "range": [19.9030533606226, 23.36961179034343],
           "raw": 26.439518,
           "rawRange": [13.781222106768055, 50.72468222749393]
         },
         {
           "start": 1800489600,
-          "value": 19.58865863465201,
-          "range": [18.428950560325298, 20.821345515517713],
+          "value": 19.57108409205763,
+          "range": [18.420070041430794, 20.794021503549036],
           "raw": 8.2964335,
           "rawRange": [4.333619276506934, 15.882984735890906]
         },
         {
           "start": 1800576000,
-          "value": 22.127038116494976,
-          "range": [20.853137568768247, 23.47876017190355],
+          "value": 22.121569432635837,
+          "range": [20.856904689353293, 23.46291750629378],
           "raw": 23.993902108108106,
           "rawRange": [12.535160352124693, 45.927401182059306]
         },
         {
           "start": 1800662400,
-          "value": 21.820457535422058,
-          "range": [20.49519073665577, 23.231419174040266],
+          "value": 21.824535445885918,
+          "range": [20.507318740418793, 23.226359011524476],
           "raw": 14.23767926923077,
           "rawRange": [7.435858724169636, 27.26134512407919]
         },
         {
           "start": 1800748800,
-          "value": 22.20475704317045,
-          "range": [20.939554118831964, 23.546405646851984],
+          "value": 22.21693349409125,
+          "range": [20.96009871551938, 23.5491321190871],
           "raw": 39.438442853658536,
           "rawRange": [20.60504642717393, 75.48591458983762]
         },
         {
           "start": 1800835200,
-          "value": 22.102557705706907,
-          "range": [20.872477792081735, 23.405130047350287],
+          "value": 22.088926955252738,
+          "range": [20.86885112829675, 23.380333255284164],
           "raw": 13.169911463414634,
           "rawRange": [6.881627628063603, 25.20429429323622]
         },
         {
           "start": 1800921600,
-          "value": 20.252930977112534,
-          "range": [19.10989642580627, 21.464334710353015],
+          "value": 20.256572954066193,
+          "range": [19.12168218131678, 21.458820618006396],
           "raw": 30.030685608695652,
           "rawRange": [15.690669757004411, 57.476327785544804]
         },
         {
           "start": 1801008000,
-          "value": 22.125659159869873,
-          "range": [20.8386665898428, 23.492136176186435],
+          "value": 22.117496298133617,
+          "range": [20.83979754854273, 23.473531417878938],
           "raw": 17.297289791666667,
           "rawRange": [9.036117683842736, 33.11114846056969]
         },
         {
           "start": 1801094400,
-          "value": 20.439631193746326,
-          "range": [19.23564334100859, 21.71897845733619],
+          "value": 20.441387310247055,
+          "range": [19.245334528104554, 21.71177199114568],
           "raw": 9.601343903225807,
           "rawRange": [5.015384752442577, 18.380604738871796]
         },
         {
           "start": 1801180800,
-          "value": 21.65419117351125,
-          "range": [20.173450831024365, 23.24361852152008],
+          "value": 21.656549565074112,
+          "range": [20.18286710119227, 23.237835175400125],
           "raw": 19.413984083333332,
           "rawRange": [10.130761139542388, 37.203796713436766]
         },
         {
           "start": 1801267200,
-          "value": 23.598453415478453,
-          "range": [22.291654131973154, 24.981860937980272],
+          "value": 23.580093820715852,
+          "range": [22.284234949284585, 24.951308665483822],
           "raw": 9.152790413043478,
           "rawRange": [4.782698801454159, 17.51596239337288]
         },
         {
           "start": 1801353600,
-          "value": 20.09944873058192,
-          "range": [18.88761372327158, 21.38903543836956],
+          "value": 20.09911583418969,
+          "range": [18.895004637012953, 21.379960739720552],
           "raw": 21.12477374074074,
           "rawRange": [11.033255492051415, 40.44645444121017]
         },
         {
           "start": 1801440000,
-          "value": 26.849350529818498,
-          "range": [24.309493263091642, 29.654572231152446],
+          "value": 26.86025701382515,
+          "range": [24.325562418213448, 29.659063763662434],
           "raw": 23.438695444444445,
           "rawRange": [12.185504580653783, 45.084094835894405]
         },
         {
           "start": 1801526400,
-          "value": 24.21012389186072,
-          "range": [22.617116521185075, 25.915332677807406],
+          "value": 24.19653214681091,
+          "range": [22.612838028791764, 25.89114056299356],
           "raw": 28.65195147368421,
           "rawRange": [14.955811570430226, 54.890657012118226]
         },
         {
           "start": 1801612800,
-          "value": 25.90752932092524,
-          "range": [24.307612293726194, 27.61275222773888],
+          "value": 25.94319445866331,
+          "range": [24.35075889818428, 27.639768498968824],
           "raw": 21.75623611764706,
           "rawRange": [11.36134602115846, 41.6617722165412]
         },
         {
           "start": 1801699200,
-          "value": 24.51150807058573,
-          "range": [23.06845095288654, 26.04483626236767],
+          "value": 24.536275487115986,
+          "range": [23.10141482594416, 26.060257318246038],
           "raw": 14.057877954545456,
           "rawRange": [7.343335589973829, 26.912011600657276]
         },
         {
           "start": 1801785600,
-          "value": 24.714656664839715,
-          "range": [23.29079415445722, 26.225565775480998],
+          "value": 24.70863089597799,
+          "range": [23.295072193892242, 26.20796517272653],
           "raw": 8.676250423076924,
           "rawRange": [4.532725383464507, 16.607518663838757]
         },
         {
           "start": 1801872000,
-          "value": 25.962248622998004,
-          "range": [23.506308180324787, 28.674785865631772],
+          "value": 25.943332412343683,
+          "range": [23.49516430941454, 28.646596712144195],
           "raw": 9.609951777777777,
           "rawRange": [4.996101924082519, 18.484645544570945]
         },
         {
           "start": 1801958400,
-          "value": 26.803704280283636,
-          "range": [25.008495320160424, 28.727780458096216],
+          "value": 26.819240462820403,
+          "range": [25.032140252540643, 28.73392573491915],
           "raw": 24.046700833333333,
           "rawRange": [12.550280587994285, 46.07417474960579]
         },
         {
           "start": 1802044800,
-          "value": 25.89559285283248,
-          "range": [24.29641296109354, 27.600030106233707],
+          "value": 25.87994834367235,
+          "range": [24.291394932815805, 27.57238635836179],
           "raw": 15.98288317647059,
           "rawRange": [8.346437554809608, 30.606178139498915]
         },
         {
           "start": 1802131200,
-          "value": 26.32341541893078,
-          "range": [24.120131477240424, 28.72796112125006],
+          "value": 26.357230321294175,
+          "range": [24.158112196773537, 28.75653463942977],
           "raw": 25.08881881818182,
           "rawRange": [13.065710012319878, 48.17563141214954]
         },
         {
           "start": 1802217600,
-          "value": 24.77858535921154,
-          "range": [23.297172433446285, 26.354197882069265],
+          "value": 24.778174396392707,
+          "range": [23.306371854543983, 26.342921594565965],
           "raw": 34.6505273,
           "rawRange": [18.098548294938226, 66.34007449668457]
         },
         {
           "start": 1802304000,
-          "value": 27.236100193068207,
-          "range": [25.74590276144313, 28.812551674737616],
+          "value": 27.20994414105873,
+          "range": [25.73278114037078, 28.77190211663489],
           "raw": 47.7568,
           "rawRange": [24.95636283216783, 91.38799437954341]
         },
         {
           "start": 1802390400,
-          "value": 25.840367897031687,
-          "range": [24.39438200822413, 27.37206512666869],
+          "value": 25.820261754324292,
+          "range": [24.38614363922845, 27.338718533149546],
           "raw": 33.7758487027027,
           "rawRange": [17.64827115976283, 64.64134335089142]
         },
         {
           "start": 1802476800,
-          "value": 27.725919512800907,
-          "range": [26.146126751305303, 29.401165998399232],
+          "value": 27.706248202908156,
+          "range": [26.138877245326608, 29.36760375269744],
           "raw": 15.368722585365854,
           "rawRange": [8.029557444062311, 29.41602143722101]
         },
         {
           "start": 1802563200,
-          "value": 25.498542436760975,
-          "range": [23.756024029952258, 27.368875598860345],
+          "value": 25.491576318747644,
+          "range": [23.758037506087774, 27.351605242984625],
           "raw": 26.367017058823528,
           "rawRange": [13.75911824155879, 50.527917296357835]
         },
         {
           "start": 1802649600,
-          "value": 25.20009062714457,
-          "range": [23.335474347284514, 27.213698687474846],
+          "value": 25.220596847981817,
+          "range": [23.362160054701658, 27.226870455432007],
           "raw": 25.81198714285714,
           "rawRange": [13.460186997936523, 49.49847133365691]
         },
         {
           "start": 1802736000,
-          "value": 24.83178808815843,
-          "range": [22.90897354863899, 26.915989856378346],
+          "value": 24.840715745958338,
+          "range": [22.924412253199584, 26.9172073838176],
           "raw": 17.12683611111111,
           "rawRange": [8.92711933831161, 32.858137553736]
         },
         {
           "start": 1802822400,
-          "value": 26.502147961101702,
-          "range": [24.78029352957742, 28.34364515149085],
+          "value": 26.501881696304384,
+          "range": [24.789396339929052, 28.332667880000642],
           "raw": 28.87353742857143,
           "rawRange": [15.072865899312832, 55.31006307679833]
         }
@@ -7074,6 +8908,1785 @@
     "expected": {
       "models": ["fable", "opus"],
       "borrowedFrom": null,
+      "kindRatios": null,
+      "gains": [
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800316800,
+          "gain": 0.48597860450558583
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800403200,
+          "gain": 0.49926696002416954
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800489600,
+          "gain": 0.4684776294040147
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800576000,
+          "gain": 0.403213311010191
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800662400,
+          "gain": 0.38896267985082483
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800835200,
+          "gain": 0.17912495179028579
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800921600,
+          "gain": 0.17154019344063046
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801008000,
+          "gain": 0.013833751026862313
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801094400,
+          "gain": 0.016915731321088614
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801180800,
+          "gain": 0.021522631494157923
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801267200,
+          "gain": 0.01446382913298252
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801353600,
+          "gain": 0.008477927718586102
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801440000,
+          "gain": 0.02235200415532846
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801526400,
+          "gain": 0.060651303850397006
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801612800,
+          "gain": 0.13383113856067347
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801699200,
+          "gain": 0.2175956233324437
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801785600,
+          "gain": 0.33913319383437146
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801872000,
+          "gain": 0.3642476159521845
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801958400,
+          "gain": 0.25584209204736863
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802044800,
+          "gain": 2.1820566330125324e-5
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802131200,
+          "gain": 0.009298516420867391
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802217600,
+          "gain": 0.011120753286055914
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802304000,
+          "gain": 0.01944651581036201
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802390400,
+          "gain": 0.038482889922433434
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1800316800,
+          "gain": 0.51897782263359
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1800403200,
+          "gain": 0.5332912223930271
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1800489600,
+          "gain": 0.5317312710320702
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1800576000,
+          "gain": 0.26791904194637306
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1800662400,
+          "gain": 0.23069212713850226
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1800835200,
+          "gain": 0.1902957037436674
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1800921600,
+          "gain": 0.17259675620307516
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1801008000,
+          "gain": 0.038647535905093365
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1801094400,
+          "gain": 0.03956235206644526
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1801180800,
+          "gain": 0.04667467650023353
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1801267200,
+          "gain": 0.031040028070375796
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1801353600,
+          "gain": 0.0027832084464873732
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1801440000,
+          "gain": 0.017607765331020448
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1801526400,
+          "gain": 0.032681777680101526
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1801612800,
+          "gain": 0.0484491497543824
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1801699200,
+          "gain": 0.14594486459849454
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1801785600,
+          "gain": 0.27521196282731136
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1801872000,
+          "gain": 0.3083566740417535
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1801958400,
+          "gain": 0.17641381952494162
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1802044800,
+          "gain": 0.010390471866732602
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1802131200,
+          "gain": 0.009098329029251409
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1802217600,
+          "gain": 0.011231127075436659
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1802304000,
+          "gain": 0.0032249995776098103
+        },
+        {
+          "variable": { "type": "model", "model": "opus" },
+          "at": 1802390400,
+          "gain": 0.003607236007210955
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800316800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800403200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800489600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800576000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800662400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800835200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800921600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801008000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801094400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801180800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801267200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801353600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801440000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801526400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801612800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801699200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801785600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801872000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801958400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802044800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802131200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802217600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802304000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802390400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800316800,
+          "gain": 0.28740497732439757
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800403200,
+          "gain": 0.29175283905123583
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800489600,
+          "gain": 0.2748760431587488
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800576000,
+          "gain": 0.26014554569774395
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800662400,
+          "gain": 0.2405557631612259
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800835200,
+          "gain": 0.10830848098266813
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800921600,
+          "gain": 0.10237614528616608
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801008000,
+          "gain": 0.00776983563746611
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801094400,
+          "gain": 0.010708781135821693
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801180800,
+          "gain": 0.01598873616464803
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801267200,
+          "gain": 0.0090635834932518
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801353600,
+          "gain": 0.01486402018667744
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801440000,
+          "gain": 0.029755564416060958
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801526400,
+          "gain": 0.06358029797243729
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801612800,
+          "gain": 0.11948168647386019
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801699200,
+          "gain": 0.18635472669291478
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801785600,
+          "gain": 0.30475757927828223
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801872000,
+          "gain": 0.3376373855070944
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801958400,
+          "gain": 0.25346823791687145
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802044800,
+          "gain": 0.0011909321038238308
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802131200,
+          "gain": 0.0009823680512413848
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802217600,
+          "gain": 0.0014103109811552724
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802304000,
+          "gain": 0.005455613550651802
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802390400,
+          "gain": 0.008584098637550393
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800316800,
+          "gain": 0.653923281125338
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800403200,
+          "gain": 0.6799771249919857
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800489600,
+          "gain": 0.6738253788204895
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800576000,
+          "gain": 0.5952758188590899
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800662400,
+          "gain": 0.5775291089498064
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800835200,
+          "gain": 0.27339410883168025
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800921600,
+          "gain": 0.2729567344612941
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801008000,
+          "gain": 0.07642218183876728
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801094400,
+          "gain": 0.0861539671265781
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801180800,
+          "gain": 0.09497122472716837
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801267200,
+          "gain": 0.07887978608406063
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801353600,
+          "gain": 0.014703991358099005
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801440000,
+          "gain": 0.0033390598501507234
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801526400,
+          "gain": 0.0019940557308119155
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801612800,
+          "gain": 0.009799496747451158
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801699200,
+          "gain": 0.05535808912195142
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801785600,
+          "gain": 0.09985452510294245
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801872000,
+          "gain": 0.10094499476997315
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801958400,
+          "gain": 0.04054282650057486
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802044800,
+          "gain": 0.01700234556865623
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802131200,
+          "gain": 0.004085715448492752
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802217600,
+          "gain": 0.0031897813424362053
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802304000,
+          "gain": 0.0007922901620365241
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802390400,
+          "gain": 0.004439415040556888
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800316800,
+          "gain": 0.2006147876695532
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800403200,
+          "gain": 0.21205725302031822
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800489600,
+          "gain": 0.19179613370443738
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800576000,
+          "gain": 0.14465055193465748
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800662400,
+          "gain": 0.14582939289433525
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800835200,
+          "gain": 0.0690650713187927
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800921600,
+          "gain": 0.06093487243893181
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801008000,
+          "gain": 0.007790489600555476
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801094400,
+          "gain": 0.006572375328697313
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801180800,
+          "gain": 0.005323999123086139
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801267200,
+          "gain": 0.00750395755544345
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801353600,
+          "gain": 0.08909122141451256
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801440000,
+          "gain": 0.11102659961786142
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801526400,
+          "gain": 0.16448312422640188
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801612800,
+          "gain": 0.3696128992970801
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801699200,
+          "gain": 0.4272016222628
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801785600,
+          "gain": 0.6135598145295827
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801872000,
+          "gain": 0.6709359777707677
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801958400,
+          "gain": 0.5618576295058672
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802044800,
+          "gain": 0.05199857414082068
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802131200,
+          "gain": 0.1127596894708322
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802217600,
+          "gain": 0.12451422221496901
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802304000,
+          "gain": 0.14499234338992892
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802390400,
+          "gain": 0.16188146716139393
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1800316800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1800403200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1800489600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1800576000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1800662400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1800835200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1800921600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1801008000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1801094400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1801180800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1801267200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1801353600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1801440000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1801526400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1801612800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1801699200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1801785600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1801872000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1801958400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1802044800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1802131200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1802217600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1802304000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "input" },
+          "at": 1802390400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1800316800,
+          "gain": 0.25868850621100153
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1800403200,
+          "gain": 0.26478663367603483
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1800489600,
+          "gain": 0.25309717974005563
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1800576000,
+          "gain": 0.25070018799214944
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1800662400,
+          "gain": 0.2418038571102218
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1800835200,
+          "gain": 0.09376420097716137
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1800921600,
+          "gain": 0.09075294976062213
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1801008000,
+          "gain": 0.006172728136317264
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1801094400,
+          "gain": 0.009731480861174648
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1801180800,
+          "gain": 0.012774798370181837
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1801267200,
+          "gain": 0.008134249495413155
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1801353600,
+          "gain": 0.00899484120921071
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1801440000,
+          "gain": 0.017342075023832195
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1801526400,
+          "gain": 0.046410347857316125
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1801612800,
+          "gain": 0.10229987406308252
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1801699200,
+          "gain": 0.13891886209992493
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1801785600,
+          "gain": 0.21454730967475732
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1801872000,
+          "gain": 0.23102582574748654
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1801958400,
+          "gain": 0.17959647308117208
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1802044800,
+          "gain": 0.0009806662812155166
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1802131200,
+          "gain": 0.002618572550651885
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1802217600,
+          "gain": 0.0030098433178742316
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1802304000,
+          "gain": 0.0051696303079940345
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "cacheRead" },
+          "at": 1802390400,
+          "gain": 0.006402782452534402
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1800316800,
+          "gain": 0.556175106536405
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1800403200,
+          "gain": 0.583513890667549
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1800489600,
+          "gain": 0.568085605112058
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1800576000,
+          "gain": 0.5425101091575243
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1800662400,
+          "gain": 0.5372200527221473
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1800835200,
+          "gain": 0.20666768510128505
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1800921600,
+          "gain": 0.20812703879081443
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1801008000,
+          "gain": 0.0426454610944135
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1801094400,
+          "gain": 0.05185825911874817
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1801180800,
+          "gain": 0.056188860476781184
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1801267200,
+          "gain": 0.047064653297638766
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1801353600,
+          "gain": 0.005618306217540035
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1801440000,
+          "gain": 0.0006894514727523858
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1801526400,
+          "gain": 0.008118835699577817
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1801612800,
+          "gain": 0.024961065893347626
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1801699200,
+          "gain": 0.06130599059883869
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1801785600,
+          "gain": 0.09806869718677093
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1801872000,
+          "gain": 0.09892143416646548
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1801958400,
+          "gain": 0.050880545854249275
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1802044800,
+          "gain": 0.00502625707002728
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1802131200,
+          "gain": 0.00047906207645056196
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1802217600,
+          "gain": 0.0009026754492403711
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1802304000,
+          "gain": 0.0020133879867143653
+        },
+        {
+          "variable": {
+            "type": "cell",
+            "model": "fable",
+            "kind": "cacheWrite"
+          },
+          "at": 1802390400,
+          "gain": 0.00785351305464726
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1800316800,
+          "gain": 0.17439791061825038
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1800403200,
+          "gain": 0.18526701470165444
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1800489600,
+          "gain": 0.1688397945591276
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1800576000,
+          "gain": 0.14759168891941188
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1800662400,
+          "gain": 0.1484952768551589
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1800835200,
+          "gain": 0.05836327162869199
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1800921600,
+          "gain": 0.05319836435685897
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1801008000,
+          "gain": 0.011247561397136315
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1801094400,
+          "gain": 0.009247186338470737
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1801180800,
+          "gain": 0.008380837803529792
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1801267200,
+          "gain": 0.01035902746747731
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1801353600,
+          "gain": 0.07996548256118224
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1801440000,
+          "gain": 0.09513260929443142
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1801526400,
+          "gain": 0.14843532021154218
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1801612800,
+          "gain": 0.40331818489876214
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1801699200,
+          "gain": 0.44258857142128316
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1801785600,
+          "gain": 0.5891509221803984
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1801872000,
+          "gain": 0.6260207719529264
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1801958400,
+          "gain": 0.5449533914087455
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1802044800,
+          "gain": 0.07661511636512312
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1802131200,
+          "gain": 0.17547527896601262
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1802217600,
+          "gain": 0.17931278837530548
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1802304000,
+          "gain": 0.1890472699214227
+        },
+        {
+          "variable": { "type": "cell", "model": "fable", "kind": "output" },
+          "at": 1802390400,
+          "gain": 0.19719249018311297
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1800316800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1800403200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1800489600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1800576000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1800662400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1800835200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1800921600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1801008000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1801094400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1801180800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1801267200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1801353600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1801440000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1801526400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1801612800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1801699200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1801785600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1801872000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1801958400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1802044800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1802131200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1802217600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1802304000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "input" },
+          "at": 1802390400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1800316800,
+          "gain": 0.13010054614902947
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1800403200,
+          "gain": 0.13570801001517915
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1800489600,
+          "gain": 0.13657660509627612
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1800576000,
+          "gain": 0.1022413571996943
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1800662400,
+          "gain": 0.08326899639552847
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1800835200,
+          "gain": 0.06511533102372406
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1800921600,
+          "gain": 0.05837738123673409
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1801008000,
+          "gain": 0.0064774205914684396
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1801094400,
+          "gain": 0.006733585779990537
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1801180800,
+          "gain": 0.014526509683310039
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1801267200,
+          "gain": 0.006051157233139189
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1801353600,
+          "gain": 0.023855992007813593
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1801440000,
+          "gain": 0.05065407851527266
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1801526400,
+          "gain": 0.07057905384062413
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1801612800,
+          "gain": 0.0878932951232462
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1801699200,
+          "gain": 0.1926012069226041
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1801785600,
+          "gain": 0.35012405292333343
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1801872000,
+          "gain": 0.4111623691657301
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1801958400,
+          "gain": 0.2849179210463929
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1802044800,
+          "gain": 0.0007919891797477448
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1802131200,
+          "gain": 0.0005277863721154945
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1802217600,
+          "gain": 0.000242915001128909
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1802304000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheRead" },
+          "at": 1802390400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1800316800,
+          "gain": 0.5144268059301034
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1800403200,
+          "gain": 0.5274700986826102
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1800489600,
+          "gain": 0.5380728928874693
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1800576000,
+          "gain": 0.3528631606102481
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1800662400,
+          "gain": 0.31774124325949926
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1800835200,
+          "gain": 0.26812992139003844
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1800921600,
+          "gain": 0.2621265171625087
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1801008000,
+          "gain": 0.12830565843657465
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1801094400,
+          "gain": 0.12907721773115668
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1801180800,
+          "gain": 0.14744508872294562
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1801267200,
+          "gain": 0.12051289737086734
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1801353600,
+          "gain": 0.03707757595801062
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1801440000,
+          "gain": 0.012815777612674047
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1801526400,
+          "gain": 0.004563903967864687
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1801612800,
+          "gain": 0.002700917230083184
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1801699200,
+          "gain": 0.019331112062753706
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1801785600,
+          "gain": 0.05164486010000166
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1801872000,
+          "gain": 0.0522869510995344
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1801958400,
+          "gain": 0.007180093520668254
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1802044800,
+          "gain": 0.04545082163705642
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1802131200,
+          "gain": 0.043468009449163944
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1802217600,
+          "gain": 0.050580183066490036
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1802304000,
+          "gain": 0.03496187445533754
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "cacheWrite" },
+          "at": 1802390400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1800316800,
+          "gain": 0.13608122129603561
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1800403200,
+          "gain": 0.1404825198780928
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1800489600,
+          "gain": 0.13734971840102753
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1800576000,
+          "gain": 0.06810685845815068
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1800662400,
+          "gain": 0.06921872071316602
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1800835200,
+          "gain": 0.05704816834853334
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1800921600,
+          "gain": 0.047081891763540724
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1801008000,
+          "gain": 0.00025065050292282225
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1801094400,
+          "gain": 0.0002271588258041215
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1801180800,
+          "gain": 3.417497919383951e-7
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1801267200,
+          "gain": 0.00038584095948895067
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1801353600,
+          "gain": 0.0623051507294062
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1801440000,
+          "gain": 0.08827780737233386
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1801526400,
+          "gain": 0.11146095014118303
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1801612800,
+          "gain": 0.15211332853583995
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1801699200,
+          "gain": 0.21158067982342893
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1801785600,
+          "gain": 0.375922233441856
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1801872000,
+          "gain": 0.440528081516043
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1801958400,
+          "gain": 0.32350123101132744
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1802044800,
+          "gain": 0.0006195984295566266
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1802131200,
+          "gain": 0.0010266506662605587
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1802217600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1802304000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "cell", "model": "opus", "kind": "output" },
+          "at": 1802390400,
+          "gain": 0.0
+        }
+      ],
       "segments": [
         {
           "start": 1799971200,
@@ -9410,6 +13023,959 @@
     "expected": {
       "models": ["opus"],
       "borrowedFrom": null,
+      "kindRatios": null,
+      "gains": [
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800316800,
+          "gain": 7.291655193057378
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800403200,
+          "gain": 11.662026022587165
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800489600,
+          "gain": 14.821522080692674
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800576000,
+          "gain": 16.37920649423245
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800662400,
+          "gain": 18.080675047504158
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800748800,
+          "gain": 20.393784724854
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800835200,
+          "gain": 22.58429985051191
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800921600,
+          "gain": 24.758896516310617
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801008000,
+          "gain": 28.61643616868112
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801094400,
+          "gain": 30.84515001594314
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801180800,
+          "gain": 36.6084431452871
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801267200,
+          "gain": 31.428719668062605
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801353600,
+          "gain": 25.68426443610665
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801440000,
+          "gain": 16.971783428020494
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801526400,
+          "gain": 12.249420870800693
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801612800,
+          "gain": 9.964314779748268
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801699200,
+          "gain": 6.642973714531013
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801785600,
+          "gain": 4.5145156280088194
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801872000,
+          "gain": 2.83165849809626
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801958400,
+          "gain": 1.4271003199544647
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802044800,
+          "gain": 0.06045236961352247
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802131200,
+          "gain": 0.22399483283089558
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802217600,
+          "gain": 0.47193087032822645
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802304000,
+          "gain": 2.5568572234882967
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802390400,
+          "gain": 3.8770621772451177
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802476800,
+          "gain": 5.151401912903679
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802563200,
+          "gain": 7.8174361746947545
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802649600,
+          "gain": 7.895891041430811
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802736000,
+          "gain": 7.6728491508714916
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802822400,
+          "gain": 6.590222586287005
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802908800,
+          "gain": 6.1281264685769505
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802995200,
+          "gain": 5.046759020403925
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1803081600,
+          "gain": 5.255596510580281
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1803168000,
+          "gain": 3.8934862936102532
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1803254400,
+          "gain": 2.947342343474767
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1803340800,
+          "gain": 2.6024036163692577
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1803427200,
+          "gain": 2.2333422451201423
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1803513600,
+          "gain": 1.575437628453377
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800316800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800403200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800489600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800576000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800662400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800748800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800835200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800921600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801008000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801094400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801180800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801267200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801353600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801440000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801526400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801612800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801699200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801785600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801872000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801958400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802044800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802131200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802217600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802304000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802390400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802476800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802563200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802649600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802736000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802822400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802908800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802995200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1803081600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1803168000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1803254400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1803340800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1803427200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1803513600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800316800,
+          "gain": 7.504345029974753
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800403200,
+          "gain": 9.92852313682831
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800489600,
+          "gain": 13.987696521675076
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800576000,
+          "gain": 15.542461496928189
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800662400,
+          "gain": 17.475049346196247
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800748800,
+          "gain": 19.871133472234153
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800835200,
+          "gain": 21.76592618199032
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800921600,
+          "gain": 24.201305405526448
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801008000,
+          "gain": 27.03942134989793
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801094400,
+          "gain": 29.29719254687846
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801180800,
+          "gain": 36.368481035993646
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801267200,
+          "gain": 29.660600504814532
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801353600,
+          "gain": 23.85180845047158
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801440000,
+          "gain": 17.293331159535224
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801526400,
+          "gain": 14.724787130268394
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801612800,
+          "gain": 13.274097206692263
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801699200,
+          "gain": 8.2572176090558
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801785600,
+          "gain": 5.468483421775824
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801872000,
+          "gain": 3.5536536505002725
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801958400,
+          "gain": 1.950348379923193
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802044800,
+          "gain": 0.14952962615812998
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802131200,
+          "gain": 0.05905367959944972
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802217600,
+          "gain": 0.166589073420094
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802304000,
+          "gain": 1.626961577133176
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802390400,
+          "gain": 2.383063133359767
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802476800,
+          "gain": 4.211004948679634
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802563200,
+          "gain": 7.332180101494637
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802649600,
+          "gain": 7.502195329127898
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802736000,
+          "gain": 6.632325190960668
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802822400,
+          "gain": 5.50318957503972
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802908800,
+          "gain": 4.926044399181552
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802995200,
+          "gain": 4.104979680612567
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1803081600,
+          "gain": 4.054738739425541
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1803168000,
+          "gain": 3.0650173611946725
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1803254400,
+          "gain": 2.5028598919369913
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1803340800,
+          "gain": 2.3840208187033416
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1803427200,
+          "gain": 1.9502510197000829
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1803513600,
+          "gain": 1.4563119343017803
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800316800,
+          "gain": 6.597858957720004
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800403200,
+          "gain": 9.878388736291413
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800489600,
+          "gain": 12.837588805994534
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800576000,
+          "gain": 13.989550774610851
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800662400,
+          "gain": 15.796416668020457
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800748800,
+          "gain": 17.65995659817357
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800835200,
+          "gain": 20.322624130056095
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800921600,
+          "gain": 21.99998875106062
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801008000,
+          "gain": 25.16387488249174
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801094400,
+          "gain": 26.939229275970472
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801180800,
+          "gain": 32.66627384629783
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801267200,
+          "gain": 28.411140857851947
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801353600,
+          "gain": 22.44295532575891
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801440000,
+          "gain": 15.109309921531136
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801526400,
+          "gain": 8.874974884902365
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801612800,
+          "gain": 6.489731272452147
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801699200,
+          "gain": 4.305453854901497
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801785600,
+          "gain": 2.4841511769972824
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801872000,
+          "gain": 1.405796286396285
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801958400,
+          "gain": 0.7962729442117258
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802044800,
+          "gain": 0.00028043831338834234
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802131200,
+          "gain": 0.3409834425781904
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802217600,
+          "gain": 0.7372924373015904
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802304000,
+          "gain": 2.637187312285765
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802390400,
+          "gain": 4.065596140615465
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802476800,
+          "gain": 5.114631772740856
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802563200,
+          "gain": 8.381945220734774
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802649600,
+          "gain": 8.49919859227597
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802736000,
+          "gain": 8.119492366303145
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802822400,
+          "gain": 6.935157827472137
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802908800,
+          "gain": 6.655090303817276
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1802995200,
+          "gain": 5.484547751388545
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1803081600,
+          "gain": 5.557399065413791
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1803168000,
+          "gain": 4.324594202182851
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1803254400,
+          "gain": 3.601497652460275
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1803340800,
+          "gain": 3.218087802332062
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1803427200,
+          "gain": 2.932477534846771
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1803513600,
+          "gain": 2.076944380562082
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800316800,
+          "gain": 3.887123953253084
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800403200,
+          "gain": 7.449484090737998
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800489600,
+          "gain": 8.889301871298128
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800576000,
+          "gain": 10.205647988815295
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800662400,
+          "gain": 11.074485338445292
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800748800,
+          "gain": 12.561389077707164
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800835200,
+          "gain": 13.56149600015144
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800921600,
+          "gain": 14.898334215548196
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801008000,
+          "gain": 18.13086287494977
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801094400,
+          "gain": 19.386048200692215
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801180800,
+          "gain": 22.219383832450866
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801267200,
+          "gain": 20.120094856874317
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801353600,
+          "gain": 17.389845562942792
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801440000,
+          "gain": 10.782816761833013
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801526400,
+          "gain": 7.654366714159945
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801612800,
+          "gain": 6.131673838886326
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801699200,
+          "gain": 4.489724218031297
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801785600,
+          "gain": 3.5677558151231006
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801872000,
+          "gain": 2.356474771846899
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801958400,
+          "gain": 1.062196583046528
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802044800,
+          "gain": 0.07666029904195644
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802131200,
+          "gain": 0.2085618900949018
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802217600,
+          "gain": 0.37553335988275927
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802304000,
+          "gain": 2.1346508487512335
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802390400,
+          "gain": 3.2381658277077636
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802476800,
+          "gain": 3.707559214538469
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802563200,
+          "gain": 4.685424923989337
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802649600,
+          "gain": 4.730278291266672
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802736000,
+          "gain": 5.118658241973825
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802822400,
+          "gain": 4.605768431361615
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802908800,
+          "gain": 4.280367818479065
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802995200,
+          "gain": 3.4001068147857216
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1803081600,
+          "gain": 3.83174238976381
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1803168000,
+          "gain": 2.660987923494558
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1803254400,
+          "gain": 1.6898753428221294
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1803340800,
+          "gain": 1.2639852957358158
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1803427200,
+          "gain": 1.0338592348508289
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1803513600,
+          "gain": 0.6164605903636959
+        }
+      ],
       "segments": [
         {
           "start": 1799971200,
@@ -12265,6 +16831,436 @@
     "expected": {
       "models": ["opus"],
       "borrowedFrom": "five_hour",
+      "kindRatios": [
+        -0.2759190263804931, -3.2110011563394845, 0.0, 1.3328413863801538
+      ],
+      "gains": [
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800316800,
+          "gain": 0.069819595613011
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800403200,
+          "gain": 0.27028553988591936
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800489600,
+          "gain": 0.737521807260106
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800576000,
+          "gain": 0.48711723801637713
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800662400,
+          "gain": 0.2211162724956352
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800748800,
+          "gain": 0.5614089967881876
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800835200,
+          "gain": 0.47732809180468844
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800921600,
+          "gain": 0.05462774712311976
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801008000,
+          "gain": 0.005281963144627503
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801094400,
+          "gain": 0.4583109688516299
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801180800,
+          "gain": 0.21348127225594044
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801267200,
+          "gain": 0.46079656877384406
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801353600,
+          "gain": 0.47845201180755126
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801440000,
+          "gain": 0.11969040436553079
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801526400,
+          "gain": 0.018255581124583753
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801612800,
+          "gain": 0.0002154306289505875
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801699200,
+          "gain": 0.4663588263319718
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800316800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800403200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800489600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800576000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800662400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800748800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800835200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800921600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801008000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801094400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801180800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801267200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801353600,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801440000,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801526400,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801612800,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801699200,
+          "gain": 0.0
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800316800,
+          "gain": 0.05601052541746074
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800403200,
+          "gain": 0.2544564970477729
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800489600,
+          "gain": 0.7122301094844795
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800576000,
+          "gain": 0.47084292481015083
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800662400,
+          "gain": 0.21454333520970592
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800748800,
+          "gain": 0.5515072443342078
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800835200,
+          "gain": 0.4712461214783621
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800921600,
+          "gain": 0.05101321860587506
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801008000,
+          "gain": 0.005368200857508982
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801094400,
+          "gain": 0.479020278030897
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801180800,
+          "gain": 0.23409271799711648
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801267200,
+          "gain": 0.48582378518498953
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801353600,
+          "gain": 0.5032200858911181
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801440000,
+          "gain": 0.13211362397088477
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801526400,
+          "gain": 0.023123885191589616
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801612800,
+          "gain": 5.559385218245078e-5
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801699200,
+          "gain": 0.46200467947740304
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800316800,
+          "gain": 0.06884639263792786
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800403200,
+          "gain": 0.2614314110913602
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800489600,
+          "gain": 0.7255283843276078
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800576000,
+          "gain": 0.4752458191565923
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800662400,
+          "gain": 0.21047057703247327
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800748800,
+          "gain": 0.5485441461889945
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800835200,
+          "gain": 0.4705830411264122
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1800921600,
+          "gain": 0.05599680361655361
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801008000,
+          "gain": 0.003758276052115943
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801094400,
+          "gain": 0.4232977000270351
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801180800,
+          "gain": 0.19418105948392028
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801267200,
+          "gain": 0.4378316395067563
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801353600,
+          "gain": 0.4466946863006714
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801440000,
+          "gain": 0.10503618400893244
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801526400,
+          "gain": 0.013292320210508178
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801612800,
+          "gain": 0.00012137554759546505
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheWrite" },
+          "at": 1801699200,
+          "gain": 0.4378733431686582
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800316800,
+          "gain": 0.09246854463873148
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800403200,
+          "gain": 0.3036800278420632
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800489600,
+          "gain": 0.7846046157019804
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800576000,
+          "gain": 0.5241830149798273
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800662400,
+          "gain": 0.24379286066872624
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800748800,
+          "gain": 0.5903145661510188
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800835200,
+          "gain": 0.4914780518674695
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800921600,
+          "gain": 0.057938708170014085
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801008000,
+          "gain": 0.0073286638661549585
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801094400,
+          "gain": 0.4674338910551727
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801180800,
+          "gain": 0.20441482873733358
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801267200,
+          "gain": 0.4467265361185763
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801353600,
+          "gain": 0.47705510449577215
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801440000,
+          "gain": 0.11800268968008379
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801526400,
+          "gain": 0.01719011786986717
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801612800,
+          "gain": 0.0011311334459679964
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801699200,
+          "gain": 0.5159899759568701
+        }
+      ],
       "segments": [
         {
           "start": 1799971200,
@@ -13897,6 +18893,469 @@
     "expected": {
       "models": ["opus"],
       "borrowedFrom": null,
+      "kindRatios": null,
+      "gains": [
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800316800,
+          "gain": 0.05019149888873989
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800403200,
+          "gain": 0.003008716427007397
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800489600,
+          "gain": 0.033825075351565904
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800576000,
+          "gain": 0.017637362125677073
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800662400,
+          "gain": 0.031634967727666455
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800748800,
+          "gain": 0.03420104552709752
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800835200,
+          "gain": 0.027442440813059236
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1800921600,
+          "gain": 0.006533311989080947
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801008000,
+          "gain": 0.020744752790616404
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801094400,
+          "gain": 0.015686676991338532
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801180800,
+          "gain": 0.0020989313284223163
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801267200,
+          "gain": 0.009684990551034797
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801353600,
+          "gain": 0.00023771067621149131
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801440000,
+          "gain": 0.017301590204925596
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801526400,
+          "gain": 0.025209867267296366
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801612800,
+          "gain": 0.02408871980081358
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801699200,
+          "gain": 0.012055451205648816
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801785600,
+          "gain": 0.002989361466650933
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801872000,
+          "gain": 0.00014354624957907134
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1801958400,
+          "gain": 0.0029705711810364428
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802044800,
+          "gain": 0.022911630345866713
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802131200,
+          "gain": 0.022240911847048007
+        },
+        {
+          "variable": { "type": "allowance" },
+          "at": 1802217600,
+          "gain": 0.12684094189744227
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800316800,
+          "gain": 0.058434011064110454
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800403200,
+          "gain": 0.0044306506154189055
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800489600,
+          "gain": 0.043779002337740715
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800576000,
+          "gain": 0.03231272545614225
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800662400,
+          "gain": 0.04922887387898698
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800748800,
+          "gain": 0.05240612739945917
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800835200,
+          "gain": 0.03767022092491775
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1800921600,
+          "gain": 0.01713179420002735
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801008000,
+          "gain": 0.032509572906368946
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801094400,
+          "gain": 0.028199193831530252
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801180800,
+          "gain": 0.00507678449740979
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801267200,
+          "gain": 0.012900737897080548
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801353600,
+          "gain": 0.0019127039003747418
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801440000,
+          "gain": 0.0275414894623501
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801526400,
+          "gain": 0.03109371750271661
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801612800,
+          "gain": 0.01885311082279915
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801699200,
+          "gain": 0.008887084173492656
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801785600,
+          "gain": 0.0013944419386538124
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801872000,
+          "gain": 1.070711200126779e-5
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1801958400,
+          "gain": 0.010310453659505676
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802044800,
+          "gain": 0.007297930396122439
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802131200,
+          "gain": 0.00558492434243485
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "input" },
+          "at": 1802217600,
+          "gain": 0.14443820776322427
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800316800,
+          "gain": 0.01120904969864582
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800403200,
+          "gain": 0.0014702146028247537
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800489600,
+          "gain": 0.0010884388074086874
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800576000,
+          "gain": 0.0005430567586989319
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800662400,
+          "gain": 0.004206462634749754
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800748800,
+          "gain": 0.005568447683648831
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800835200,
+          "gain": 0.0024862978836739454
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1800921600,
+          "gain": 2.38671875825707e-5
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801008000,
+          "gain": 0.003705253600943144
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801094400,
+          "gain": 0.0011688265297994892
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801180800,
+          "gain": 0.00024901943240015296
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801267200,
+          "gain": 0.0016315750588319462
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801353600,
+          "gain": 0.001780140173652037
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801440000,
+          "gain": 0.004901733014375658
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801526400,
+          "gain": 0.01306114746574451
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801612800,
+          "gain": 0.01818009813051756
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801699200,
+          "gain": 0.008331729419792043
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801785600,
+          "gain": 0.005924551430130919
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801872000,
+          "gain": 0.0017585945767637885
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1801958400,
+          "gain": 9.01924309772999e-5
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802044800,
+          "gain": 0.03140288859001597
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802131200,
+          "gain": 0.03410712681829882
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "cacheRead" },
+          "at": 1802217600,
+          "gain": 0.1083625512788932
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800316800,
+          "gain": 0.07859157014876367
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800403200,
+          "gain": 0.02619110408962786
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800489600,
+          "gain": 0.08298819168479334
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800576000,
+          "gain": 0.025020842672433454
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800662400,
+          "gain": 0.03509772448073566
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800748800,
+          "gain": 0.03474687893110244
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800835200,
+          "gain": 0.037142204031428
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1800921600,
+          "gain": 0.004669812963702379
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801008000,
+          "gain": 0.01579074901592074
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801094400,
+          "gain": 0.013631650179797982
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801180800,
+          "gain": 0.003995387469884401
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801267200,
+          "gain": 0.009675788806260278
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801353600,
+          "gain": 0.0009262288463301269
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801440000,
+          "gain": 0.006877885243347003
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801526400,
+          "gain": 0.011660447033324785
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801612800,
+          "gain": 0.02302615338155265
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801699200,
+          "gain": 0.014390156203008953
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801785600,
+          "gain": 0.0007857029884052762
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801872000,
+          "gain": 4.835301008560916e-5
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1801958400,
+          "gain": 0.0009230423505877856
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802044800,
+          "gain": 0.03393058550840594
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802131200,
+          "gain": 0.03544290267629029
+        },
+        {
+          "variable": { "type": "tokenKind", "kind": "output" },
+          "at": 1802217600,
+          "gain": 0.02933795924093012
+        }
+      ],
       "segments": [
         {
           "start": 1799971200,

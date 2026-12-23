@@ -63,7 +63,9 @@ it.each<[ChangeVariable, number, string]>([
     "Opus output cost ×0.5",
   ],
 ])("names a change of %j with its direction", (variable, factor, label) => {
-  expect(changeLabel({ at: 0, variable, factor, range: null })).toBe(label);
+  expect(
+    changeLabel({ at: 0, variable, factor, confidence: 1, range: null }),
+  ).toBe(label);
 });
 
 it("writes families as names and keeps model slugs", () => {
@@ -96,7 +98,6 @@ function segment(
   return {
     start: FIRST + first * DAY,
     end: FIRST + last * DAY,
-    fittedDays: last - first,
     provisional,
     averageMix: { value, range: [value - 1, value + 1] },
     raw: { value: 2 * value, range: null },
@@ -110,6 +111,7 @@ function fit(days: ShownDay[], segments: CapacitySegment[]): CapacityView {
     days: days as Extract<CapacityView, { outcome: "fit" }>["days"],
     segments,
     changes: [],
+    possible: null,
     models: ["opus"],
     borrowedFrom: null,
     uncalibrated: false,

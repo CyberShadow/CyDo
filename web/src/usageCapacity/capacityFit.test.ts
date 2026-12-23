@@ -14,16 +14,19 @@ import {
 import vectors from "../testing/usage-capacity-vectors.json";
 import { fitCapacity } from "./capacityFit";
 import {
-  chooseBreak,
   fitRow,
   lm,
+  openScan,
   standardErrors,
   startFit,
+  testFit,
+  testRowOf,
   Z80,
   type Param,
   type Variable,
 } from "./fit";
-import { FitRow, KINDS } from "./fitRow";
+import { FitRow, isFitDay, KINDS } from "./fitRow";
+import { Scanner } from "./scan";
 import type { CapacityResult, CostCell, Range } from "./types";
 
 function complete(data: UsageCapacityResponse) {
@@ -99,6 +102,76 @@ describe("against the Python reference", () => {
   );
 });
 
+/** The fit without breaks and the evidence as the first test weighs it. */
+function firstTest(
+  days: UsageCapacityDay[],
+  kindRatios: number[] | null = null,
+) {
+  const row = new FitRow(days);
+  const start = startFit(row, kindRatios);
+  const testRow = testRowOf(row, null, start);
+  return { row, testRow, fit: testFit(testRow, start) };
+}
+
+/** The gain of every break the fit without breaks may get, by the closed form. */
+function firstGains(
+  days: UsageCapacityDay[],
+  kindRatios: number[] | null = null,
+) {
+  const { row, testRow, fit } = firstTest(days, kindRatios);
+  return {
+    row,
+    gains: openScan(new Scanner(testRow), row, fit)!.gains,
+  };
+}
+
+/** A variable as the reference names it. */
+function named(variable: Variable, models: string[]) {
+  switch (variable.type) {
+    case "allowance":
+      return "allowance";
+    case "model":
+      return `model ${models[variable.model]}`;
+    case "kind":
+      return `tokenKind ${KINDS[variable.kind]}`;
+    case "cell":
+      return `cell ${models[variable.model]} ${KINDS[variable.kind]}`;
+  }
+}
+
+describe("scan gains against the Python reference", () => {
+  it.each(vectors.map((v) => [v.name, v] as const))(
+    "%s",
+    (_, { response: data, expected }) => {
+      const wireDays = (data as UsageCapacityResponse).row.days;
+      const fitDays = wireDays.filter(isFitDay);
+      const { row, gains } = firstGains(wireDays, expected.kindRatios);
+
+      const actual = new Map(
+        gains.map((g) => [
+          `${named(g.param.variable, row.models)} @ ${fitDays[g.param.start]!.start}`,
+          g.gain,
+        ]),
+      );
+      const reference = new Map(
+        expected.gains.map((g) => {
+          const { type, model, kind } = g.variable as {
+            type: string;
+            model?: string;
+            kind?: string;
+          };
+          const name = [type, model, kind].filter(Boolean).join(" ");
+          return [`${name} @ ${g.at}`, g.gain] as const;
+        }),
+      );
+
+      expect([...actual.keys()].sort()).toEqual([...reference.keys()].sort());
+      for (const [key, gain] of reference)
+        expect(Math.abs(actual.get(key)! - gain), key).toBeLessThan(1e-6);
+    },
+  );
+});
+
 describe("changes", () => {
   const changesOf = (design: Design) => {
     const { result } = fitCapacity(response(syntheticRow(design)));
@@ -114,6 +187,122 @@ describe("changes", () => {
     ).filter((changes) => changes.length > 0);
 
     expect(withChange.length).toBeLessThanOrEqual(2);
+  });
+
+  it.each([150, 365])(
+    "finds none in unchanged histories of %d days",
+    (days) => {
+      for (const seed of [1, 2, 3])
+        expect(changesOf({ seed, days }), `seed ${seed}`).toEqual([]);
+    },
+  );
+
+  const dated = (design: Design) =>
+    changesOf(design).map((c) => [(c.at - FIRST) / DAY, c.variable.type]);
+
+  it("finds a change 4 days before the end of a year", () => {
+    for (const seed of [1, 2, 3])
+      expect(
+        dated({ seed, days: 365, changes: [{ at: 361, allowance: 2 }] }),
+        `seed ${seed}`,
+      ).toEqual([[361, "allowance"]]);
+  });
+
+  it("finds both edges of a temporary change", () => {
+    // 14 days of doubled allowance. Either edge alone leaves the other one as
+    // noise, so the test has to allow for both.
+    for (const seed of [3, 4, 5])
+      expect(
+        dated({
+          seed,
+          days: 200,
+          changes: [
+            { at: 100, allowance: 2 },
+            { at: 114, allowance: 0.5 },
+          ],
+        }),
+        `seed ${seed}`,
+      ).toEqual([
+        [100, "allowance"],
+        [114, "allowance"],
+      ]);
+  });
+
+  /** A step of the allowance that the test finds, but not overwhelmingly. */
+  const barely = {
+    seed: 4448,
+    days: 30,
+    noise: 0.13,
+    changes: [{ at: 15, allowance: 1.25 }],
+  };
+
+  it("shows each with one minus the p of its step", () => {
+    const days = syntheticRow(barely).days;
+    const [p] = fitRow(new FitRow(days)).p;
+    const [change] = changesOf(barely);
+
+    // The step's p is that of its largest gain, which is not on the date taken.
+    // The date's own p would show as 0.991.
+    expect(p).toBeGreaterThan(0.001);
+    expect(p).toBeLessThan(0.01);
+    expect(change!.confidence).toBe(1 - p!);
+    expect(change!.confidence).toBeCloseTo(0.995, 3);
+  });
+
+  it("takes a significant date over a better-fitting one that is not", () => {
+    // The allowance break that fits best, on day 24, is not significant on its
+    // own. The one on day 15 is.
+    expect(dated(barely)).toEqual([[15, "allowance"]]);
+  });
+
+  it("reports a nearly significant one as possible, without a level of its own", () => {
+    // An unchanged history, whose second model's cache writes look dearer.
+    const { response: data } = vectors.find((v) => v.name === "secondModel")!;
+    const result = complete(data as UsageCapacityResponse);
+
+    expect(result.possible).toMatchObject({
+      variable: { type: "cell", kind: "cacheWrite" },
+    });
+    expect(result.possible!.confidence).toBeGreaterThan(0.95);
+    expect(result.possible!.confidence).toBeLessThanOrEqual(0.99);
+    expect(Number.isFinite(result.possible!.factor)).toBe(true);
+    expect(result.changes).toEqual([]);
+    expect(result.segments).toHaveLength(1);
+  });
+
+  it("judges a nameable one by its own gain when the step's largest is unmeasurable", () => {
+    // Fable runs beside Opus for six days and takes nothing from the plan on
+    // the first three. No factor can say "free", so its break, by far the
+    // step's largest gain, cannot be refitted. The step is significant (p
+    // 0.009), but the best break that can be named, which the 10% smaller
+    // allowance of the same day gives, is not (p 0.015).
+    const row = syntheticRow({
+      seed: 4307,
+      days: 30,
+      changes: [{ at: 15, allowance: 0.9 }],
+    });
+    const fable = syntheticRow({ seed: 5307, days: 30 });
+    for (let day = 12; day < 18; day++)
+      row.days[day]!.blocks.forEach((block, i) => {
+        const other = fable.days[day]!.blocks;
+        const { rise, tokens } = other[i % other.length]!;
+        const { input, cacheRead, cacheWrite, output } = tokens[0]!;
+        block.tokens.push({
+          model: "fable",
+          input: 0.3 * input,
+          cacheRead: 0.3 * cacheRead,
+          cacheWrite: 0.3 * cacheWrite,
+          output: 0.3 * output,
+        });
+        if (day >= 15) block.rise += Math.round(0.3 * rise);
+      });
+    const result = complete(response(row));
+
+    // By the step's p it would be shown with more than 99%.
+    expect(result.possible!.confidence).toBeGreaterThan(0.95);
+    expect(result.possible!.confidence).toBeLessThan(0.99);
+    expect(result.changes).toEqual([]);
+    expect(result.segments).toHaveLength(1);
   });
 
   it("gives each a factor, and with the bands a finite range", () => {
@@ -230,22 +419,19 @@ describe("measurability", () => {
   });
 
   it("borrows when a break leaves output unmeasured", () => {
-    // Seed 2 is the first from 1 up whose own fit accepts a break and drops a
+    // Seed 1 is the first from 1 up whose own fit accepts a break and drops a
     // cache read or output factor that its starting fit had.
-    const row = faint(2);
+    const row = faint(1);
     const good = syntheticRow({ seed: 17, days: 30, id: "good", ...VARIED });
     const output = { type: "kind", kind: KINDS.indexOf("output") } as const;
     const fitted = new FitRow(row.days);
     const fit = fitRow(fitted);
 
     expect(fit.breaks).not.toEqual([]);
-    expect(
-      startFit(
-        fitted,
-        fitted.days.map(() => 1),
-        null,
-      ).params,
-    ).toContainEqual({ variable: output, start: 0 });
+    expect(startFit(fitted, null).params).toContainEqual({
+      variable: output,
+      start: 0,
+    });
     expect(fit.params).not.toContainEqual({ variable: output, start: 0 });
     for (const theta of fit.theta)
       expect(theta[output.kind]).toBe(theta[fitted.ref]);
@@ -301,30 +487,91 @@ describe("choosing breaks", () => {
       c.variable,
     ]);
 
-  it("compares dates by the fits that would be kept", () => {
-    // Before unmeasurable factors are dropped, day 9 fits better than day 10.
-    expect(
-      changes({
-        seed: 10,
-        days: 26,
-        spread: 0.79,
-        noise: 0.1,
-        changes: [{ at: 11, costs: { cacheWrite: 0.4 } }],
-      }),
-    ).toEqual([[10, { type: "tokenKind", kind: "cacheWrite" }]]);
+  it("dates a change by refitting the best dates", () => {
+    const design: Design = {
+      seed: 20,
+      days: 30,
+      noise: 0.13,
+      changes: [{ at: 15, allowance: 1.25 }],
+    };
+    // The closed-form estimate puts the allowance change a day early.
+    const [best] = firstGains(syntheticRow(design).days)
+      .gains.filter((g) => g.param.variable.type === "allowance")
+      .sort((a, b) => b.gain - a.gain);
+    expect(best!.param).toEqual({
+      variable: { type: "allowance" },
+      start: 14,
+    });
+
+    expect(changes(design)).toEqual([[15, { type: "allowance" }]]);
   });
 
-  it("gives a break no credit for the factors it drops", () => {
-    // The allowance break on day 12 improves the error by less than the penalty.
+  /**
+   * A cache read cost change that the allowance explains nearly as well. The
+   * cache reads must fit better than the allowance on day 15 for the
+   * preference between them to be in question.
+   */
+  const cacheReadOrAllowance = (seed: number) => {
+    const design: Design = {
+      seed,
+      days: 30,
+      spread: 0.3,
+      changes: [{ at: 15, costs: { cacheRead: 1.6 } }],
+    };
+    const { testRow, fit } = firstTest(syntheticRow(design).days);
+    const errorWith = (variable: Variable) =>
+      lm(
+        testRow,
+        [...fit.params, { variable, start: 15 }],
+        null,
+        fit.offset,
+        [...fit.x, 0],
+        25,
+      ).error;
     expect(
-      changes({
-        seed: 480,
-        days: 16,
-        spread: 0.595,
-        noise: 0.12,
-        changes: [{ at: 12, costs: { cacheWrite: 0.4 } }],
-      }),
-    ).toEqual([]);
+      errorWith({ type: "kind", kind: KINDS.indexOf("cacheRead") }),
+    ).toBeLessThan(errorWith({ type: "allowance" }));
+    return changes(design).map(([, variable]) => variable);
+  };
+
+  it("names the narrower variable if it still adds beside the broader one", () => {
+    // Beside the allowance break, cache reads have p of about 0.05.
+    expect(cacheReadOrAllowance(4)).toEqual([
+      { type: "tokenKind", kind: "cacheRead" },
+    ]);
+  });
+
+  it("keeps the broader variable if the narrower one adds nothing beside it", () => {
+    // Beside the allowance break, cache reads have p of about 0.5.
+    expect(cacheReadOrAllowance(9)).toEqual([{ type: "allowance" }]);
+  });
+
+  it("does not let one variable's evidence name another", () => {
+    // Beside the allowance break, the output cost a day earlier has p of about
+    // 0.16, but cache reads, which fit better, only 0.24.
+    expect(cacheReadOrAllowance(10)).toEqual([{ type: "allowance" }]);
+  });
+
+  it("looks for a narrower variable within 3 calendar days", () => {
+    const row = syntheticRow({
+      seed: 32,
+      days: 45,
+      spread: 0.3,
+      changes: [{ at: 24, costs: { cacheRead: 1.6 } }],
+    });
+    // Days 26 to 31 are missing as well as 16 to 21, so the cache read break
+    // on day 33, which fits better than the allowance break on day 25, is 2
+    // fitted days from it but 8 calendar days.
+    row.days = row.days.filter(
+      (_, day) => !((day >= 16 && day < 22) || (day >= 26 && day < 32)),
+    );
+
+    expect(
+      complete(response(row)).changes.map((c) => [
+        (c.at - FIRST) / DAY,
+        c.variable.type,
+      ]),
+    ).toEqual([[25, "allowance"]]);
   });
 
   const found = (row: UsageCapacityRow) =>
@@ -350,7 +597,8 @@ describe("choosing breaks", () => {
         8,
       );
 
-    expect(found(doubled(2))).toEqual([[8, allowance]]);
+    // With only 2, not even the allowance change is significant.
+    expect(found(doubled(2))).toEqual([]);
     expect(found(doubled(3))).toEqual([[8, cacheWrite]]);
   });
 
@@ -476,29 +724,9 @@ describe("choosing breaks", () => {
       })),
     });
 
-    expect(found(row)).toHaveLength(8);
-  });
-
-  it("makes a narrower variable beat every broader one by more than 6", () => {
-    const candidate = (type: Variable["type"], score: number) => ({
-      added: {
-        variable: { type, model: 1, kind: 1 } as Variable,
-        start: 1,
-      },
-      score,
-    });
-    const chosen = (
-      ...scores: [Variable["type"], number][]
-    ): Variable["type"] =>
-      chooseBreak(scores.map(([type, score]) => candidate(type, score))).added
-        .variable.type;
-
-    expect(chosen(["cell", 0], ["kind", 5], ["allowance", 8])).toBe(
-      "allowance",
-    );
-    expect(chosen(["cell", 0], ["kind", 7], ["allowance", 14])).toBe("cell");
-    expect(chosen(["kind", 3], ["allowance", 8])).toBe("allowance");
-    expect(chosen(["kind", 1], ["allowance", 8])).toBe("kind");
+    const result = complete(response(row));
+    expect(result.changes).toHaveLength(8);
+    expect(result.possible).toBeNull();
   });
 });
 
@@ -841,10 +1069,10 @@ describe("evidence", () => {
     );
 
     expect(complete(withDays(spaced.slice(0, 9))).segments).toMatchObject([
-      { fittedDays: 9, provisional: true },
+      { provisional: true },
     ]);
     expect(complete(withDays(spaced)).segments).toMatchObject([
-      { fittedDays: 10, provisional: false },
+      { provisional: false },
     ]);
   });
 
@@ -933,7 +1161,7 @@ describe("evidence", () => {
     };
     const few = complete(withDays([...ten.slice(0, 9), apart]));
 
-    expect(few.segments).toMatchObject([{ fittedDays: 10 }]);
+    expect(few.segments).toHaveLength(1);
     expect(few.uncalibrated).toBe(true);
     roundingOnly(few);
     expect(complete(withDays(ten)).uncalibrated).toBe(false);
@@ -979,8 +1207,10 @@ describe("evidence", () => {
   });
 
   it("has no raw level for a segment without any rise", () => {
+    // This covers finite numbers for a null raw level, not whether the
+    // stretch without rise is detected.
     const changed = syntheticRow({
-      seed: 500,
+      seed: 503,
       days: 30,
       spread: 0.9,
       noise: 0.03,
