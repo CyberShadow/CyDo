@@ -10,7 +10,8 @@ import styles from "../styles.css?raw";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { renderToString } from "preact-render-to-string";
-import { PermissionPromptForm, formatTimeLeft } from "./PermissionPromptForm";
+import { PermissionPromptForm } from "./PermissionPromptForm";
+import { formatTimeLeft } from "./PromptCountdown";
 import { ToolCall } from "./ToolCall";
 
 beforeAll(() => {

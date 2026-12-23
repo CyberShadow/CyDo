@@ -1,12 +1,12 @@
-import closeIcon from "../icons/close-14.svg?raw";
 import type { RefObject } from "preact";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useRef } from "preact/hooks";
 
 import type {
   PermissionPromptDraft,
   PermissionPromptResponse,
 } from "../protocol";
 import { usePromptDraftSave } from "../usePromptDraftSave";
+import { PromptCountdown } from "./PromptCountdown";
 import { toolInputView, ToolCallLabel } from "./ToolCall";
 
 interface Props {
@@ -30,30 +30,6 @@ interface Props {
   onAllow: () => void;
   onAllowForSession: () => void;
   onDeny: (message?: string) => void;
-}
-
-/** "m:ss" until `expiresAt`, never negative. */
-export function formatTimeLeft(expiresAt: number, nowMs: number): string {
-  const seconds = Math.max(0, Math.ceil((expiresAt - nowMs) / 1000));
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-}
-
-/** A countdown to when the prompt is denied unanswered. */
-function PermissionPromptTimeout({ expiresAt }: { expiresAt: number }) {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setNow(Date.now());
-    }, 1000);
-    return () => {
-      clearInterval(timer);
-    };
-  }, []);
-  return (
-    <span class="permission-prompt-timeout">
-      Denied automatically in {formatTimeLeft(expiresAt, now)}
-    </span>
-  );
 }
 
 export function PermissionPromptForm({
@@ -128,23 +104,13 @@ export function PermissionPromptForm({
           <span>?</span>
         </div>
         {expiresAt !== undefined && (
-          <div class="permission-prompt-timer">
-            <PermissionPromptTimeout expiresAt={expiresAt} />
-            <button
-              type="button"
-              class="close-btn"
-              title="Cancel the automatic denial and wait for your answer"
-              aria-label="Cancel the automatic denial and wait for your answer"
-              onClick={onCancelTimeout}
-              disabled={sending !== undefined}
-            >
-              <span
-                class="action-icon"
-                aria-hidden="true"
-                dangerouslySetInnerHTML={{ __html: closeIcon }}
-              />
-            </button>
-          </div>
+          <PromptCountdown
+            expiresAt={expiresAt}
+            outcome="Denied"
+            cancelLabel="Cancel the automatic denial and wait for your answer"
+            disabled={sending !== undefined}
+            onCancel={onCancelTimeout}
+          />
         )}
       </div>
       <div class="permission-prompt-content" data-quotable>
