@@ -128,11 +128,12 @@ def wait_for_recovery(tid, reason):
     assert task_status(tid) != "failed"
 
 
+def database(query):
+    return value(shlex.join(["sqlite3", "/home/alice/.local/share/cydo/cydo.db", query]))
+
+
 def task_status(tid):
-    return value(shlex.join([
-        "sqlite3", "/home/alice/.local/share/cydo/cydo.db",
-        f"SELECT status FROM tasks WHERE tid = {tid}",
-    ]))
+    return database(f"SELECT status FROM tasks WHERE tid = {tid}")
 
 
 prepare_workspace("""  limits:
@@ -305,9 +306,12 @@ with subtest("a blocking wait command leaves no process behind"):
         wait_tid = client("create-and-send", "local", "/home/alice/ws/proj",
                           'reply with "ready"', *options)["tid"]
 
-        def arm(**overrides):
+        def submit(**overrides):
             retry(lambda _: task_status(wait_tid) == "alive", timeout_seconds=HANG_TIMEOUT)
             client("kill-and-resume", wait_tid, "call waituntil " + json.dumps(wait | overrides))
+
+        def arm():
+            submit()
             return blocking_command_running(wait_tid, marker, sleeps, isolate_processes)
 
         processes, scope = arm()
@@ -330,10 +334,15 @@ with subtest("a blocking wait command leaves no process behind"):
         client("kill-and-resume", wait_tid, 'reply with "message-wake"')
         blocking_command_gone(processes, scope, marker)
 
-        # The deadline leaves time to see the command running first.
-        processes, scope = arm(timeout=60)
+        # On a slow host the deadline can pass before the test sees the command
+        # running, so wait for its wake message instead.
+        submit(timeout=60)
+        timed_out = "Your wait timed out before the condition was met: blocking VM command"
+        retry(lambda _: timed_out in json.dumps(client("history", wait_tid)), timeout_seconds=HANG_TIMEOUT)
         retry(lambda _: task_status(wait_tid) == "alive", timeout_seconds=HANG_TIMEOUT)
-        blocking_command_gone(processes, scope, marker)
+        retry(lambda _: not blocking_processes(marker), timeout_seconds=HANG_TIMEOUT)
+        # Only the agents of this task and of the first one still have a scope.
+        retry(lambda _: len(populated_scopes(slice_group)) == 2, timeout_seconds=HANG_TIMEOUT)
 
         if not isolate_processes:
             processes, scope = arm()
@@ -361,8 +370,8 @@ with subtest("a blocking wait command takes what it leaves behind when it exits"
         "python3 -c 'import subprocess; "
         'child = subprocess.Popen(["sleep", "730011"], start_new_session=True); '
         "assert child.poll() is None; "
-        f'print(child.pid, open("/proc/self/cgroup").read().strip(), file=open("{record}", "a"))'
-        "'; exit 1"
+        f'print(child.pid, open("/proc/self/cgroup").read().strip(), file=open("{record}", "a")); '
+        "print(child.pid)'; exit 1"
     )
     wait_tid = client("create-and-send", "local", "/home/alice/ws/proj",
                       'reply with "ready"', "--no-process-isolation")["tid"]
@@ -371,11 +380,17 @@ with subtest("a blocking wait command takes what it leaves behind when it exits"
         "description": "exiting VM command", "command": command,
         "interval": 3600, "blocking": True,
     }))
-    # The first check and the first run of the armed wait each leave a child.
-    retry(lambda _: task_status(wait_tid) == "sleeping", timeout_seconds=HANG_TIMEOUT)
-    retry(lambda _: path_exists(record) and len(value(f"cat {record}").splitlines()) == 2,
+    # The first check is not counted. It is killed if it outlives its grace
+    # period, possibly before it writes its line. Once the run of the armed wait
+    # is counted, both have ended. That run prints its child's PID after writing
+    # its line, so its output shows that the record is not only the first's.
+    retry(lambda _: database(f"SELECT check_count FROM condition_waits WHERE tid = {wait_tid}") == "1",
           timeout_seconds=HANG_TIMEOUT)
-    for line in value(f"cat {record}").splitlines():
+    lines = value(f"cat {record}").splitlines()
+    assert len(lines) in (1, 2), lines
+    check = json.loads(database(f"SELECT last_check FROM condition_waits WHERE tid = {wait_tid}"))
+    assert check["output"].strip() in [line.split()[0] for line in lines], (check, lines)
+    for line in lines:
         child, cgroup = line.split()
         group = cgroup.removeprefix("0::")
         assert re.fullmatch(re.escape(slice_group) + r"/run-[^/]+\.scope", group), group
