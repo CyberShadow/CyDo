@@ -1084,7 +1084,6 @@ button.task-bar-title {
   padding: 6px;
   overflow-y: auto;
   list-style: none;
-  scrollbar-width: thin;
 }
 .conversation-overview li {
   margin-block-end: 2px;
