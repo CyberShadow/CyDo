@@ -36,6 +36,9 @@
       memorySize = 4096;
       cores = 2;
     };
+    # The acpi_pm clock source of NixOS tests can stop for good after a host
+    # stall of a few seconds. The last clocksource= parameter wins.
+    boot.kernelParams = pkgs.lib.mkAfter [ "clocksource=kvm-clock" ];
     users.users.alice = {
       isNormalUser = true;
       uid = 1000;

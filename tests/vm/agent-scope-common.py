@@ -118,6 +118,9 @@ def value(command):
     return output(command).decode().strip()
 
 
+assert value("cat /sys/devices/system/clocksource/clocksource0/current_clocksource") == "kvm-clock"
+
+
 def path_exists(path):
     script = """
 import os
