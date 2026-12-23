@@ -1154,7 +1154,8 @@ public:
 			auto current = host_.getTask(tid);
 			if (current is null || current.treeKilled)
 				return McpResult("Task was deleted or killed", true);
-			if (check.outcome == ConditionCheckOutcome.unmet && current.acceptedSubmissionCount != submissions)
+			if (check.outcome == ConditionCheckOutcome.unmet
+				&& (current.acceptedSubmissionCount != submissions || current.turns.submissionPending))
 				return McpResult("WaitUntil was not armed because a new message arrived.");
 			if (current.pendingContinuation !is null)
 				return McpResult(terminalToolRefusal, true);
@@ -18518,6 +18519,16 @@ unittest
 	assert(overtaken.get.text.canFind("not armed because a new message arrived"));
 	assert(!overtaken.get.structuredContent);
 	assert(task.pendingContinuation is null);
+
+	Nullable!McpResult submitting;
+	auto claim = task.claimTurn(TurnPurpose.mainWork);
+	backend.handleWaitUntil("1", "marker", "exit 1", 0, 0, false, new ToolCallCancellation)
+		.then((McpResult result) { submitting = result; }).ignoreResult();
+	socketManager.loop();
+	assert(submitting.get.text.canFind("not armed because a new message arrived"));
+	assert(!submitting.get.structuredContent);
+	assert(task.pendingContinuation is null);
+	task.releaseTurn(claim);
 
 	renderFails = true;
 	auto renderFailure = probe("marker", "exit 1");
