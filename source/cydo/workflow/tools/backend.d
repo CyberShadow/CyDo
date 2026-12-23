@@ -46,7 +46,7 @@ import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, Dj
 import cydo.domain.storage.persistence : Durability, PersistedBatch, QuestionRecord, QuestionState;
 import cydo.agent.session : AgentSession, BackgroundWork, SessionSubmissionCancelled, TaskWakeFailed;
 import cydo.domain.tasks.model;
-import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
+import cydo.domain.tasks.yield_gate : NaggedGates;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange, TaskTypeChange;
 import cydo.foundation.platform.path : canonicalProjectPath;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
@@ -69,7 +69,7 @@ import cydo.workflow.mailbox : Mailbox, MailboxEvent;
 import cydo.workflow.questions.router : makeQuestionMessage;
 import cydo.workflow.sessions.task_runner : TaskSessionRunner, effectiveReadOnly, observedBackgroundWork;
 import cydo.workflow.worktree_lock : sharesKey, writesCheckout, writesWorktree;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding;
+import cydo.workflow.sessions.yield_gates : GateFinding;
 import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery,
 	SubtaskResultDeliveryHost, renderBatchResults;
 import cydo.workflow.tools.live_calls : LiveToolCall, LiveToolCalls;
@@ -106,7 +106,7 @@ struct WorkflowToolsHost
 	void delegate(int tid) bindTaskAgent;
 	bool delegate(int tid) activateRunningTurn;
 	bool delegate(const TaskData*) isSingletonTask;
-	void delegate(int tid, NaggedYieldGates) persistYieldGatesNagged;
+	void delegate(int tid, NaggedGates) persistYieldGatesNagged;
 	string delegate(string workspace, string projectPath) taskCreationRefusal;
 	string delegate(string projectPath) unresolvedProjectRefusal;
 	void delegate(const TaskData* task, const TaskTypeDef destination, const TaskOverrides overrides) validateContinuationLaunch;
@@ -2567,7 +2567,7 @@ public:
 			}).except(&failFast).ignoreResult();
 	}
 
-	void markYieldGateNagged(int tid, YieldGate gate)
+	void markYieldGateNagged(int tid, string gate)
 	{
 		auto task = requireTask(tid, "Yield-gate nag requires a live task");
 		auto nagged = task.naggedYieldGates;
@@ -2576,42 +2576,19 @@ public:
 		task.naggedYieldGates = nagged;
 	}
 
-	void requestYieldGateRetry(int tid, YieldGateFinding finding)
+	void requestYieldGateRetry(int tid, GateFinding finding)
 	{
 		auto task = host_.getTask(tid);
 		if (task is null)
 			return;
-		KnownSystemMessageKind kind;
-		string templatePath;
-		string failureDiagnostic;
-		final switch (finding.gate)
-		{
-		case YieldGate.outputs:
-			kind = KnownSystemMessageKind.missingRequiredOutputs;
-			templatePath = "gates/missing_outputs.md";
-			failureDiagnostic = "Failed to request missing outputs";
-			break;
-		case YieldGate.diskCleanup:
-			kind = KnownSystemMessageKind.diskCleanupRequest;
-			templatePath = "gates/disk_cleanup.md";
-			failureDiagnostic = "Failed to request disk cleanup";
-			break;
-		case YieldGate.worktreeBranch:
-			kind = KnownSystemMessageKind.worktreeBranchRequest;
-			templatePath = "gates/worktree_branch.md";
-			failureDiagnostic = "Failed to request worktree branch switch";
-			break;
-		}
-		auto vars = finding.vars;
-		if (finding.gate == YieldGate.outputs)
-			vars["missing_outputs"] = finding.detail;
 		auto owner = task.turns.endRequested ? host_.sessionForTask(tid) : null;
 		auto runner = host_.taskSessionRunner();
 		auto claim = runner.claimTurn(tid, TurnPurpose.gate, owner !is null);
 		submitThroughWake((int wakeTid, TaskWakeWrite write) =>
 			runner.wakeSession(wakeTid, write, owner: owner),
 			tid, (AgentSession target) {
-			return sendGateMessage(tid, target, claim, kind, templatePath, vars);
+			return sendGateMessage(tid, target, claim, finding.message.kind,
+				finding.message.template_, finding.message.vars);
 		}).then((SubmissionOutcome outcome) {
 			scope(success)
 				if (owner is null || host_.sessionForTask(tid) is owner)
@@ -2631,8 +2608,8 @@ public:
 				|| failed.status == TaskStatus.waiting);
 			assert((failed.turns.yielded && hasLiveBatchOwner(tid))
 				|| owner !is null);
-			runner.settleFailedOutcome(tid, e.msg, failureDiagnostic);
-			host_.appendTaskDiagnostic(tid, failureDiagnostic, failed.failureText);
+			runner.settleFailedOutcome(tid, e.msg, finding.failureDiagnostic);
+			host_.appendTaskDiagnostic(tid, finding.failureDiagnostic, failed.failureText);
 		}).except(&failFast).ignoreResult();
 	}
 
@@ -13171,7 +13148,7 @@ version (unittest) private enum RecordedFollowUp { success, failure, running }
 version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp, bool restart, bool replaceSibling = false)
 {
 	import cydo.domain.tasks.model : parseTaskStatus;
-	import cydo.domain.tasks.yield_gate : YieldGate;
+	import cydo.domain.tasks.yield_gate : diskCleanupGate, outputsGate, worktreeBranchGate;
 	import cydo.workflow.sessions.task_runner : TaskSessionRunnerHost, finishFollowUpSession;
 	import cydo.workflow.sessions.yield_gates : YieldProbeInput, YieldGitProbes;
 
@@ -13254,7 +13231,7 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 		else
 			assert(parseMailboxIncomingEvent!AnswerResult(answers[0]).message == "follow-up answer");
 		b.onToolCallDelivered("4", answers[0]);
-		assert(gateChecks == 0 && f.tasks[2].naggedYieldGates.bits == 0);
+		assert(gateChecks == 0 && f.tasks[2].naggedYieldGates.ids.length == 0);
 		assert(f.tasks[2].status == TaskStatus.completed);
 		enum expectedReport = "original success";
 		assert(f.tasks[2].resultText == expectedReport);
@@ -15899,7 +15876,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 		YieldGateTestAgent, configureControllableSessionHost, gitMetadataTaskCatalog,
 		withGitMetadataLaunchFixture;
 	import cydo.workflow.sessions.yield_gates : YieldProbeInput, YieldGitProbes;
-	import cydo.domain.tasks.yield_gate : YieldGate;
+	import cydo.domain.tasks.yield_gate : diskCleanupGate, outputsGate, worktreeBranchGate;
 
 	enum t = 2, parent = 1, child = 3, answerer = 4, interrupter = 5, secondInterrupter = 6, predecessor = 7;
 	alias Case = OutstandingTurnCase;
@@ -16014,7 +15991,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			persistResultText: &f.persistence.setResultText,
 			transitionTaskFrom: &transition,
 			runYieldProbe: (YieldProbeInput input, YieldGitProbes delegate() job) {
-				if (!input.nagged.contains(YieldGate.outputs))
+				if (!input.nagged.contains(outputsGate))
 					outputChecks++;
 				return deferEndProbe ? pendingProbe : resolve(YieldGitProbes.init);
 			},
@@ -16026,8 +16003,8 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 					return nextScan;
 				return resolve(DiskEvaluation.init);
 			},
-			markYieldGateNagged: (int tid, YieldGate gate) {},
-			requestYieldGateRetry: (int tid, YieldGateFinding finding) { gateRetries++; },
+			markYieldGateNagged: (int tid, string gate) {},
+			requestYieldGateRetry: (int tid, GateFinding finding) { gateRetries++; },
 			appendTaskDiagnostic: (int tid, string subject, string body, TaskDiagnosticSeverity severity) { diagnostics++; },
 			taskDir: (const TaskData*) => git.root,
 			resolveSharedTmpPath: (int tid) => git.root ~ "/shared-tmp",

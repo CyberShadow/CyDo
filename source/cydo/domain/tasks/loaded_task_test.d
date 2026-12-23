@@ -9,7 +9,7 @@ import cydo.protocol : DraftImage;
 @("loading a virtual task restores persisted metadata")
 unittest
 {
-	import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
+	import cydo.domain.tasks.yield_gate : NaggedGates, diskCleanupGate, outputsGate, worktreeBranchGate;
 	import cydo.protocol : TaskOverrides, TaskResourceKind, TaskStatus;
 
 	auto row = Persistence.TaskRow(
@@ -33,7 +33,7 @@ unittest
 		lastActive: 456_000_000,
 		entryPoint: "review-entry",
 		needsAttention: true,
-		naggedYieldGates: NaggedYieldGates.fromStored(YieldGate.diskCleanup),
+		naggedYieldGates: NaggedGates([diskCleanupGate]),
 		creatorTid: 44,
 		yielded: true,
 		overrides: `{"effort":"high"}`,

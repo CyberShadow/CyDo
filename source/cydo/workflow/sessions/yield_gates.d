@@ -1,30 +1,52 @@
 module cydo.workflow.sessions.yield_gates;
 
 import cydo.domain.task_types.definition : OutputType;
-import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
+import cydo.domain.tasks.yield_gate : NaggedGates, diskCleanupGate, outputsGate, worktreeBranchGate;
+import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation;
 import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity;
 import cydo.runtime.storage.disk_usage : DiskCategory, maxDiskNixClosures,
 	maxDiskNixLinksPerClosure, maxDiskUnmeasuredPaths;
 import cydo.runtime.storage.nix_roots : nixClosureLabel;
 import cydo.workflow.workspace.worktree : WorktreeHeadStatus, worktreeBranchName;
-import std.typecons : Nullable;
+import std.typecons : Nullable, nullable;
 import std.algorithm : sort, startsWith;
 import std.conv : to;
 import std.array : join;
 import std.path : buildPath;
 import std.range : take;
 
-struct YieldGateFinding
+struct GateMessage
 {
-	YieldGate gate;
-	string detail;
+	KnownSystemMessageKind kind;
+	string template_;
 	string[string] vars;
+}
 
-	bool found() const pure
-	{
-		return detail !is null;
-	}
+struct GateFinding
+{
+	string gate;
+	GateMessage message;
+	string failureDiagnostic;
+}
+
+GateFinding missingOutputsFinding(string missing) pure
+{
+	return GateFinding(outputsGate, GateMessage(KnownSystemMessageKind.missingRequiredOutputs,
+		"gates/missing_outputs.md", ["missing_outputs": missing]),
+		"Failed to request missing outputs");
+}
+
+GateFinding worktreeBranchFinding(string[string] vars) pure
+{
+	return GateFinding(worktreeBranchGate, GateMessage(KnownSystemMessageKind.worktreeBranchRequest,
+		"gates/worktree_branch.md", vars), "Failed to request worktree branch switch");
+}
+
+GateFinding diskCleanupFinding(string[string] vars) pure
+{
+	return GateFinding(diskCleanupGate, GateMessage(KnownSystemMessageKind.diskCleanupRequest,
+		"gates/disk_cleanup.md", vars), "Failed to request disk cleanup");
 }
 
 private enum yieldNotePrefix = "\n\nNote added after a pre-yield check: ";
@@ -47,7 +69,7 @@ unittest
 
 struct YieldProbeInput
 {
-	NaggedYieldGates nagged;
+	NaggedGates nagged;
 	int worktreeTid;
 	string worktreePath, forkBasePath, reportPath;
 	immutable(OutputType)[] outputs;
@@ -68,15 +90,15 @@ struct YieldGitProbes
 	version (unittest) string missingOutputs;
 }
 
-YieldGateFinding evaluateOutputGate(YieldProbeInput input, YieldGitProbes probes) pure
+Nullable!GateFinding evaluateOutputGate(YieldProbeInput input, YieldGitProbes probes) pure
 {
 	import std.algorithm : min;
 
-	if (input.nagged.contains(YieldGate.outputs))
-		return YieldGateFinding(YieldGate.outputs);
+	if (input.nagged.contains(outputsGate))
+		return Nullable!GateFinding.init;
 	version (unittest)
 		if (probes.missingOutputs !is null)
-			return YieldGateFinding(YieldGate.outputs, probes.missingOutputs);
+			return nullable(missingOutputsFinding(probes.missingOutputs));
 
 	string[] missing;
 	foreach (i, output; input.outputs)
@@ -114,54 +136,49 @@ YieldGateFinding evaluateOutputGate(YieldProbeInput input, YieldGitProbes probes
 			break;
 		}
 	}
-	return YieldGateFinding(YieldGate.outputs,
-		missing.length == 0 ? null : "Missing declared outputs: " ~ missing.join(", "));
+	if (missing.length == 0)
+		return Nullable!GateFinding.init;
+	return nullable(missingOutputsFinding("Missing declared outputs: " ~ missing.join(", ")));
 }
 
-YieldGateFinding checkYieldGates(YieldProbeInput input, YieldGitProbes probes) pure
+Nullable!GateFinding checkYieldGates(YieldProbeInput input, YieldGitProbes probes) pure
 {
 	auto outputs = evaluateOutputGate(input, probes);
-	if (outputs.found)
+	if (!outputs.isNull)
 		return outputs;
-	if (input.nagged.contains(YieldGate.worktreeBranch))
-		return YieldGateFinding(YieldGate.worktreeBranch);
+	if (input.nagged.contains(worktreeBranchGate))
+		return Nullable!GateFinding.init;
 	return evaluateWorktreeBranchGate(probes.branch, input.worktreePath, input.worktreeTid);
 }
 
-YieldGateFinding evaluateWorktreeBranchGate(WorktreeHeadStatus status,
+Nullable!GateFinding evaluateWorktreeBranchGate(WorktreeHeadStatus status,
 	string worktreePath, int worktreeTid) pure
 {
 	auto branch = worktreeBranchName(worktreeTid);
 	if (status.branchTip is null || status.currentBranch == branch)
-		return YieldGateFinding(YieldGate.worktreeBranch);
-	return YieldGateFinding(YieldGate.worktreeBranch, "worktree off its branch", [
+		return Nullable!GateFinding.init;
+	return nullable(worktreeBranchFinding([
 		"worktree_path": worktreePath,
 		"branch": branch,
 		"head": status.currentBranch.length == 0
 			? "a detached HEAD at " ~ status.headSha : "branch `" ~ status.currentBranch ~ "`",
-	]);
+	]));
 }
 
-bool shouldEvaluateDiskCleanup(NaggedYieldGates nagged)
+bool shouldRetryYieldGate(NaggedGates nagged, Nullable!GateFinding finding)
 {
-	return !nagged.contains(YieldGate.diskCleanup);
+	return !finding.isNull && !nagged.contains(finding.get.gate);
 }
 
-bool shouldRetryYieldGate(NaggedYieldGates nagged, YieldGateFinding finding)
-{
-	return finding.found && !nagged.contains(finding.gate);
-}
-
-YieldGateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
+Nullable!GateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
 	string taskDir, string temporaryDir, string sharedTmpDir, string hostTemporaryDir,
 	SharedTmpExclusivity sharedTmpExclusivity)
 {
-	return diskCleanupWarranted(evaluation, threshold)
-		? YieldGateFinding(YieldGate.diskCleanup, "disk cleanup requested",
-			diskCleanupVars(evaluation, DiskCleanupTrigger.pre_yield,
-				taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir,
-				Nullable!SharedTmpExclusivity(sharedTmpExclusivity)))
-		: YieldGateFinding(YieldGate.diskCleanup);
+	if (!diskCleanupWarranted(evaluation, threshold))
+		return Nullable!GateFinding.init;
+	return nullable(diskCleanupFinding(diskCleanupVars(evaluation, DiskCleanupTrigger.pre_yield,
+		taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir,
+		Nullable!SharedTmpExclusivity(sharedTmpExclusivity))));
 }
 
 enum DiskCleanupTrigger { pre_yield, manual, scheduled }
@@ -283,33 +300,32 @@ unittest
 	evaluation.usage.taskBytes = 120;
 	evaluation.usage.temporaryBytes = -21;
 	evaluation.usage.totalBytes = 99;
-	assert(!checkDiskCleanupGate(evaluation, 100,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).found);
-	assert(checkDiskCleanupGate(evaluation, 99,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).found);
+	assert(checkDiskCleanupGate(evaluation, 100,
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).isNull);
+	assert(!checkDiskCleanupGate(evaluation, 99,
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).isNull);
 	evaluation.usage.taskBytes = -30;
 	evaluation.usage.temporaryBytes = 10;
 	evaluation.usage.totalBytes = -20;
-	assert(!checkDiskCleanupGate(evaluation, 1,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).found);
+	assert(checkDiskCleanupGate(evaluation, 1,
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).isNull);
 	evaluation.usage = typeof(evaluation.usage).init;
 	evaluation.nix.entries = [
 		NixClosureEntry(["/task/first"], "/nix/store/first", 49),
 		NixClosureEntry(["/task/second"], "/nix/store/second", 49),
 	];
-	assert(!checkDiskCleanupGate(evaluation, 50,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).found);
+	assert(checkDiskCleanupGate(evaluation, 50,
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).isNull);
 	evaluation.nix.entries[1].closureSize = 50;
 	auto finding = checkDiskCleanupGate(evaluation, 50,
 		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers);
-	assert(finding.found);
-	assert(finding.gate == YieldGate.diskCleanup);
-	assert(finding.vars["total_bytes"] == "0");
-	assert(shouldRetryYieldGate(NaggedYieldGates.init, finding));
-	auto nagged = NaggedYieldGates.init;
-	nagged.mark(YieldGate.diskCleanup);
+	assert(!finding.isNull);
+	assert(finding.get.gate == diskCleanupGate);
+	assert(finding.get.message.vars["total_bytes"] == "0");
+	assert(shouldRetryYieldGate(NaggedGates.init, finding));
+	auto nagged = NaggedGates.init;
+	nagged.mark(diskCleanupGate);
 	assert(!shouldRetryYieldGate(nagged, finding));
-	assert(!shouldEvaluateDiskCleanup(nagged));
 }
 
 unittest
@@ -321,19 +337,19 @@ unittest
 	auto sharedFile = DiskEntry(DiskCategory.sharedTemporary, "scratch", "/host-tmp/scratch",
 		10, 1, 2);
 	evaluation.usage = aggregateDiskUsage(DiskScanInput.init, [taskFile], null);
-	assert(!checkDiskCleanupGate(evaluation, 100,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).found);
+	assert(checkDiskCleanupGate(evaluation, 100,
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).isNull);
 
 	evaluation.usage = aggregateDiskUsage(DiskScanInput.init, [taskFile, sharedFile], null);
 	foreach (sharedTmpDir; ["/tmp", "/host-tmp"])
 	{
 		auto finding = checkDiskCleanupGate(evaluation, 100,
 			"/task", "/tmp/task", sharedTmpDir, "/host-tmp/task", SharedTmpExclusivity.withOthers);
-		assert(finding.found);
-		assert(finding.vars["total_bytes"] == "100");
-		assert(finding.vars["shared_tmp_bytes"] == "10");
-		assert(finding.vars["shared_tmp_dir"] == sharedTmpDir);
-		assert(finding.vars["top_paths"] == "90 task output\n10 sharedTemporary "
+		assert(!finding.isNull);
+		assert(finding.get.message.vars["total_bytes"] == "100");
+		assert(finding.get.message.vars["shared_tmp_bytes"] == "10");
+		assert(finding.get.message.vars["shared_tmp_dir"] == sharedTmpDir);
+		assert(finding.get.message.vars["top_paths"] == "90 task output\n10 sharedTemporary "
 			~ buildPath(sharedTmpDir, "scratch"));
 	}
 
@@ -345,7 +361,7 @@ unittest
 	{
 		auto finding = checkDiskCleanupGate(evaluation, 100,
 			"/task", "/tmp/task", "/tmp", "/host-tmp/task", exclusivity);
-		assert(finding.vars["shared_tmp_attribution"] == attribution);
+		assert(finding.get.message.vars["shared_tmp_attribution"] == attribution);
 	}
 
 	evaluation.usage.unmeasured = [
@@ -353,8 +369,8 @@ unittest
 	];
 	auto finding = checkDiskCleanupGate(evaluation, 101,
 		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers);
-	assert(finding.found);
-	assert(finding.vars["unmeasured_paths"] == "sharedTemporary /tmp/blocked");
+	assert(!finding.isNull);
+	assert(finding.get.message.vars["unmeasured_paths"] == "sharedTemporary /tmp/blocked");
 }
 
 unittest
@@ -363,42 +379,42 @@ unittest
 
 	DiskEvaluation evaluation;
 	evaluation.usage.totalBytes = 99;
-	assert(!checkDiskCleanupGate(evaluation, 100,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).found);
+	assert(checkDiskCleanupGate(evaluation, 100,
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).isNull);
 	auto finding = checkDiskCleanupGate(evaluation, 98,
 		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers);
-	assert(finding.found);
-	assert(finding.vars["unmeasured_paths"] == "");
+	assert(!finding.isNull);
+	assert(finding.get.message.vars["unmeasured_paths"] == "");
 
 	evaluation.usage.unmeasured = [
 		DiskUnmeasured(DiskCategory.temporary, "nested/blocked", "Permission denied"),
 	];
 	finding = checkDiskCleanupGate(evaluation, 100,
 		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers);
-	assert(finding.found);
-	assert(finding.vars["unmeasured_paths"] == "temporary nested/blocked");
+	assert(!finding.isNull);
+	assert(finding.get.message.vars["unmeasured_paths"] == "temporary nested/blocked");
 }
 
 unittest
 {
-	assert(!evaluateWorktreeBranchGate(WorktreeHeadStatus(null, "", "abc"),
-		"/worktree", 7).found);
-	assert(!evaluateWorktreeBranchGate(WorktreeHeadStatus("abc", "cydo/7", "abc"),
-		"/worktree", 7).found);
+	assert(evaluateWorktreeBranchGate(WorktreeHeadStatus(null, "", "abc"),
+		"/worktree", 7).isNull);
+	assert(evaluateWorktreeBranchGate(WorktreeHeadStatus("abc", "cydo/7", "abc"),
+		"/worktree", 7).isNull);
 }
 
 unittest
 {
 	auto finding = evaluateWorktreeBranchGate(WorktreeHeadStatus("abc", "", "abc"),
 		"/worktree", 7);
-	assert(finding.found && finding.gate == YieldGate.worktreeBranch);
-	assert(finding.vars["head"] == "a detached HEAD at abc");
-	assert(finding.vars["branch"] == "cydo/7");
-	assert(finding.vars["worktree_path"] == "/worktree");
+	assert(!finding.isNull && finding.get.gate == worktreeBranchGate);
+	assert(finding.get.message.vars["head"] == "a detached HEAD at abc");
+	assert(finding.get.message.vars["branch"] == "cydo/7");
+	assert(finding.get.message.vars["worktree_path"] == "/worktree");
 
-	auto nagged = NaggedYieldGates.init;
+	auto nagged = NaggedGates.init;
 	assert(shouldRetryYieldGate(nagged, finding));
-	nagged.mark(YieldGate.worktreeBranch);
+	nagged.mark(worktreeBranchGate);
 	assert(!shouldRetryYieldGate(nagged, finding));
 }
 
@@ -406,8 +422,8 @@ unittest
 {
 	auto finding = evaluateWorktreeBranchGate(WorktreeHeadStatus("abc", "feature", "abc"),
 		"/worktree", 7);
-	assert(finding.found && finding.gate == YieldGate.worktreeBranch);
-	assert(finding.vars["head"] == "branch `feature`");
+	assert(!finding.isNull && finding.get.gate == worktreeBranchGate);
+	assert(finding.get.message.vars["head"] == "branch `feature`");
 }
 
 @("Yield findings preserve output messages and respect gate priority")
@@ -416,25 +432,25 @@ unittest
 	auto input = YieldProbeInput(worktreeTid: 7, worktreePath: "/checkout", reportPath: "/report",
 		outputs: [OutputType.report, OutputType.worktree, OutputType.commit]);
 	auto probes = YieldGitProbes(branch: WorktreeHeadStatus("abc", "", "abc"));
-	assert(checkYieldGates(input, probes).detail
+	assert(checkYieldGates(input, probes).get.message.vars["missing_outputs"]
 		== "Missing declared outputs: report (expected at /report), worktree (no worktree), commit (no worktree)");
 	input.hasWorktree = true;
 	probes.reportExists = true;
 	probes.outputs = new YieldOutputProbe[3];
-	assert(checkYieldGates(input, probes).detail == "Missing declared outputs: "
+	assert(checkYieldGates(input, probes).get.message.vars["missing_outputs"] == "Missing declared outputs: "
 		~ "worktree (no changes — commit or leave uncommitted changes), commit (could not determine parent HEAD)");
 	probes.outputs[1].statusFailed = true;
 	probes.outputs[2].dirtyStatus = "?? file";
-	assert(checkYieldGates(input, probes).detail == "Missing declared outputs: "
+	assert(checkYieldGates(input, probes).get.message.vars["missing_outputs"] == "Missing declared outputs: "
 		~ "commit (worktree has uncommitted changes — commit all changes before finishing)\ngit status:\n?? file");
 	probes.outputs[2] = YieldOutputProbe(parentHead: "0123456789");
-	assert(checkYieldGates(input, probes).detail == "Missing declared outputs: "
+	assert(checkYieldGates(input, probes).get.message.vars["missing_outputs"] == "Missing declared outputs: "
 		~ "commit (no commits in this worktree that aren't already in the parent worktree at 01234567 — make at least one commit)");
-	input.nagged.mark(YieldGate.outputs);
-	assert(checkYieldGates(input, probes).gate == YieldGate.worktreeBranch);
-	assert(checkYieldGates(input, probes).vars["head"] == "a detached HEAD at abc");
-	input.nagged.mark(YieldGate.worktreeBranch);
-	assert(!checkYieldGates(input, probes).found);
+	input.nagged.mark(outputsGate);
+	assert(checkYieldGates(input, probes).get.gate == worktreeBranchGate);
+	assert(checkYieldGates(input, probes).get.message.vars["head"] == "a detached HEAD at abc");
+	input.nagged.mark(worktreeBranchGate);
+	assert(checkYieldGates(input, probes).isNull);
 }
 
 @("disk cleanup gate bounds the rendered cleanup summary") unittest
@@ -457,9 +473,9 @@ unittest
 
 	auto finding = checkDiskCleanupGate(evaluation, 25,
 		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers);
-	assert(finding.found && finding.gate == YieldGate.diskCleanup);
+	assert(!finding.isNull && finding.get.gate == diskCleanupGate);
 
-	auto closures = finding.vars["nix_closures"].splitLines;
+	auto closures = finding.get.message.vars["nix_closures"].splitLines;
 	assert(closures.length == 12);
 	assert(closures[0] == nixClosureLabel);
 	assert(closures[1] == "25 /nix/store/closure-25 "
@@ -472,14 +488,14 @@ unittest
 	}
 	assert(closures[$ - 1] == "... and 15 more closures");
 
-	auto unmeasured = finding.vars["unmeasured_paths"].splitLines;
+	auto unmeasured = finding.get.message.vars["unmeasured_paths"].splitLines;
 	assert(unmeasured.length == 11);
 	foreach (index; 0 .. 10)
 		assert(unmeasured[index] == format("task unmeasured-%02d", index));
 	assert(unmeasured[$ - 1] == "... and 20 more");
 
 	size_t variableBytes;
-	foreach (key, value; finding.vars)
+	foreach (key, value; finding.get.message.vars)
 		variableBytes += key.length + value.length;
 	assert(variableBytes < 10_000);
 }
@@ -500,7 +516,7 @@ unittest
 
 	auto finding = checkDiskCleanupGate(evaluation, 10,
 		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers);
-	assert(finding.vars["nix_closures"] == nixClosureLabel ~ "\n"
+	assert(finding.get.message.vars["nix_closures"] == nixClosureLabel ~ "\n"
 		~ "10 /nix/store/example /task/m, /task/n, /tmp/a, and 1 more");
 }
 
@@ -526,8 +542,8 @@ unittest
     assert(status.branchTip == tip);
 
     auto finding = evaluateWorktreeBranchGate(status, wtDir, 130);
-    assert(finding.found && finding.gate == YieldGate.worktreeBranch);
-    assert(finding.vars["head"] == "branch `scratch`");
+    assert(!finding.isNull && finding.get.gate == worktreeBranchGate);
+    assert(finding.get.message.vars["head"] == "branch `scratch`");
 }
 
 @("manual disk cleanup builds variables below the automatic gate threshold")
@@ -539,8 +555,8 @@ unittest
 	assert(manual["trigger"] == "manual" && "threshold_bytes" !in manual);
 	auto finding = checkDiskCleanupGate(evaluation, 1, "/task", "/tmp/task", "/tmp",
 		"/host-tmp/task", SharedTmpExclusivity.alone);
-	assert(!finding.found);
+	assert(finding.isNull);
 	finding = checkDiskCleanupGate(evaluation, 0, "/task", "/tmp/task", "/tmp",
 		"/host-tmp/task", SharedTmpExclusivity.alone);
-	assert(finding.vars["trigger"] == "pre_yield" && "threshold_bytes" !in finding.vars);
+	assert(finding.get.message.vars["trigger"] == "pre_yield" && "threshold_bytes" !in finding.get.message.vars);
 }

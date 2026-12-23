@@ -8,7 +8,7 @@ import std.algorithm : filter;
 import std.array : array;
 
 import cydo.domain.tasks.model : TurnPurpose, TurnResult;
-import cydo.domain.tasks.yield_gate : YieldGate;
+import cydo.domain.tasks.yield_gate : diskCleanupGate, outputsGate, worktreeBranchGate;
 import cydo.foundation.json : jsonParse, toJson;
 import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.foundation.testing.websocket : TestWebSocket;
@@ -30,7 +30,7 @@ private void verifyDiskCleanupRequest(ScanOutcome outcome)
 	task.status = TaskStatus.alive;
 	task.agentName = "test";
 	task.resultText = "Saved work result";
-	task.naggedYieldGates.mark(YieldGate.outputs);
+	task.naggedYieldGates.mark(outputsGate);
 	const previousGates = task.naggedYieldGates;
 
 	auto runner = app.taskSessionRunner;

@@ -264,7 +264,7 @@ import one source. The default database is `$XDG_DATA_HOME/cydo/cydo.db`, or
 `~/.local/share/cydo/cydo.db` when `XDG_DATA_HOME` is unset. Pass `--db`
 explicitly for the legacy `data/cydo.db` path. Start and stop the matching
 CyDo backend on the target database first if it needs migration. The
-importer requires schema version 52 and checks for the four usage tables.
+importer requires schema version 53 and checks for the four usage tables.
 
 The importer replaces existing imported history for the mapped rows and
 accounts in one transaction. Each plan row is imported up to, but excluding,

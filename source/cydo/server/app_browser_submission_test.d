@@ -83,8 +83,8 @@ import cydo.domain.agents.pool_selection : MemberFacts, PoolAllocator;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
-import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, evaluateWorktreeBranchGate;
+import cydo.domain.tasks.yield_gate : NaggedGates, diskCleanupGate, outputsGate, worktreeBranchGate;
+import cydo.workflow.sessions.yield_gates : GateFinding, evaluateWorktreeBranchGate;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
@@ -5213,9 +5213,9 @@ unittest
 				frame.canFind("Wait ended, but the notice could not be delivered") && frame.canFind(notice)));
 		}
 		assert(td.processQueue.deadPending);
-		td.naggedYieldGates.mark(YieldGate.outputs);
-		td.naggedYieldGates.mark(YieldGate.worktreeBranch);
-		td.naggedYieldGates.mark(YieldGate.diskCleanup);
+		td.naggedYieldGates.mark(outputsGate);
+		td.naggedYieldGates.mark(worktreeBranchGate);
+		td.naggedYieldGates.mark(diskCleanupGate);
 		target.exit(0);
 		drainNextTicks();
 		assert(td.status == TaskStatus.completed && sleeper.terminalResults == ["done"]);

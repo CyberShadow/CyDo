@@ -1,35 +1,24 @@
 module cydo.domain.tasks.yield_gate;
 
-enum YieldGate : uint
+enum string outputsGate = "outputs";
+enum string worktreeBranchGate = "worktree-branch";
+enum string diskCleanupGate = "disk-cleanup";
+
+/// IDs of the gates that already asked since the user's last message.
+struct NaggedGates
 {
-	outputs = 1,
-	diskCleanup = 2,
-	worktreeBranch = 4,
-}
+	string[] ids;
 
-enum uint supportedYieldGateMask = cast(uint) YieldGate.outputs | cast(uint) YieldGate.diskCleanup
-	| cast(uint) YieldGate.worktreeBranch;
-
-struct NaggedYieldGates
-{
-	uint bits;
-
-	static NaggedYieldGates fromStored(long value)
+	bool contains(string gate) const pure
 	{
-		import std.exception : enforce;
+		import std.algorithm : canFind;
 
-		enforce(value >= 0 && (value & ~cast(long) supportedYieldGateMask) == 0,
-			"Invalid persisted yield gate mask");
-		return NaggedYieldGates(cast(uint) value);
+		return ids.canFind(gate);
 	}
 
-	bool contains(YieldGate gate) const pure
+	void mark(string gate)
 	{
-		return (bits & gate) != 0;
-	}
-
-	void mark(YieldGate gate)
-	{
-		bits |= gate;
+		if (!contains(gate))
+			ids ~= gate;
 	}
 }

@@ -80,8 +80,8 @@ import cydo.domain.agents.pool_selection : MemberFacts, PoolAllocator;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
-import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, evaluateWorktreeBranchGate;
+import cydo.domain.tasks.yield_gate : NaggedGates, diskCleanupGate, outputsGate, worktreeBranchGate;
+import cydo.workflow.sessions.yield_gates : GateFinding, missingOutputsFinding, evaluateWorktreeBranchGate;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
@@ -461,7 +461,7 @@ unittest
 				td.resultText = "main report";
 				td.yieldTurn();
 				app.persistence.setYieldedOutcome(child, td.resultText);
-				app.workflowTools.markYieldGateNagged(child, YieldGate.outputs);
+				app.workflowTools.markYieldGateNagged(child, outputsGate);
 				app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
 				app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 					taskSessionRunner: () => app.taskSessionRunner,
@@ -494,7 +494,7 @@ unittest
 					transitionTaskFrom: &app.transitionTask,
 					recordChildTerminal: &app.workflowTools.recordChildTerminal,
 				));
-				app.workflowTools.requestYieldGateRetry(child, YieldGateFinding(YieldGate.outputs, "missing report"));
+				app.workflowTools.requestYieldGateRetry(child, missingOutputsFinding("missing report"));
 			}
 			drainNextTicks();
 			assert(fixture.session.sendCalls == 1);

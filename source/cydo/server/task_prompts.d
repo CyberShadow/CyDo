@@ -388,7 +388,7 @@ unittest
 	minimal.usage.taskBytes = 12;
 	minimal.usage.totalBytes = 12;
 	auto minimalVars = checkDiskCleanupGate(minimal, 10,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).get.message.vars;
 	auto minimalBody = prompts.readPromptFile("gates/disk_cleanup.md", project, minimalVars);
 	auto manualVars = diskCleanupVars(minimal, DiskCleanupTrigger.manual,
 		"/task", "/tmp/task", "", "/host-tmp/task", Nullable!SharedTmpExclusivity.init);
@@ -438,7 +438,7 @@ unittest
 	remainderOnly.usage.remainingFileCount = 4;
 	remainderOnly.usage.remainingFileBytes = 9;
 	auto remainderVars = checkDiskCleanupGate(remainderOnly, 10,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).get.message.vars;
 	auto remainderBody = prompts.readPromptFile("gates/disk_cleanup.md", project, remainderVars);
 	assert(remainderBody.canFind("Largest paths to review for cleanup:\n" ~ remainderLine),
 		remainderBody);
@@ -457,7 +457,7 @@ unittest
 	foreach (exclusivity, expected; wording)
 	{
 		auto attributionVars = checkDiskCleanupGate(sharedTemporary, 10,
-			"/task", "/tmp/task", "/tmp", "/host-tmp/task", exclusivity).vars;
+			"/task", "/tmp/task", "/tmp", "/host-tmp/task", exclusivity).get.message.vars;
 		auto body = prompts.readPromptFile("gates/disk_cleanup.md", project, attributionVars);
 		assert(body.canFind("Shared temporary directory /tmp: 12 bytes"), body);
 		foreach (candidate; wording.byValue)
@@ -476,7 +476,7 @@ unittest
 		DiskUnmeasured(DiskCategory.sharedTemporary, "blocked", "Permission denied"),
 	];
 	auto zeroByteVars = checkDiskCleanupGate(zeroByteTemporary, 10,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).get.message.vars;
 	auto zeroByteBody = prompts.readPromptFile("gates/disk_cleanup.md", project, zeroByteVars);
 	assert(zeroByteBody.canFind("Temporary directory /tmp/task: 0 bytes"));
 	assert(zeroByteBody.canFind("15 temporary scratch"));
@@ -492,7 +492,7 @@ unittest
 	truncatedUnmeasured.usage.unmeasured ~= DiskUnmeasured(
 		DiskCategory.temporary, "omitted-scratch", "Permission denied");
 	auto truncatedVars = checkDiskCleanupGate(truncatedUnmeasured, 10,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).get.message.vars;
 	auto truncatedBody = prompts.readPromptFile("gates/disk_cleanup.md", project, truncatedVars);
 	assert(truncatedBody.canFind("Shared temporary directory /tmp: 0 bytes"), truncatedBody);
 	assert(truncatedBody.canFind("shared temporary total"), truncatedBody);
@@ -508,7 +508,7 @@ unittest
 		NixClosureEntry(["/host-tmp/task/result"], "/nix/store/example", 100),
 	];
 	auto closureVars = checkDiskCleanupGate(temporaryClosure, 10,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).get.message.vars;
 	auto closureBody = prompts.readPromptFile("gates/disk_cleanup.md", project, closureVars);
 	assert(closureBody.canFind("100 /nix/store/example /tmp/task/result"), closureBody);
 	assert(closureBody.canFind("Temporary directory /tmp/task: 0 bytes"), closureBody);
@@ -532,7 +532,7 @@ unittest
 		NixClosureEntry(["/task/result", "/host-tmp/nested/result"], "/nix/store/example", 100),
 	];
 	auto vars = checkDiskCleanupGate(evaluation, 10,
-		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).get.message.vars;
 	vars["x"] = "must-not-expand";
 	auto bundledBody = prompts.readPromptFile("gates/disk_cleanup.md", project, vars);
 	assert(bundledBody.canFind("Task directory /task: -10 bytes"));
@@ -554,7 +554,7 @@ unittest
 	assert(bundledBody.canFind("100 /nix/store/example /task/result, /tmp/nested/result"));
 	assert(!bundledBody.canFind("/host-tmp/nested/result"));
 	auto nonIsolatedVars = checkDiskCleanupGate(evaluation, 10,
-		"/task", "/host-tmp/task", "/host-tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
+		"/task", "/host-tmp/task", "/host-tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).get.message.vars;
 	auto nonIsolatedBody = prompts.readPromptFile("gates/disk_cleanup.md", project, nonIsolatedVars);
 	assert(nonIsolatedBody.canFind("100 /nix/store/example /host-tmp/nested/result, /task/result"));
 	assert(bundledBody.canFind("Retain required outputs, shared inputs, and needed build"));

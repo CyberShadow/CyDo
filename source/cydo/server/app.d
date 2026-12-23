@@ -85,7 +85,7 @@ import cydo.server.task_agent_binding : bindPoolTaskAgent = bindTaskAgent;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
-import cydo.domain.tasks.yield_gate : NaggedYieldGates;
+import cydo.domain.tasks.yield_gate : NaggedGates;
 import cydo.workflow.sessions.condition_waits : ConditionWaits, ConditionWaitsHost;
 import cydo.workflow.tools.task_waits : TaskWaits;
 import cydo.workflow.sessions.task_runner : nativeUndoDeliveryBlock;
@@ -2233,10 +2233,10 @@ class App : CatalogObserver
 			if (source == MessageSource.user)
 			{
 				accepted.memoryKillResumes = 0;
-				if (accepted.naggedYieldGates.bits != 0)
+				if (accepted.naggedYieldGates.ids.length != 0)
 				{
-					persistence.setYieldGatesNagged(tid, NaggedYieldGates.init);
-					accepted.naggedYieldGates = NaggedYieldGates.init;
+					persistence.setYieldGatesNagged(tid, NaggedGates.init);
+					accepted.naggedYieldGates = NaggedGates.init;
 				}
 			}
 			if (acceptedSubmissionMutation !is null)

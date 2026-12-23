@@ -76,14 +76,14 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.policy.unsandboxed_command : effectiveUnsandboxedCommandExecution,
 	evaluateUnsandboxedCommandExecution, restrictivenessRank;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, appendYieldNote, checkYieldGates,
-	checkDiskCleanupGate, diskCleanupVars, diskCleanupWarranted, DiskCleanupTrigger, shouldEvaluateDiskCleanup, shouldRetryYieldGate, evaluateOutputGate,
+import cydo.workflow.sessions.yield_gates : GateFinding, appendYieldNote, checkYieldGates,
+	checkDiskCleanupGate, diskCleanupVars, diskCleanupWarranted, DiskCleanupTrigger, shouldRetryYieldGate, evaluateOutputGate,
 	YieldProbeInput, YieldGitProbes;
 import cydo.runtime.storage.disk_usage : DiskScanInput, SharedTmpBaseline, snapshotSharedTmp;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation, DiskUsageHost, buildDiskScanInput, measureDiskUsageAsync;
 import cydo.workflow.sessions.daily_disk_cleanup : DailyDiskCleanup, DailyDiskCleanupClock;
 import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity, SharedTmpRuns;
-import cydo.domain.tasks.yield_gate : YieldGate;
+import cydo.domain.tasks.yield_gate : diskCleanupGate, outputsGate, worktreeBranchGate;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.audience : TaskAudience, taskAudience;
 import cydo.workflow.sessions.yield_probes : makeYieldProbeJob;
@@ -1050,8 +1050,8 @@ struct TaskSessionRunnerHost
 	void delegate(int tid, string resultText) persistResultText;
 	void delegate(int tid, string failureText) persistFailureText;
 	void delegate(int tid, string resultText) persistYieldedOutcome;
-	void delegate(int tid, YieldGate gate) markYieldGateNagged;
-	void delegate(int tid, YieldGateFinding finding) requestYieldGateRetry;
+	void delegate(int tid, string gate) markYieldGateNagged;
+	void delegate(int tid, GateFinding finding) requestYieldGateRetry;
 	void delegate(int tid) spawnContinuation;
 	void delegate(int tid) spawnOnYieldContinuation;
 	void delegate(int tid, const(string)[] rows) ingestTranscriptRows;
@@ -1547,7 +1547,7 @@ class TaskSessionRunner
 			~ maxMemoryKillResumes.to!string ~ " reached";
 	}
 
-	private void refuseYield(int tid, YieldGateFinding finding)
+	private void refuseYield(int tid, GateFinding finding)
 	{
 		host_.markYieldGateNagged(tid, finding.gate);
 		host_.requestYieldGateRetry(tid, finding);
@@ -1648,10 +1648,10 @@ class TaskSessionRunner
 				if (shouldRetryYieldGate(nagged, finding))
 				{
 					finishChecks();
-					refuseYield(tid, finding);
+					refuseYield(tid, finding.get);
 					return;
 				}
-				if (!diskCleanupConfig(current).on_exit || !shouldEvaluateDiskCleanup(nagged))
+				if (!diskCleanupConfig(current).on_exit || nagged.contains(diskCleanupGate))
 				{
 					finishChecks();
 					pass();
@@ -1798,7 +1798,7 @@ class TaskSessionRunner
 				auto diskFinding = checkDiskCleanupGate(evaluation, threshold,
 					paths.taskDir, paths.temporaryDir, paths.sharedTmpDir, paths.hostTemporaryDir, exclusivity);
 				if (shouldRetryYieldGate(host_.getTask(tid).naggedYieldGates, diskFinding))
-					refuseYield(tid, diskFinding);
+					refuseYield(tid, diskFinding.get);
 				else
 					pass();
 			});
@@ -1810,8 +1810,7 @@ class TaskSessionRunner
 		}).except(&failFast).ignoreResult();
 	}
 
-	private void failGateEvaluation(int tid, Exception e,
-		string subject = "Disk usage evaluation failed")
+	private void failGateEvaluation(int tid, Exception e, string subject)
 	{
 		auto task = host_.getTask(tid);
 		settleFailedOutcome(tid, e.msg, subject);
@@ -4493,7 +4492,7 @@ public:
 		auto task = requireTask(tid, "Yield gates require an existing task");
 		auto input = YieldProbeInput(nagged: task.naggedYieldGates, worktreeTid: task.worktreeTid,
 			hasWorktree: task.hasWorktree);
-		if (!input.nagged.contains(YieldGate.outputs))
+		if (!input.nagged.contains(outputsGate))
 		{
 			if (auto typeDef = inheritedTaskTypeDef(task))
 				input.outputs = typeDef.output_type.idup;
@@ -4506,7 +4505,7 @@ public:
 				input.forkBasePath = worktreeForkBasePath(task);
 			}
 		}
-		if (input.hasWorktree && !input.nagged.contains(YieldGate.worktreeBranch))
+		if (input.hasWorktree && !input.nagged.contains(worktreeBranchGate))
 		{
 			input.readOnly = taskReadOnly(task);
 			if (!input.readOnly && input.worktreePath.length == 0)
@@ -8398,13 +8397,13 @@ version (unittest) private TaskSessionRunner yieldGateTestRunner(
 		unrestrictedLaunchTestSandbox(), fixture.linkedCheckout, fixture.linkedCheckout);
 }
 
-version (unittest) private YieldGateFinding checkTestOutputGate(TaskSessionRunner runner, int tid)
+version (unittest) private Nullable!GateFinding checkTestOutputGate(TaskSessionRunner runner, int tid)
 {
 	auto input = runner.yieldProbeInput(tid);
 	return evaluateOutputGate(input, makeYieldProbeJob(input)());
 }
 
-version (unittest) private YieldGateFinding checkTestYieldGates(TaskSessionRunner runner, int tid)
+version (unittest) private Nullable!GateFinding checkTestYieldGates(TaskSessionRunner runner, int tid)
 {
 	auto input = runner.yieldProbeInput(tid);
 	return checkYieldGates(input, makeYieldProbeJob(input)());
@@ -8426,13 +8425,13 @@ unittest
 			auto path = runner.host_.outputPath(&tasks[1]);
 
 			auto missing = checkTestOutputGate(runner, 1);
-			assert(missing.gate == YieldGate.outputs && missing.found
-				&& missing.detail == "Missing declared outputs: report (expected at " ~ path ~ ")",
+			assert(!missing.isNull && missing.get.gate == outputsGate
+				&& missing.get.message.vars["missing_outputs"] == "Missing declared outputs: report (expected at " ~ path ~ ")",
 				"A missing report must name its expected path");
 
 			mkdirRecurse(path.dirName);
 			write(path, "Report contents\n");
-			assert(!checkTestOutputGate(runner, 1).found, "An existing report satisfies the output gate");
+			assert(checkTestOutputGate(runner, 1).isNull, "An existing report satisfies the output gate");
 		});
 }
 
@@ -8445,8 +8444,8 @@ unittest
 	auto input = YieldProbeInput(worktreeTid: 1, hasWorktree: true,
 		outputs: [OutputType.report], worktreePath: buildPath(fixture.path, "absent"));
 	auto job = makeYieldProbeJob(input);
-	assert(checkYieldGates(input, job()).detail == "Missing declared outputs: report (expected at )");
-	input.nagged.mark(YieldGate.outputs);
+	assert(checkYieldGates(input, job()).get.message.vars["missing_outputs"] == "Missing declared outputs: report (expected at )");
+	input.nagged.mark(outputsGate);
 	assertThrown!Exception(makeYieldProbeJob(input)());
 }
 
@@ -8459,7 +8458,7 @@ unittest
 		auto task = TaskData(1, "local", "");
 		task.firstSubmissionAccepted = true;
 		task.status = TaskStatus.alive;
-		task.naggedYieldGates.mark(YieldGate.outputs);
+		task.naggedYieldGates.mark(outputsGate);
 		// End gates run for a task with a live session, which holds a launch.
 		task.installLaunch(testLaunch().launch);
 		bool removed;
@@ -8517,21 +8516,21 @@ unittest
 			auto base = checkedTestGit(["-C", fixture.primaryRepo, "rev-parse", "HEAD"]).strip;
 
 			auto unchanged = checkTestOutputGate(runner, 2);
-			assert(unchanged.gate == YieldGate.outputs && unchanged.found
-				&& unchanged.detail.canFind("no commits in this worktree")
-				&& unchanged.detail.canFind("at " ~ base[0 .. 8] ~ " —"),
+			assert(!unchanged.isNull && unchanged.get.gate == outputsGate
+				&& unchanged.get.message.vars["missing_outputs"].canFind("no commits in this worktree")
+				&& unchanged.get.message.vars["missing_outputs"].canFind("at " ~ base[0 .. 8] ~ " —"),
 				"A clean checkout at the fork base must report the base SHA8");
 
 			write(buildPath(fixture.linkedCheckout, "change.txt"), "Task output\n");
 			auto dirty = checkTestOutputGate(runner, 2);
-			assert(dirty.gate == YieldGate.outputs && dirty.found
-				&& dirty.detail.canFind("worktree has uncommitted changes")
-				&& dirty.detail.canFind("git status:\n?? change.txt"),
+			assert(!dirty.isNull && dirty.get.gate == outputsGate
+				&& dirty.get.message.vars["missing_outputs"].canFind("worktree has uncommitted changes")
+				&& dirty.get.message.vars["missing_outputs"].canFind("git status:\n?? change.txt"),
 				"A dirty checkout must report its Git porcelain status");
 
 			checkedTestGit(["-C", fixture.linkedCheckout, "add", "change.txt"]);
 			checkedTestGit(["-C", fixture.linkedCheckout, "commit", "-qm", "Task output"]);
-			assert(!checkTestOutputGate(runner, 2).found, "A clean checkout with a new commit satisfies the gate");
+			assert(checkTestOutputGate(runner, 2).isNull, "A clean checkout with a new commit satisfies the gate");
 		});
 }
 
@@ -8551,11 +8550,11 @@ unittest
 			auto runner = yieldGateTestRunner(&tasks, fixture);
 
 			auto unchanged = checkTestOutputGate(runner, 1);
-			assert(unchanged.gate == YieldGate.outputs && unchanged.found
-				&& unchanged.detail.canFind("worktree (no changes"));
+			assert(!unchanged.isNull && unchanged.get.gate == outputsGate
+				&& unchanged.get.message.vars["missing_outputs"].canFind("worktree (no changes"));
 
 			write(buildPath(fixture.linkedCheckout, "change.txt"), "Uncommitted task output\n");
-			assert(!checkTestOutputGate(runner, 1).found, "Uncommitted changes satisfy the worktree output gate");
+			assert(checkTestOutputGate(runner, 1).isNull, "Uncommitted changes satisfy the worktree output gate");
 		});
 }
 
@@ -8586,11 +8585,11 @@ unittest
 
 			import std.algorithm : canFind;
 			auto unchanged = checkTestOutputGate(runner, 3);
-			assert(unchanged.found && unchanged.detail.canFind("at " ~ base[0 .. 8] ~ " —"),
+			assert(!unchanged.isNull && unchanged.get.message.vars["missing_outputs"].canFind("at " ~ base[0 .. 8] ~ " —"),
 				"Commits already in the grandparent checkout do not satisfy the gate");
 
 			checkedTestGit(["-C", fixture.linkedCheckout, "commit", "--allow-empty", "-qm", "Task output"]);
-			assert(!checkTestOutputGate(runner, 3).found,
+			assert(checkTestOutputGate(runner, 3).isNull,
 				"A commit beyond the grandparent checkout satisfies the gate even if the parent shares it");
 		});
 }
@@ -8610,11 +8609,11 @@ unittest
 			checkedTestGit(["-C", fixture.primaryRepo, "branch", "cydo/1"]);
 
 			auto offBranch = checkTestYieldGates(runner, 1);
-			assert(offBranch.gate == YieldGate.worktreeBranch && offBranch.found,
+			assert(!offBranch.isNull && offBranch.get.gate == worktreeBranchGate,
 				"A writable task on this detached checkout must get a branch finding");
 
 			tasks[1].taskType = "reader";
-			assert(!checkTestYieldGates(runner, 1).found, "Read-only tasks are exempt");
+			assert(checkTestYieldGates(runner, 1).isNull, "Read-only tasks are exempt");
 
 			tasks[1].releaseLaunch();
 		tasks[1].taskType = "writer";
@@ -8622,7 +8621,7 @@ unittest
 			runner.host_.worktreePath = (const TaskData*) {
 				assert(0, "A worktree-less task has no checkout to inspect");
 			};
-			assert(!checkTestYieldGates(runner, 1).found, "Worktree-less tasks are exempt");
+			assert(checkTestYieldGates(runner, 1).isNull, "Worktree-less tasks are exempt");
 		});
 }
 
@@ -10463,7 +10462,7 @@ unittest
 	assert(f.sent[0]["trigger"] == "scheduled" && f.sent[0]["total_bytes"] == "120");
 	assert(f.task.naggedYieldGates == nagged);
 
-	f.task.naggedYieldGates.mark(YieldGate.diskCleanup);
+	f.task.naggedYieldGates.mark(diskCleanupGate);
 	nagged = f.task.naggedYieldGates;
 	f.due();
 	assert(f.scans == 2 && f.sent.length == 2);
@@ -10547,7 +10546,7 @@ unittest
 		assert(f.runner.host_.isSingletonTask(f.task) == singleton);
 		f.task.status = TaskStatus.active;
 		f.task.acceptTurn(f.runner.claimTurn(f.task.tid, TurnPurpose.userWork));
-		f.task.naggedYieldGates.mark(YieldGate.diskCleanup);
+		f.task.naggedYieldGates.mark(diskCleanupGate);
 		auto nagged = f.task.naggedYieldGates;
 
 		assert(f.scans == 0 && f.sent.length == 0);
@@ -10662,7 +10661,7 @@ unittest
 		auto agent = new YieldGateTestAgent;
 		configureControllableSessionHost(runner.host_, agent);
 		int diskEvaluations, completed;
-		YieldGateFinding[] retries;
+		GateFinding[] retries;
 		with (runner.host_)
 		{
 			hasLiveBatchOwner = (int tid) => batchExit;
@@ -10677,8 +10676,8 @@ unittest
 				++completed;
 				return true;
 			};
-			markYieldGateNagged = (int tid, YieldGate gate) { task.naggedYieldGates.mark(gate); };
-			requestYieldGateRetry = (int tid, YieldGateFinding finding) { retries ~= finding; };
+			markYieldGateNagged = (int tid, string gate) { task.naggedYieldGates.mark(gate); };
+			requestYieldGateRetry = (int tid, GateFinding finding) { retries ~= finding; };
 			evaluateDiskUsage = (int tid, immutable(SharedTmpBaseline) baseline) {
 				++diskEvaluations;
 				return resolve(DiskEvaluation.init);
@@ -10711,7 +10710,7 @@ unittest
 		}
 		else
 		{
-			assert(retries.length == 1 && retries[0].gate == YieldGate.outputs);
+			assert(retries.length == 1 && retries[0].gate == outputsGate);
 			assert(batchExit ? completed == 0 : agent.session.endModes.length == 0);
 		}
 	}
@@ -10761,7 +10760,7 @@ unittest
 		auto agent = new YieldGateTestAgent;
 		configureControllableSessionHost(runner.host_, agent);
 		int diskEvaluations, completed;
-		YieldGateFinding[] retries;
+		GateFinding[] retries;
 		with (runner.host_)
 		{
 			hasLiveBatchOwner = (int tid) => batchExit;
@@ -10776,8 +10775,8 @@ unittest
 				++completed;
 				return true;
 			};
-			markYieldGateNagged = (int tid, YieldGate gate) { task.naggedYieldGates.mark(gate); };
-			requestYieldGateRetry = (int tid, YieldGateFinding finding) { retries ~= finding; };
+			markYieldGateNagged = (int tid, string gate) { task.naggedYieldGates.mark(gate); };
+			requestYieldGateRetry = (int tid, GateFinding finding) { retries ~= finding; };
 			evaluateDiskUsage = (int tid, immutable(SharedTmpBaseline) baseline) {
 				++diskEvaluations;
 				DiskEvaluation evaluation;
@@ -10801,7 +10800,7 @@ unittest
 		assert(diskEvaluations == 1);
 		if (testCase.nagged)
 		{
-			assert(retries.length == 1 && retries[0].gate == YieldGate.diskCleanup);
+			assert(retries.length == 1 && retries[0].gate == diskCleanupGate);
 			assert(batchExit ? completed == 0 : agent.session.endModes.length == 0);
 		}
 		else
@@ -10862,7 +10861,7 @@ unittest
 		auto agent = new YieldGateTestAgent;
 		configureControllableSessionHost(runner.host_, agent);
 		int diskEvaluations, completed;
-		YieldGateFinding[] retries;
+		GateFinding[] retries;
 		with (runner.host_)
 		{
 			hasLiveBatchOwner = (int tid) => batchExit;
@@ -10877,8 +10876,8 @@ unittest
 				++completed;
 				return true;
 			};
-			markYieldGateNagged = (int tid, YieldGate gate) { task.naggedYieldGates.mark(gate); };
-			requestYieldGateRetry = (int tid, YieldGateFinding finding) { retries ~= finding; };
+			markYieldGateNagged = (int tid, string gate) { task.naggedYieldGates.mark(gate); };
+			requestYieldGateRetry = (int tid, GateFinding finding) { retries ~= finding; };
 			evaluateDiskUsage = (int tid, immutable(SharedTmpBaseline) baseline) {
 				++diskEvaluations;
 				DiskEvaluation evaluation;
@@ -10902,7 +10901,7 @@ unittest
 		assert(diskEvaluations == (testCase.gated ? 1 : 0), testCase.yaml ~ testCase.taskType);
 		if (testCase.gated)
 		{
-			assert(retries.length == 1 && retries[0].gate == YieldGate.diskCleanup);
+			assert(retries.length == 1 && retries[0].gate == diskCleanupGate);
 			assert(batchExit ? completed == 0 : agent.session.endModes.length == 0);
 		}
 		else
@@ -10956,7 +10955,7 @@ unittest
 			assert(agent.session.cancellations == 1);
 			assert(task.turns.endRequested && !task.processQueue.deadPending && !agent.session.inputClosed);
 
-			task.naggedYieldGates.mark(YieldGate.diskCleanup);
+			task.naggedYieldGates.mark(diskCleanupGate);
 			agent.session.result();
 			drainNextTicks();
 			assert(agent.session.endModes == [EndMode.finishTurn]);
@@ -11363,7 +11362,7 @@ unittest
 	task.agentName = "claude";
 	task.agentSessionId = "existing-session";
 	task.status = TaskStatus.alive;
-	task.naggedYieldGates.mark(YieldGate.diskCleanup);
+	task.naggedYieldGates.mark(diskCleanupGate);
 	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 		unrestrictedLaunchTestSandbox(), "", workspace);
 	scope (exit) task.releaseLaunch();

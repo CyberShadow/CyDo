@@ -81,8 +81,8 @@ import cydo.domain.agents.pool_selection : MemberFacts, PoolAllocator;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
-import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, checkYieldGates;
+import cydo.domain.tasks.yield_gate : NaggedGates, diskCleanupGate, outputsGate, worktreeBranchGate;
+import cydo.workflow.sessions.yield_gates : GateFinding, missingOutputsFinding, checkYieldGates;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
@@ -582,7 +582,7 @@ unittest // A read-only task can yield after its workspace is removed.
 	assert(inherited && inherited.read_only);
 	auto input = app.taskSessionRunner.yieldProbeInput(tid);
 	auto job = makeYieldProbeJob(input);
-	assert(!checkYieldGates(input, job()).found);
+	assert(checkYieldGates(input, job()).isNull);
 }
 
 unittest // Subject batches cross the real CLI and report sandbox availability failures.
@@ -703,7 +703,7 @@ unittest
 	task.installProcessQueue(new TaskProcessQueue(
 		(ProcessState goal) => goal == ProcessState.Alive ? launch : resolve(goal),
 		ProcessState.Dead));
-	fixture.app.workflowTools.requestYieldGateRetry(fixture.tid, YieldGateFinding(YieldGate.outputs, "missing"));
+	fixture.app.workflowTools.requestYieldGateRetry(fixture.tid, missingOutputsFinding("missing"));
 	drainNextTicksAndDueTimers();
 	assert(task.processQueue.alivePending);
 

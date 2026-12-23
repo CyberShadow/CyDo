@@ -935,7 +935,7 @@ class Importer(unittest.TestCase):
 
     def test_wrong_version_leaves_db_untouched(self):
         self.write_claude_fixture()
-        self.sql("PRAGMA user_version = 53")
+        self.sql("PRAGMA user_version = 54")
         before = self.dump()
         output = self.run_import({"tokens": self.token_mapping()[:1]}, "--only", "tokens",
                                  succeeds=False)

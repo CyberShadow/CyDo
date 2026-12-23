@@ -2,12 +2,13 @@ module cydo.domain.storage.persistence;
 
 version (unittest) import cydo.foundation.testing : TestDir;
 
+import std.array : join, split;
 import std.typecons : Nullable;
 
 import ae.sys.database : Database;
 import ae.sys.dataset : DataVec;
 import ae.sys.sqlite3 : SQLite;
-import cydo.domain.tasks.yield_gate : NaggedYieldGates;
+import cydo.domain.tasks.yield_gate : NaggedGates;
 import cydo.protocol : DraftImage, TaskStatus, UsageCapacityTokens;
 
 package(cydo) ubyte[32] draftHash(string text)
@@ -370,6 +371,13 @@ struct Persistence
 				"output INTEGER NOT NULL, reasoning INTEGER NOT NULL, PRIMARY KEY (account, bucket, model, origin)) WITHOUT ROWID;" ~
 			"CREATE TABLE token_usage_watermarks (stream TEXT PRIMARY KEY, input INTEGER NOT NULL, " ~
 				"cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL, reasoning INTEGER NOT NULL) WITHOUT ROWID;",
+			// Migration 52: nagged end gates are a space-separated list of string IDs.
+			"ALTER TABLE tasks ADD COLUMN gates_nagged TEXT NOT NULL DEFAULT '';" ~
+			"UPDATE tasks SET gates_nagged = TRIM(" ~
+			"CASE WHEN yield_gates_nagged & 1 THEN 'outputs ' ELSE '' END || " ~
+			"CASE WHEN yield_gates_nagged & 2 THEN 'disk-cleanup ' ELSE '' END || " ~
+			"CASE WHEN yield_gates_nagged & 4 THEN 'worktree-branch' ELSE '' END);" ~
+			"ALTER TABLE tasks DROP COLUMN yield_gates_nagged;",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -668,9 +676,9 @@ struct Persistence
 		db.stmt!"UPDATE tasks SET needs_attention = ? WHERE tid = ?".exec(needsAttention ? 1 : 0, tid);
 	}
 
-	void setYieldGatesNagged(int tid, NaggedYieldGates nagged)
+	void setYieldGatesNagged(int tid, NaggedGates nagged)
 	{
-		db.stmt!"UPDATE tasks SET yield_gates_nagged = ? WHERE tid = ?".exec(nagged.bits, tid);
+		db.stmt!"UPDATE tasks SET gates_nagged = COALESCE(?, '') WHERE tid = ?".exec(nagged.ids.join(" "), tid);
 	}
 
 	void setCreatorTid(int tid, int creatorTid)
@@ -705,7 +713,7 @@ struct Persistence
 		long lastActive;
 		string entryPoint;
 		bool needsAttention;
-		NaggedYieldGates naggedYieldGates;
+		NaggedGates naggedYieldGates;
 		int creatorTid;
 		bool yielded;
 		string overrides;
@@ -732,11 +740,11 @@ struct Persistence
 		foreach (int tid, string agentSessionId, string description, string taskType,
 			int parentTid, string relationType, string workspace, string projectPath,
 			int worktreeTid, string taskStartHead, string title, string status, string agentName, int archived, string draft,
-			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, long yieldGatesNagged, int creatorTid, int yielded, string overrides, int firstSubmissionAccepted, string resourceKind, string resourceId, string resourceToolUseId, int paused, long draftRev, string failureText;
-			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), yield_gates_nagged, creator_tid, yielded, overrides, first_submission_accepted, resource_kind, resource_id, resource_tool_use_id, paused, draft_rev, failure_text FROM tasks".iterate())
+			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, string gatesNagged, int creatorTid, int yielded, string overrides, int firstSubmissionAccepted, string resourceKind, string resourceId, string resourceToolUseId, int paused, long draftRev, string failureText;
+			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), gates_nagged, creator_tid, yielded, overrides, first_submission_accepted, resource_kind, resource_id, resource_tool_use_id, paused, draft_rev, failure_text FROM tasks".iterate())
 		{
 			// tasks.agent_type stores the configured agent name from config.agents.
-			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedYieldGates.fromStored(yieldGatesNagged), creatorTid, yielded != 0, overrides, firstSubmissionAccepted != 0, resourceKind, resourceId, resourceToolUseId, paused != 0, draftRev, failureText);
+			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedGates(gatesNagged.split), creatorTid, yielded != 0, overrides, firstSubmissionAccepted != 0, resourceKind, resourceId, resourceToolUseId, paused != 0, draftRev, failureText);
 		}
 		return result;
 	}
@@ -1241,8 +1249,16 @@ private void dropPlanUsageSchema(ref Persistence persistence)
 }
 
 version (unittest)
+private void restoreYieldGateMask(ref Persistence persistence)
+{
+	persistence.db.db.exec("ALTER TABLE tasks ADD COLUMN yield_gates_nagged INTEGER NOT NULL DEFAULT 0;" ~
+		"ALTER TABLE tasks DROP COLUMN gates_nagged;");
+}
+
+version (unittest)
 private void removeOutboxSchema(ref Persistence persistence)
 {
+	restoreYieldGateMask(persistence);
 	dropPlanUsageSchema(persistence);
 	persistence.db.db.exec("DROP TRIGGER outbox_items_task_delete;" ~
 		"DROP TABLE outbox_items;" ~
@@ -1458,30 +1474,25 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 52);
+	assert(userVersion == 53);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
 	assert(rows[0].workspace == "existing-workspace");
 	assert(rows[0].projectPath == "project");
 	assert(rows[0].status == "completed");
-	assert(rows[0].naggedYieldGates.bits == 0);
-	foreach (uint mask; 0 .. 8)
+	assert(rows[0].naggedYieldGates.ids.length == 0);
+	foreach (ids; [
+		[], ["outputs"], ["disk-cleanup"], ["outputs", "disk-cleanup"],
+		["worktree-branch"], ["outputs", "worktree-branch"],
+		["disk-cleanup", "worktree-branch"],
+		["outputs", "disk-cleanup", "worktree-branch"],
+	])
 	{
-		persistence.setYieldGatesNagged(1, NaggedYieldGates(mask));
-		assert(Persistence(dbPath, Durability.fast).loadTasks()[0].naggedYieldGates.bits == mask);
+		persistence.setYieldGatesNagged(1, NaggedGates(ids));
+		assert(Persistence(dbPath, Durability.fast).loadTasks()[0].naggedYieldGates.ids == ids);
 	}
-	foreach (long invalid; [-1L, 8L, 16L])
-	{
-		persistence.db.stmt!"UPDATE tasks SET yield_gates_nagged = ? WHERE tid = 1".exec(invalid);
-		bool rejected;
-		try
-			Persistence(dbPath, Durability.fast).loadTasks();
-		catch (Exception)
-			rejected = true;
-		assert(rejected);
-	}
-	persistence.setYieldGatesNagged(1, NaggedYieldGates(0));
+	persistence.setYieldGatesNagged(1, NaggedGates(null));
 	assert(persistence.loadSessionMetaCache().length == 0,
 		"ambiguous pre-profile cache rows must be discarded");
 
@@ -1494,9 +1505,10 @@ unittest
 		"relation_type", "workspace", "project_path", "title", "status",
 		"worktree_path", "has_worktree", "agent_type", "archived", "draft",
 		"result_text", "created_at", "last_active", "worktree_tid", "entry_point",
-		"needs_attention", "task_start_head", "yield_gates_nagged", "creator_tid", "yielded", "overrides",
+		"needs_attention", "task_start_head", "creator_tid", "yielded", "overrides",
 		"first_submission_accepted", "native_driver", "native_profile_root",
 		"resource_kind", "resource_id", "resource_tool_use_id", "paused", "draft_rev", "failure_text",
+		"gates_nagged",
 	]);
 
 	persistence.upsertSessionMetaCache("claude", "/profiles/one", "same-id", 1,
@@ -1572,7 +1584,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 52);
+	assert(userVersion == 53);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1613,7 +1625,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 52);
+	assert(userVersion == 53);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
 }
@@ -1644,7 +1656,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 52);
+	assert(userVersion == 53);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 4, "/workspace", "Other title", true)]);
 }
@@ -1676,7 +1688,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 52);
+	assert(userVersion == 53);
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
 	assert(rows == [
@@ -1700,8 +1712,8 @@ unittest
 	{
 		auto old = Persistence(path, Durability.fast);
 		old.createTask("workspace", "project");
-		old.db.db.exec("ALTER TABLE tasks DROP COLUMN yield_gates_nagged;");
 		removeVirtualTaskSchema(old);
+		old.db.db.exec("ALTER TABLE tasks DROP COLUMN yield_gates_nagged;");
 		old.db.db.exec("ALTER TABLE tasks DROP COLUMN creator_tid;");
 		old.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
 		old.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
@@ -1719,7 +1731,7 @@ unittest
 	assert(rows.length == 1);
 	assert(rows[0].workspace == "workspace");
 	assert(rows[0].projectPath == "project");
-	assert(rows[0].naggedYieldGates.bits == 0);
+	assert(rows[0].naggedYieldGates.ids.length == 0);
 }
 
 unittest
@@ -1736,7 +1748,7 @@ unittest
 		legacy.db.exec("CREATE TABLE tasks (" ~
 			"tid INTEGER PRIMARY KEY, status TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'blank', parent_tid INTEGER, " ~
 			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '', " ~
-			"created_at INTEGER, last_active INTEGER);");
+			"created_at INTEGER, last_active INTEGER, yield_gates_nagged INTEGER NOT NULL DEFAULT 0);");
 		legacy.db.exec("INSERT INTO tasks (tid, status) VALUES " ~
 			"(1, 'completed'), (2, 'completed'), (3, 'completed'), (4, 'completed'), " ~
 			"(5, 'failed'), (6, 'pending'), " ~
@@ -1790,7 +1802,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 52);
+	assert(userVersion == 53);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1927,7 +1939,7 @@ unittest
 		legacy.db.exec("INSERT INTO task_deps VALUES (1, 2, 2, 0);");
 		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'blank', " ~
 			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '', parent_tid INTEGER, " ~
-			"created_at INTEGER, last_active INTEGER);");
+			"created_at INTEGER, last_active INTEGER, yield_gates_nagged INTEGER NOT NULL DEFAULT 0);");
 		legacy.db.exec(questionsSchema);
 		legacy.db.exec(sessionMetaCacheSchema);
 		legacy.db.exec("PRAGMA user_version = 30;");
@@ -2091,7 +2103,7 @@ unittest // Legacy auth sessions keep their cookies and receive distinct public 
 			legacy.db.exec("CREATE TABLE task_deps (parent_tid INTEGER, child_tid INTEGER);");
 			legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'blank', " ~
 				"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '', parent_tid INTEGER, " ~
-				"created_at INTEGER, last_active INTEGER);");
+				"created_at INTEGER, last_active INTEGER, yield_gates_nagged INTEGER NOT NULL DEFAULT 0);");
 			legacy.db.exec("CREATE TABLE auth_sessions ("
 				~ "token_hash TEXT PRIMARY KEY NOT NULL, credential_epoch TEXT NOT NULL, "
 				~ "auth_method TEXT NOT NULL CHECK (auth_method IN ('password', 'login_link')), "
@@ -2145,17 +2157,70 @@ unittest
 		auto legacy = Persistence(path, Durability.fast);
 		auto tid = legacy.createTask();
 		legacy.setResultText(tid, "legacy report");
-		legacy.setYieldGatesNagged(tid, NaggedYieldGates(1));
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN yielded;");
 		legacy.db.db.exec("ALTER TABLE questions DROP COLUMN reminded;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
 		dropImportableIdentitySchema(legacy);
 		removeVirtualTaskSchema(legacy);
+		legacy.db.db.exec("UPDATE tasks SET yield_gates_nagged = 1;");
 		legacy.db.db.exec("PRAGMA user_version = 31;");
 	}
 	auto row = Persistence(path, Durability.fast).loadTasks()[0];
-	assert(!row.yielded && row.resultText == "legacy report" && row.naggedYieldGates.bits == 1);
+	assert(!row.yielded && row.resultText == "legacy report" && row.naggedYieldGates.ids == ["outputs"]);
+}
+
+@("Migrating the previous schema converts each nagged gate mask to its gate IDs")
+unittest
+{
+	import ae.sys.database : selectValue;
+	import std.algorithm : sort;
+
+	auto fixture = TestDir("gm");
+	auto path = fixture.path ~ "/gates.db";
+	const long[] masks = [0, 1, 2, 4, 7];
+	int[] tids;
+	{
+		auto previous = Persistence(path, Durability.fast);
+		foreach (mask; masks)
+			tids ~= previous.createTask("local");
+		restoreYieldGateMask(previous);
+		foreach (i, mask; masks)
+			previous.db.stmt!"UPDATE tasks SET yield_gates_nagged = ? WHERE tid = ?".exec(mask, tids[i]);
+		previous.db.db.exec("PRAGMA user_version = 52;");
+	}
+
+	auto migrated = Persistence(path, Durability.fast);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 53);
+	string[][int] loaded;
+	foreach (row; migrated.loadTasks())
+		loaded[row.tid] = row.naggedYieldGates.ids.dup.sort.release;
+	assert(loaded[tids[0]].length == 0);
+	assert(loaded[tids[1]] == ["outputs"]);
+	assert(loaded[tids[2]] == ["disk-cleanup"]);
+	assert(loaded[tids[3]] == ["worktree-branch"]);
+	assert(loaded[tids[4]] == ["disk-cleanup", "outputs", "worktree-branch"]);
+}
+
+@("An unknown nagged gate ID survives a load and save")
+unittest
+{
+	auto fixture = TestDir("gu");
+	auto path = fixture.path ~ "/gates.db";
+	int tid;
+	{
+		auto persistence = Persistence(path, Durability.fast);
+		tid = persistence.createTask("local");
+		persistence.setYieldGatesNagged(tid, NaggedGates(["plugin.future-gate", "outputs"]));
+	}
+	{
+		auto persistence = Persistence(path, Durability.fast);
+		auto loaded = persistence.loadTasks()[0].naggedYieldGates;
+		loaded.mark("disk-cleanup");
+		persistence.setYieldGatesNagged(tid, loaded);
+	}
+	assert(Persistence(path, Durability.fast).loadTasks()[0].naggedYieldGates.ids
+		== ["plugin.future-gate", "outputs", "disk-cleanup"]);
 }
 
 @("persisting a yielded outcome stores the report and marker on its task")
@@ -2206,7 +2271,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 52);
+		assert(userVersion == 53);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -2320,7 +2385,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [52]);
+	assert(versions == [53]);
 }
 
 @("Importable tasks round-trip their identity and metadata")
@@ -2479,7 +2544,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 53);
 	auto tasks = migrated.loadTasks();
 	assert(tasks.length == 1 && tasks[0].tid == tid && tasks[0].title == "Existing task");
 	assert(migrated.loadDraftImageMetadata().length == 0);
@@ -2521,7 +2586,7 @@ unittest
 	}
 	{
 		auto migrated = Persistence(path, Durability.fast);
-		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
+		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 53);
 		auto taskType = migrated.db.stmt!"SELECT task_type FROM tasks WHERE tid = ?";
 		assert(taskType.iterate(importableTid).selectValue!string == "blank");
 		assert(taskType.iterate(conversationTid).selectValue!string == "conversation");
@@ -2640,7 +2705,7 @@ unittest
 			"('codex', '/profiles/one', 'same-id', 1, '/workspace', 'Codex session', 1), " ~
 			"('claude', '/profiles/one', 'same-id', 2, '/workspace', 'Claude session', 1), " ~
 			"('copilot', '/profiles/one', 'same-id', 3, '/workspace', 'Copilot session', 0);");
-		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, created_at INTEGER, last_active INTEGER, resource_kind TEXT NOT NULL DEFAULT '', status TEXT); CREATE TABLE draft_images (tid INTEGER NOT NULL); PRAGMA user_version = 42;");
+		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, created_at INTEGER, last_active INTEGER, resource_kind TEXT NOT NULL DEFAULT '', status TEXT, yield_gates_nagged INTEGER NOT NULL DEFAULT 0); CREATE TABLE draft_images (tid INTEGER NOT NULL); PRAGMA user_version = 42;");
 	}
 	scope (exit) remove(dbPath);
 
@@ -2648,7 +2713,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 52);
+	assert(userVersion == 53);
 
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
@@ -2729,7 +2794,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 52);
+	assert(userVersion == 53);
 
 	auto rows = persistence.loadTasks();
 	auto ownerRow = rows.find!(r => r.tid == owner)[0];
@@ -2810,7 +2875,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 53);
 	auto row = migrated.loadTasks()[0];
 	assert(row.tid == tid && row.draft == "Draft before upgrade" && row.draftRev == 0);
 	assert(migrated.loadDraftImageMetadata() == [tid: [image]]);
@@ -2849,12 +2914,13 @@ unittest
 		previous.setStatus(tid, "active");
 		previous.insertConditionWait(tid, "marker", "test -e marker", 60, Nullable!long.init, 1000, false);
 		previous.setStatus(tid, "sleeping");
+		restoreYieldGateMask(previous);
 		dropPlanUsageSchema(previous);
 		previous.db.db.exec("ALTER TABLE condition_waits DROP COLUMN blocking; PRAGMA user_version = 49;");
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 53);
 	assert(migrated.loadTasks()[0].status == "sleeping");
 	auto rows = migrated.loadConditionWaits();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].command == "test -e marker" && !rows[0].blocking);
@@ -2875,13 +2941,14 @@ unittest
 		tid = previous.createTask("local");
 		previous.setStatus(tid, "failed");
 		previous.setResultText(tid, "legacy report");
+		restoreYieldGateMask(previous);
 		dropPlanUsageSchema(previous);
 		previous.db.db.exec("ALTER TABLE tasks DROP COLUMN failure_text;" ~
 			"ALTER TABLE condition_waits DROP COLUMN blocking; PRAGMA user_version = 48;");
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 53);
 	auto row = migrated.loadTasks()[0];
 	assert(row.status == "failed" && row.resultText == "legacy report" && row.failureText == "");
 	migrated.setLifecycleStatus(tid, "failed", "partial output", "agent error");
@@ -2908,12 +2975,13 @@ unittest
 	{
 		auto previous = Persistence(path, Durability.fast);
 		tid = previous.createTask("local", "/project");
+		restoreYieldGateMask(previous);
 		dropPlanUsageSchema(previous);
 		previous.db.db.exec("PRAGMA user_version = 50;");
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 53);
 	assert(migrated.db.stmt!"SELECT count(*) FROM plan_usage_runs".iterate().selectValue!int == 0);
 	assert(migrated.db.stmt!"SELECT count(*) FROM plan_usage_rows".iterate().selectValue!int == 0);
 	assert(migrated.db.stmt!"SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'plan_usage_runs_by_row'"
@@ -2949,6 +3017,7 @@ unittest
 	auto path = buildPath(scratch.path, "cydo.sqlite");
 	{
 		auto previous = Persistence(path, Durability.fast);
+		restoreYieldGateMask(previous);
 		previous.db.db.exec("DROP TABLE token_usage_buckets; DROP TABLE token_usage_watermarks;" ~
 			"INSERT INTO plan_usage_rows VALUES ('claude', 'five_hour', '5h', NULL, 'percent', 18000);" ~
 			"INSERT INTO plan_usage_runs VALUES (1, 'claude', 'five_hour', 0, 300, 600, 40, 1800, 18000);" ~
@@ -2956,7 +3025,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 53);
 	assert(migrated.db.stmt!"SELECT count(*) FROM token_usage_buckets".iterate().selectValue!int == 0);
 	assert(migrated.db.stmt!"SELECT count(*) FROM token_usage_watermarks".iterate().selectValue!int == 0);
 	assert(migrated.db.stmt!"SELECT label FROM plan_usage_rows WHERE row_id = 'five_hour'"

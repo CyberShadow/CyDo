@@ -6,7 +6,7 @@ import std.file : exists;
 import std.logger : warningf;
 
 import cydo.domain.task_types.definition : OutputType;
-import cydo.domain.tasks.yield_gate : YieldGate;
+import cydo.domain.tasks.yield_gate : worktreeBranchGate;
 import cydo.foundation.host_process : executeDetached;
 import cydo.workflow.sessions.yield_gates : evaluateOutputGate, YieldGitProbes, YieldProbeInput;
 import cydo.workflow.workspace.worktree : worktreeHeadStatus;
@@ -59,8 +59,8 @@ package(cydo) YieldGitProbes delegate() makeYieldProbeJob(YieldProbeInput input)
 			if (output == OutputType.worktree)
 				readStatus();
 		}
-		if (input.hasWorktree && !input.readOnly && !input.nagged.contains(YieldGate.worktreeBranch)
-			&& !evaluateOutputGate(input, probes).found)
+		if (input.hasWorktree && !input.readOnly && !input.nagged.contains(worktreeBranchGate)
+			&& evaluateOutputGate(input, probes).isNull)
 			probes.branch = worktreeHeadStatus(input.worktreePath, input.worktreeTid);
 		return probes;
 	};

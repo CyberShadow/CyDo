@@ -36,9 +36,11 @@ import cydo.agent.contract : TaskHistoryResolution;
 import cydo.domain.tasks.model : PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TaskData;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionSettings;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, shouldRetryYieldGate;
+import cydo.workflow.sessions.yield_gates : GateFinding, diskCleanupFinding, missingOutputsFinding,
+	shouldRetryYieldGate;
+version (unittest) import std.typecons : nullable;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation;
-import cydo.domain.tasks.yield_gate : YieldGate;
+import cydo.domain.tasks.yield_gate : diskCleanupGate, outputsGate, worktreeBranchGate;
 import cydo.foundation.testing : drainNextTicks;
 import cydo.workflow.sessions.task_runner : GitMetadataLaunchFixture, maxMemoryKillResumes, MemoryExitFixture, MemoryKillNotice,
 	SynchronousCloseTestAgent, TaskSessionRunner, TaskSessionRunnerHost, YieldGateTestAgent,
@@ -244,7 +246,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 	import std.process : environment;
 	import configy.attributes : SetInfo;
 	import cydo.domain.task_types.definition : substituteVars;
-	import cydo.domain.tasks.yield_gate : YieldGate;
+	import cydo.domain.tasks.yield_gate : diskCleanupGate, outputsGate, worktreeBranchGate;
 	import cydo.domain.storage.persistence : Durability, Persistence;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.mcp : McpResult, ToolCallCancellation;
@@ -298,12 +300,12 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			if (bothNagged)
 			{
 				auto mask = tasks[1].naggedYieldGates;
-				mask.mark(YieldGate.outputs);
-				mask.mark(YieldGate.diskCleanup);
+				mask.mark(outputsGate);
+				mask.mark(diskCleanupGate);
 				tasks[1].naggedYieldGates = mask;
 				persistence.setYieldGatesNagged(1, mask);
 				assert(Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
-					.loadTasks()[0].naggedYieldGates.bits == 3);
+					.loadTasks()[0].naggedYieldGates.ids == [outputsGate, diskCleanupGate]);
 			}
 			const memoryExitAfterFailure = failedDiskRetry == FailedDiskRetryProbe.pausedThenMemoryExit;
 			const pauseFailedRetry = failedDiskRetry != FailedDiskRetryProbe.none
@@ -335,7 +337,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			enum storePath = "/nix/store/example";
 			diskEvaluation.usage.symlinks = [DiskSymlink(hostLink, storePath, "")];
 			diskEvaluation.nix.entries = [NixClosureEntry([hostLink], storePath, 1)];
-			YieldGate[] retryGates;
+			string[] retryGates;
 			WorkflowToolsBackend backend;
 			auto lifecycle = TaskLifecycle(
 				getTask: (int tid) => tid in tasks,
@@ -428,7 +430,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				sendPendingChildAnswerReminder: (int tid, AgentSession target) =>
 					backend !is null && backend.sendPendingChildAnswerReminder(tid, target),
 				runYieldProbe: (YieldProbeInput input, YieldGitProbes delegate() job) {
-					if (!input.nagged.contains(YieldGate.outputs))
+					if (!input.nagged.contains(outputsGate))
 						checks++;
 					if (deferGitProbe)
 						return pendingProbe;
@@ -483,44 +485,45 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				persistFailureText: &persistence.setFailureText,
 				persistResultText: &persistence.setResultText,
 				persistYieldedOutcome: &persistence.setYieldedOutcome,
-				markYieldGateNagged: (int tid, YieldGate gate) {
+				markYieldGateNagged: (int tid, string gate) {
 					auto mask = tasks[tid].naggedYieldGates;
 					mask.mark(gate);
 					persistence.setYieldGatesNagged(tid, mask);
 					tasks[tid].naggedYieldGates = mask;
 				},
-				requestYieldGateRetry: (int tid, YieldGateFinding finding) {
+				requestYieldGateRetry: (int tid, GateFinding finding) {
 					if (heldEventAtIdle)
 						assert(deliveries == 0 && failedDeliveries == 0);
 					auto storedMask = Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
 						.loadTasks()[0].naggedYieldGates;
 					assert(storedMask.contains(finding.gate));
-					if (finding.gate == YieldGate.outputs)
-						assert(finding.detail == "missing report");
-					else if (finding.gate == YieldGate.worktreeBranch)
+					if (finding.gate == outputsGate)
+						assert(finding.message.vars["missing_outputs"] == "missing report");
+					else if (finding.gate == worktreeBranchGate)
 					{
-						assert(finding.vars["worktree_path"] == "");
-						assert(finding.vars["branch"] == "cydo/0");
-						assert(finding.vars["head"] == "a detached HEAD at abc");
+						assert(finding.message.vars["worktree_path"] == "");
+						assert(finding.message.vars["branch"] == "cydo/0");
+						assert(finding.message.vars["head"] == "a detached HEAD at abc");
 						auto templatePath = buildPath(repositoryTestPath("defs"),
 							"gates", "worktree_branch.md");
-						auto body = substituteVars(readText(templatePath), finding.vars);
+						auto body = substituteVars(readText(templatePath), finding.message.vars);
 						assert(body.canFind("Your worktree  is assigned the branch `cydo/0`"));
 						assert(body.canFind("on a detached HEAD at abc."));
 						assert(body.canFind("`git switch -C cydo/0`"));
-						assert(storedMask.bits == (outputsPresent ? 4 : 5));
+						assert(storedMask.ids == (outputsPresent
+							? [worktreeBranchGate] : [outputsGate, worktreeBranchGate]));
 					}
 					else
 					{
-						assert(finding.gate == YieldGate.diskCleanup);
-						assert(finding.vars["total_bytes"] == "10485760");
+						assert(finding.gate == diskCleanupGate);
+						assert(finding.message.vars["total_bytes"] == "10485760");
 						if (overlappingSubtask)
-							assert(finding.vars["shared_tmp_attribution"] == "own_and_subtasks");
+							assert(finding.message.vars["shared_tmp_attribution"] == "own_and_subtasks");
 						if (endProbe == HeldEndProbe.sharedTmpOverlap)
-							assert(finding.vars["shared_tmp_attribution"] == "shared");
+							assert(finding.message.vars["shared_tmp_attribution"] == "shared");
 						auto templatePath = buildPath(repositoryTestPath("defs"),
 							"gates", "disk_cleanup.md");
-						auto body = substituteVars(readText(templatePath), finding.vars);
+						auto body = substituteVars(readText(templatePath), finding.message.vars);
 						auto temporaryDir = isolateFilesystem ? "/tmp/cydo-task-1" : hostTemporaryDir;
 						assert(body.canFind("\nTemporary directory " ~ temporaryDir ~ ": 0 bytes\n"), body);
 						assert(body.canFind("\n1 " ~ storePath ~ " "
@@ -535,9 +538,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					retries++;
 					if (endProbe != HeldEndProbe.none && !consumerWaiting)
 						gateClaim = runner.claimTurn(tid, TurnPurpose.gate);
-					if (retryFails && finding.gate == YieldGate.outputs)
+					if (retryFails && finding.gate == outputsGate)
 						throw new Exception("simulated retry submission failure");
-					if (diskRetryFails && finding.gate == YieldGate.diskCleanup)
+					if (diskRetryFails && finding.gate == diskCleanupGate)
 						throw diskRetryError;
 				},
 				spawnContinuation: (int tid) { continuations++; },
@@ -901,18 +904,18 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				auto session = agent.session;
 				enum prior = "done";
 				enum note = "\n\nNote added after a pre-yield check: ";
-				void expect(int expectedChecks, int expectedScans, YieldGate[] gates,
-					uint bits, string report = prior)
+				void expect(int expectedChecks, int expectedScans, string[] gates,
+					string[] nagged, string report = prior)
 				{
 					assert(checks == expectedChecks);
 					assert(scans == expectedScans);
 					assert(retries == gates.length && retryGates == gates);
 					int expectedDiskRetries;
 					foreach (gate; gates)
-						expectedDiskRetries += gate == YieldGate.diskCleanup;
+						expectedDiskRetries += gate == diskCleanupGate;
 					assert(diskRetries == expectedDiskRetries);
-					assert(task.naggedYieldGates.bits == bits);
-					assert(persistence.loadTasks()[0].naggedYieldGates.bits == bits);
+					assert(task.naggedYieldGates.ids == nagged);
+					assert(persistence.loadTasks()[0].naggedYieldGates.ids == nagged);
 					assert(task.resultText == report, task.resultText);
 				}
 				void held()
@@ -996,7 +999,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					assert(0);
 				case HeldEndProbe.undoBlocks:
 				case HeldEndProbe.undoUnverified:
-					expect(0, 0, [], 0);
+					expect(0, 0, [], []);
 					assert(task.status != TaskStatus.failed && diagnostics.length == 0);
 					closed();
 					break;
@@ -1009,7 +1012,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					break;
 				case HeldEndProbe.scanSetupThrows:
 					drainProbe();
-					expect(1, 0, [], 0);
+					expect(1, 0, [], []);
 					assert(task.status == TaskStatus.failed && task.failureText == diskSetupError);
 					assert(diagnostics == ["Disk usage evaluation failed"]);
 					assert(1 !in runner.endScans_);
@@ -1028,55 +1031,55 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					diskEvaluation.usage.sharedTemporaryBytes = 10_485_760;
 					pendingScan.fulfill(diskEvaluation);
 					drainNextTicks();
-					expect(1, 1, [YieldGate.diskCleanup], 2);
+					expect(1, 1, [diskCleanupGate], [diskCleanupGate]);
 					assert(1 !in runner.endScans_);
 					assert(runner.sharedTmpRuns_.trackedRunForTest(path, 1) is endRun);
 					break;
 				case HeldEndProbe.clean:
 					held();
 					drainNextTicks();
-					expect(1, 1, [], 0);
+					expect(1, 1, [], []);
 					closed();
 					break;
 				case HeldEndProbe.branch:
 					drainProbe();
 					held();
-					expect(1, 0, [YieldGate.worktreeBranch], 4);
+					expect(1, 0, [worktreeBranchGate], [worktreeBranchGate]);
 					gateResult("branch restored");
-					expect(2, 1, [YieldGate.worktreeBranch], 4, prior ~ note ~ "branch restored");
+					expect(2, 1, [worktreeBranchGate], [worktreeBranchGate], prior ~ note ~ "branch restored");
 					closed();
 					break;
 				case HeldEndProbe.outputsThenDisk:
 					drainProbe();
 					held();
-					expect(1, 0, [YieldGate.outputs], 1);
+					expect(1, 0, [outputsGate], [outputsGate]);
 					gateResult("report saved");
 					held();
-					expect(1, 1, [YieldGate.outputs, YieldGate.diskCleanup], 3,
+					expect(1, 1, [outputsGate, diskCleanupGate], [outputsGate, diskCleanupGate],
 						prior ~ note ~ "report saved");
 					gateResult("disk cleaned");
-					expect(1, 1, [YieldGate.outputs, YieldGate.diskCleanup], 3,
+					expect(1, 1, [outputsGate, diskCleanupGate], [outputsGate, diskCleanupGate],
 						prior ~ note ~ "report saved" ~ note ~ "disk cleaned");
 					closed();
 					break;
 				case HeldEndProbe.disk:
 					drainNextTicks();
 					held();
-					expect(1, 1, [YieldGate.diskCleanup], 2);
+					expect(1, 1, [diskCleanupGate], [diskCleanupGate]);
 					gateResult("disk cleaned");
-					expect(2, 1, [YieldGate.diskCleanup], 2, prior ~ note ~ "disk cleaned");
+					expect(2, 1, [diskCleanupGate], [diskCleanupGate], prior ~ note ~ "disk cleaned");
 					closed();
 					break;
 				case HeldEndProbe.endNowScan:
 					drainProbe();
 					held();
-					expect(1, 1, [], 0);
+					expect(1, 1, [], []);
 					runner.requestTaskEnd(1);
 					assert(1 in runner.endScans_);
 					closed();
 					pendingScan.fulfill(diskEvaluation);
 					drainNextTicks();
-					expect(1, 1, [], 0);
+					expect(1, 1, [], []);
 					closed();
 					assert(diagnostics.length == 0);
 					session.exit(0);
@@ -1105,7 +1108,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					runner.settleClaim(1, gateClaim,
 						SubmissionOutcome(new SessionSubmissionCancelled("session ending")));
 					closed();
-					expect(1, 0, [YieldGate.worktreeBranch], 4);
+					expect(1, 0, [worktreeBranchGate], [worktreeBranchGate]);
 					assert(diagnostics.length == 0 && task.status != TaskStatus.failed);
 					break;
 				case HeldEndProbe.endNowAccepted:
@@ -1115,7 +1118,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					runner.requestTaskEnd(1);
 					closed();
 					session.result(false, "branch restored");
-					expect(1, 0, [YieldGate.worktreeBranch], 4, prior ~ note ~ "branch restored");
+					expect(1, 0, [worktreeBranchGate], [worktreeBranchGate], prior ~ note ~ "branch restored");
 					closed();
 					break;
 				case HeldEndProbe.userDuringScan:
@@ -1126,32 +1129,32 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					pendingScan.fulfill(diskEvaluation);
 					drainNextTicks();
 					held();
-					expect(1, 1, [], 0);
+					expect(1, 1, [], []);
 					pendingScan = new Promise!DiskEvaluation;
 					session.result(false, "follow-up");
 					drainProbe();
 					held();
-					expect(2, 2, [], 0, "follow-up");
+					expect(2, 2, [], [], "follow-up");
 					pendingScan.fulfill(DiskEvaluation.init);
 					drainNextTicks();
-					expect(2, 2, [], 0, "follow-up");
+					expect(2, 2, [], [], "follow-up");
 					closed();
 					break;
 				case HeldEndProbe.userDuringGate:
 					drainProbe();
-					expect(1, 0, [YieldGate.worktreeBranch], 4);
+					expect(1, 0, [worktreeBranchGate], [worktreeBranchGate]);
 					acceptGate();
 					auto userClaim = runner.claimTurn(1, TurnPurpose.mainWork);
 					session.result(false, "first gate");
 					held();
-					expect(1, 0, [YieldGate.worktreeBranch], 4, prior ~ note ~ "first gate");
+					expect(1, 0, [worktreeBranchGate], [worktreeBranchGate], prior ~ note ~ "first gate");
 					acceptUser(userClaim);
 					session.result(false, "follow-up");
 					drainProbe();
 					held();
-					expect(2, 0, [YieldGate.worktreeBranch, YieldGate.worktreeBranch], 4, "follow-up");
+					expect(2, 0, [worktreeBranchGate, worktreeBranchGate], [worktreeBranchGate], "follow-up");
 					gateResult("second gate");
-					expect(3, 1, [YieldGate.worktreeBranch, YieldGate.worktreeBranch], 4,
+					expect(3, 1, [worktreeBranchGate, worktreeBranchGate], [worktreeBranchGate],
 						"follow-up" ~ note ~ "second gate");
 					closed();
 					break;
@@ -1159,11 +1162,11 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				case HeldEndProbe.reset:
 					drainProbe();
 					gateResult("branch restored");
-					expect(2, 1, [YieldGate.worktreeBranch], 4, prior ~ note ~ "branch restored");
+					expect(2, 1, [worktreeBranchGate], [worktreeBranchGate], prior ~ note ~ "branch restored");
 					closed();
 					session.exit(0);
 					drainNextTicks();
-					assert(persistence.loadTasks()[0].naggedYieldGates.bits == 4);
+					assert(persistence.loadTasks()[0].naggedYieldGates.ids == [worktreeBranchGate]);
 					task.status = TaskStatus.active;
 					runner.resumeTask(1).ignoreResult();
 					drainNextTicks();
@@ -1172,7 +1175,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					if (endProbe == HeldEndProbe.reset)
 					{
 						acceptUser(runner.claimTurn(1, TurnPurpose.mainWork));
-						assert(persistence.loadTasks()[0].naggedYieldGates.bits == 0);
+						assert(persistence.loadTasks()[0].naggedYieldGates.ids.length == 0);
 					}
 					session.result();
 					runner.requestTaskEnd(1);
@@ -1180,21 +1183,21 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					{
 						drainProbe();
 						held();
-						expect(3, 1, [YieldGate.worktreeBranch, YieldGate.worktreeBranch], 4);
+						expect(3, 1, [worktreeBranchGate, worktreeBranchGate], [worktreeBranchGate]);
 						gateResult("branch restored again");
-						expect(4, 2, [YieldGate.worktreeBranch, YieldGate.worktreeBranch], 4,
+						expect(4, 2, [worktreeBranchGate, worktreeBranchGate], [worktreeBranchGate],
 							prior ~ note ~ "branch restored again");
 					}
 					else
 					{
 						drainNextTicks();
-						expect(3, 2, [YieldGate.worktreeBranch], 4);
+						expect(3, 2, [worktreeBranchGate], [worktreeBranchGate]);
 					}
 					closed();
 					break;
 				case HeldEndProbe.shutdownBefore:
 				case HeldEndProbe.failedTurn:
-					expect(0, 0, [], 0);
+					expect(0, 0, [], []);
 					closed();
 					break;
 				case HeldEndProbe.shutdownScan:
@@ -1204,7 +1207,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					pendingScan.fulfill(diskEvaluation);
 					drainNextTicks();
 					held();
-					expect(1, 1, [], 0);
+					expect(1, 1, [], []);
 					assert(1 in runner.endScans_);
 					runner.requestDead(1, mode: EndMode.cancelTurn).ignoreResult();
 					closed(EndMode.cancelTurn, false);
@@ -1214,7 +1217,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					held();
 					pendingScan.reject(new Exception("simulated disk scan failure"));
 					drainNextTicks();
-					expect(1, 1, [], 0);
+					expect(1, 1, [], []);
 					assert(task.status == TaskStatus.failed && task.failureText == "simulated disk scan failure");
 					assert(diagnostics == ["Disk usage evaluation failed"]);
 					closed();
@@ -1222,11 +1225,11 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				case HeldEndProbe.consumer:
 					held();
 					session.result();
-					expect(0, 0, [], 0);
+					expect(0, 0, [], []);
 					closed();
 					session.exit(0);
 					drainNextTicks();
-					expect(1, 1, [], 0);
+					expect(1, 1, [], []);
 					assert(deliveries == 1 && failedDeliveries == 0);
 					break;
 				}
@@ -1306,7 +1309,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				session.exit(0);
 				socketManager.loop();
 				assert(checks == 1 && retries == 1 && scans == 0 && diskRetries == 0);
-				assert(tasks[1].naggedYieldGates.contains(YieldGate.outputs));
+				assert(tasks[1].naggedYieldGates.contains(outputsGate));
 				assert(deliveries == 0 && failedDeliveries == 0);
 				return;
 			}
@@ -1468,7 +1471,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			if (branchOff)
 			{
 				auto expectedRetries = outputsPresent
-					? [YieldGate.worktreeBranch] : [YieldGate.outputs, YieldGate.worktreeBranch];
+					? [worktreeBranchGate] : [outputsGate, worktreeBranchGate];
 				foreach (i; 0 .. expectedRetries.length)
 				{
 					assert(retryGates == expectedRetries[0 .. i + 1]);
@@ -1621,9 +1624,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					import std.exception : collectException;
 					assert(collectException(drainNextTicks()) is diskRetryError);
 					assert(tasks[1].status == TaskStatus.active);
-					assert(tasks[1].naggedYieldGates.bits == 2);
+					assert(tasks[1].naggedYieldGates.ids == [diskCleanupGate]);
 					assert(Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
-						.loadTasks()[0].naggedYieldGates.bits == 2);
+						.loadTasks()[0].naggedYieldGates.ids == [diskCleanupGate]);
 					assert(failedDeliveries == 0 && retries == 1 && deliveries == 0);
 					return;
 				}
@@ -1731,14 +1734,15 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			bool diskFires = diskRuns && highDisk;
 			assert(scans == (diskRuns ? 1 : 0));
 			assert(retries == (outputsFire || diskFires ? 1 : 0));
-			assert(tasks[1].naggedYieldGates.contains(YieldGate.outputs)
+			assert(tasks[1].naggedYieldGates.contains(outputsGate)
 				== (bothNagged || outputsFire));
-			assert(tasks[1].naggedYieldGates.contains(YieldGate.diskCleanup)
+			assert(tasks[1].naggedYieldGates.contains(diskCleanupGate)
 				== (bothNagged || diskFires));
-			auto storedBits = Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
-				.loadTasks()[0].naggedYieldGates.bits;
-			assert(storedBits == (bothNagged ? 3 : outputsFire ? 1 : diskFires ? 2 : 0),
-				caseName ~ " stored bits " ~ to!string(storedBits));
+			auto storedGates = Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
+				.loadTasks()[0].naggedYieldGates.ids;
+			assert(storedGates == (bothNagged ? [outputsGate, diskCleanupGate]
+				: outputsFire ? [outputsGate] : diskFires ? [diskCleanupGate] : []),
+				caseName ~ " stored gates " ~ to!string(storedGates));
 			bool dispatch = !userEnd || exitCode == 0;
 			assert(continuations == (continuation && dispatch ? 1 : 0));
 			assert(onYieldContinuations == (onYield && dispatch ? 1 : 0));
@@ -1760,7 +1764,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			if (laterHigh || laterMissing)
 			{
 				import ae.net.asockets : socketManager;
-				assert(tasks[1].naggedYieldGates.bits == 0 && deliveries == 1);
+				assert(tasks[1].naggedYieldGates.ids.length == 0 && deliveries == 1);
 				if (laterHigh)
 				{
 					foreach (attempt; 0 .. 2)
@@ -1772,9 +1776,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						agent.session.result();
 						agent.session.exit(0);
 						socketManager.loop();
-						assert(tasks[1].naggedYieldGates.bits == 0);
+						assert(tasks[1].naggedYieldGates.ids.length == 0);
 						assert(Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
-							.loadTasks()[0].naggedYieldGates.bits == 0);
+							.loadTasks()[0].naggedYieldGates.ids.length == 0);
 					}
 					diskEvaluation.usage.totalBytes = 10_485_760;
 				}
@@ -1788,9 +1792,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				agent.session.exit(0);
 				socketManager.loop();
 				assert(retries == 1);
-				assert(tasks[1].naggedYieldGates.bits == (laterHigh ? 2 : 1));
+				assert(tasks[1].naggedYieldGates.ids == [laterHigh ? diskCleanupGate : outputsGate]);
 				assert(Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
-					.loadTasks()[0].naggedYieldGates.bits == (laterHigh ? 2 : 1));
+					.loadTasks()[0].naggedYieldGates.ids == [laterHigh ? diskCleanupGate : outputsGate]);
 				return;
 			}
 			if (secondExit)
@@ -1799,17 +1803,17 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					"yield-gates.db"), Durability.fast).loadTasks()[0].naggedYieldGates;
 				if (diskFirstThenMissing)
 				{
-					assert(tasks[1].naggedYieldGates.contains(YieldGate.diskCleanup));
-					assert(!tasks[1].naggedYieldGates.contains(YieldGate.outputs));
+					assert(tasks[1].naggedYieldGates.contains(diskCleanupGate));
+					assert(!tasks[1].naggedYieldGates.contains(outputsGate));
 					outputsPresent = false;
 				}
 				else
 				{
 					assert(!shouldRetryYieldGate(tasks[1].naggedYieldGates,
-						YieldGateFinding(YieldGate.outputs, "missing report")));
+						nullable(missingOutputsFinding("missing report"))));
 					assert(shouldRetryYieldGate(tasks[1].naggedYieldGates,
-						YieldGateFinding(YieldGate.diskCleanup, "disk")));
-					assert(!tasks[1].naggedYieldGates.contains(YieldGate.diskCleanup));
+						nullable(diskCleanupFinding(null))));
+					assert(!tasks[1].naggedYieldGates.contains(diskCleanupGate));
 				}
 				runner.resumeTask(1).ignoreResult();
 				drainNextTicks();
@@ -1823,7 +1827,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				if (diskFirstThenMissing)
 				{
 					assert(scans == 1);
-					assert(tasks[1].naggedYieldGates.bits == 3);
+					assert(tasks[1].naggedYieldGates.ids == [diskCleanupGate, outputsGate]);
 				}
 			}
 			if (!consumerWaiting)

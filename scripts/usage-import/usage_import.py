@@ -17,7 +17,7 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 
-EXPECTED_USER_VERSION = 52
+EXPECTED_USER_VERSION = 53
 TABLES = {
     "plan_usage_runs", "plan_usage_rows", "token_usage_buckets", "token_usage_watermarks",
 }

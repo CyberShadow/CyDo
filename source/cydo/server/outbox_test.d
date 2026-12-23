@@ -16,7 +16,7 @@ import cydo.foundation.json : JSONFragment, jsonParse;
 import cydo.agent.contract : Agent;
 import cydo.domain.storage.persistence : Durability, Persistence;
 import cydo.domain.tasks.model : PendingSubmission, ProcessState, TaskData, TaskProcessQueue;
-import cydo.domain.tasks.yield_gate : YieldGate;
+import cydo.domain.tasks.yield_gate : diskCleanupGate, outputsGate, worktreeBranchGate;
 import cydo.foundation.json : toJson;
 import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.protocol : DraftImage, DraftUpdatedMessage, ErrorMessage, KillScope, OutboxEntry, OutboxItemState,
@@ -1363,7 +1363,7 @@ private void checkExitMatrix(ExitEntry entry, ExitCause cause, HeldItems held, E
 	import std.typecons : Nullable;
 	import cydo.agent.process : ExecFailure;
 	import cydo.domain.tasks.model : ProcessState, TaskProcessQueue, Watermark;
-	import cydo.domain.tasks.yield_gate : YieldGate;
+	import cydo.domain.tasks.yield_gate : diskCleanupGate, outputsGate, worktreeBranchGate;
 	import cydo.foundation.json : toJson;
 	import cydo.foundation.testing : drainNextTicks;
 	import cydo.protocol : TaskStatus, TaskWriteResultMessage;
@@ -1395,7 +1395,7 @@ private void checkExitMatrix(ExitEntry entry, ExitCause cause, HeldItems held, E
 	else
 		task.description = "";
 	// This fixture drives End through idle settlement without an unrelated disk scan.
-	task.naggedYieldGates.mark(YieldGate.diskCleanup);
+	task.naggedYieldGates.mark(diskCleanupGate);
 
 	class ExitSession : GatedSubmissionSession
 	{
@@ -2945,7 +2945,7 @@ private final class RefusedKillFixture
 		const tid = fixture.tid;
 		task = tid in app.tasks;
 		task.agentName = "test";
-		task.naggedYieldGates.mark(YieldGate.diskCleanup);
+		task.naggedYieldGates.mark(diskCleanupGate);
 		auto agent = new TestCodexPromptAgent;
 		session = new RefusingKillSession;
 		runner = outboxTestRunner(fixture, agent);

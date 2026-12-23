@@ -8,7 +8,7 @@ import std.typecons : Tuple;
 
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.tasks.model : CatalogObserver, TaskData, TaskTable, TurnResult;
-import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
+import cydo.domain.tasks.yield_gate : NaggedGates, diskCleanupGate, outputsGate, worktreeBranchGate;
 import cydo.protocol : TaskStatus;
 import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost, makeTestWorkflowToolsBackend;
 
@@ -19,8 +19,8 @@ private final class TurnCompletionFixture : CatalogObserver
 	WorkflowToolsBackend backend;
 	bool singleton;
 	bool[] persistedAttention;
-	NaggedYieldGates[] persistedGates;
-	NaggedYieldGates[] gatesBeforePersistence;
+	NaggedGates[] persistedGates;
+	NaggedGates[] gatesBeforePersistence;
 	Tuple!(bool, string)[] observedNotifications;
 
 	this()
@@ -38,7 +38,7 @@ private final class TurnCompletionFixture : CatalogObserver
 				assert(tid == task.tid);
 				persistedAttention ~= value;
 			},
-			persistYieldGatesNagged: (int tid, NaggedYieldGates value) {
+			persistYieldGatesNagged: (int tid, NaggedGates value) {
 				assert(tid == task.tid);
 				gatesBeforePersistence ~= task.naggedYieldGates;
 				persistedGates ~= value;
@@ -126,11 +126,11 @@ unittest
 unittest
 {
 	auto f = new TurnCompletionFixture;
-	auto previous = NaggedYieldGates(YieldGate.outputs);
+	auto previous = NaggedGates([outputsGate]);
 	f.task.naggedYieldGates = previous;
-	f.backend.markYieldGateNagged(f.task.tid, YieldGate.worktreeBranch);
+	f.backend.markYieldGateNagged(f.task.tid, worktreeBranchGate);
 
-	auto expected = NaggedYieldGates(YieldGate.outputs | YieldGate.worktreeBranch);
+	auto expected = NaggedGates([outputsGate, worktreeBranchGate]);
 	assert(f.task.naggedYieldGates == expected);
 	assert(f.persistedGates == [expected]);
 	assert(f.gatesBeforePersistence == [previous]);

@@ -84,8 +84,8 @@ import cydo.domain.agents.pool_selection : MemberFacts, PoolAllocator;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
-import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, YieldProbeInput, YieldGitProbes;
+import cydo.domain.tasks.yield_gate : NaggedGates, diskCleanupGate, outputsGate, worktreeBranchGate;
+import cydo.workflow.sessions.yield_gates : GateFinding, diskCleanupFinding, missingOutputsFinding, YieldProbeInput, YieldGitProbes;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
@@ -1592,7 +1592,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		},
 		sendScheduledDiskCleanup: &fixture.app.workflowTools.sendScheduledDiskCleanup,
 		markYieldGateNagged: (tid, gate) => fixture.app.workflowTools.markYieldGateNagged(tid, gate),
-		requestYieldGateRetry: (int tid, YieldGateFinding finding) {
+		requestYieldGateRetry: (int tid, GateFinding finding) {
 			++yieldWakes;
 			fixture.app.workflowTools.requestYieldGateRetry(tid, finding);
 		},
@@ -2040,7 +2040,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 					assert(diskScans == 1 && yieldWakes == 1);
 					assert(automatic !is cleanupSession && automatic.sendCalls == 1);
 					assert(automatic.contents[0][0].text.canFind("Your earlier final message stays your result"));
-					assert(task.naggedYieldGates.contains(YieldGate.diskCleanup));
+					assert(task.naggedYieldGates.contains(diskCleanupGate));
 				}
 			}
 			return;
@@ -2162,7 +2162,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				drainNextTicks();
 				assertHeld();
 				assert(old.sendCalls == 2 && yieldWakes == 1);
-				assert(task.naggedYieldGates.contains(YieldGate.diskCleanup));
+				assert(task.naggedYieldGates.contains(diskCleanupGate));
 				assert(old.contents[1][0].text.canFind("Clean disk now"));
 				accept(1);
 				assert(task.turns.turnPurpose == TurnPurpose.gate);
@@ -2343,9 +2343,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				end();
 				assertHeld();
 				assert(yieldWakes == 1 && yieldProbes == 1 && diskScans == 0);
-				assert(task.naggedYieldGates.contains(YieldGate.outputs)
-					&& !task.naggedYieldGates.contains(YieldGate.worktreeBranch)
-					&& !task.naggedYieldGates.contains(YieldGate.diskCleanup));
+				assert(task.naggedYieldGates.contains(outputsGate)
+					&& !task.naggedYieldGates.contains(worktreeBranchGate)
+					&& !task.naggedYieldGates.contains(diskCleanupGate));
 				auto historyLength = task.history.length;
 				auto lastEvent = task.history.lastEventContents().idup;
 				if (historyCancelledGate)
@@ -2455,7 +2455,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assert(launchDiagnostics.length == 0);
 				assert(app.persistence.loadTasks().count!(row =>
 					row.tid == createdTid && row.status != TaskStatus.failed
-					&& row.naggedYieldGates.contains(YieldGate.outputs)) == 1);
+					&& row.naggedYieldGates.contains(outputsGate)) == 1);
 				break;
 			case "held End gate refusal with follow-up":
 				result();
@@ -2551,7 +2551,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				enum itemId = "00000000-0000-4000-8000-000000000277";
 				seal("follow-up during gate", itemId);
 				drainNextTicks();
-				assert(old.sendCalls == 2 && task.naggedYieldGates.contains(YieldGate.outputs));
+				assert(old.sendCalls == 2 && task.naggedYieldGates.contains(outputsGate));
 				assert(task.outbox.length == 1);
 				result();
 				assertClose();
@@ -2561,9 +2561,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assert(successor !is old && successor.correlations == [itemId]);
 				successor.accept(0, AgentSubmissionReceipt.appServerAccepted);
 				drainNextTicks();
-				assert(task.naggedYieldGates.bits == 0 && task.sending.isNull);
+				assert(task.naggedYieldGates.ids.length == 0 && task.sending.isNull);
 				assert(app.persistence.loadTasks().count!(row =>
-					row.tid == createdTid && row.naggedYieldGates.bits == 0) == 1);
+					row.tid == createdTid && row.naggedYieldGates.ids.length == 0) == 1);
 				break;
 			case "held End fixture only mailbox withdrawal without a later turn":
 			case "held End fixture only mailbox withdrawal during browser claim":
@@ -2957,7 +2957,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				app.persistence.addTaskDep(fixture.tid, createdTid, 1, 0);
 				app.workflowTools.rebuildWaits();
 				assert(app.workflowTools.hasLiveBatchOwner(createdTid));
-				app.workflowTools.requestYieldGateRetry(createdTid, YieldGateFinding(YieldGate.outputs, "missing report"));
+				app.workflowTools.requestYieldGateRetry(createdTid, missingOutputsFinding("missing report"));
 				expected = "main report\n\nNote added after a pre-yield check: side text";
 				break;
 			default:
@@ -3336,8 +3336,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			assert(latestSession.correlations[1] == "question:" ~ qid.to!string);
 			if (consumerAutoEnd)
 			{
-				task.naggedYieldGates.mark(YieldGate.outputs);
-				task.naggedYieldGates.mark(YieldGate.diskCleanup);
+				task.naggedYieldGates.mark(outputsGate);
+				task.naggedYieldGates.mark(diskCleanupGate);
 			}
 			if (failedConsumer)
 			{
@@ -5034,7 +5034,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	task.resultText = "main report";
 	task.yieldTurn();
 	app.persistence.setYieldedOutcome(child, task.resultText);
-	app.workflowTools.markYieldGateNagged(child, YieldGate.outputs);
+	app.workflowTools.markYieldGateNagged(child, outputsGate);
 
 	bool launchFails = retry == RejectedYieldRetry.launchFailure || retry == RejectedYieldRetry.blankLaunchFailure;
 	bool endDuringLaunch = retry == RejectedYieldRetry.endDuringLaunch || holdDuringLaunch;
@@ -5096,7 +5096,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 
 		assert(app.workflowTools.hasLiveBatchOwner(child));
 		assert(app.taskSessionRunner.pauseUnavailable(task, null) is null);
-		app.workflowTools.requestYieldGateRetry(child, YieldGateFinding(YieldGate.diskCleanup, "excess scratch usage"));
+		app.workflowTools.requestYieldGateRetry(child, diskCleanupFinding(null));
 		drainNextTicks();
 		assert(session.sendCalls == 1 && task.turns.busy && !task.turns.turnOpen);
 		assert(app.taskSessionRunner.pauseTask(child) == "Task is starting");
@@ -5132,8 +5132,8 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	}
 	else if (endDuringLaunch)
 	{
-		app.workflowTools.markYieldGateNagged(child, YieldGate.worktreeBranch);
-		app.workflowTools.markYieldGateNagged(child, YieldGate.diskCleanup);
+		app.workflowTools.markYieldGateNagged(child, worktreeBranchGate);
+		app.workflowTools.markYieldGateNagged(child, diskCleanupGate);
 		configureControllableSessionHost(host, agent);
 		app.taskSessionRunner = new FollowUpExitRunner(root, host);
 		auto transition = app.taskSessionRunner.makeProcessQueueSF(child);
@@ -5192,7 +5192,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		drainNextTicks();
 		assert(claim.accepted && task.turns.turnOpen);
 	}
-	app.workflowTools.requestYieldGateRetry(child, YieldGateFinding(YieldGate.outputs, "missing report"));
+	app.workflowTools.requestYieldGateRetry(child, missingOutputsFinding("missing report"));
 	if (resultBeforeRefusal)
 	{
 		agent.session.result(false, "parallel result");

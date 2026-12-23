@@ -31,7 +31,7 @@ import cydo.protocol.user_event : UserEventInput, replayedMeta;
 import cydo.domain.tasks.outline_text : OutlineUserBody, selectOutlineUser;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.domain.storage.persistence : LoadedHistory, OutboxItem, Persistence, logDraftWrite, noSourceLine;
-import cydo.domain.tasks.yield_gate : NaggedYieldGates;
+import cydo.domain.tasks.yield_gate : NaggedGates;
 
 import cydo.mcp : McpResult;
 import cydo.domain.task_types.definition : PromptTemplate, parsePromptTemplateText, renderPromptTemplate;
@@ -248,7 +248,7 @@ TaskData loadedTask(const ref Persistence.TaskRow row, DraftImage[] draftImages)
 	td.failureText_ = row.failureText.length ? row.failureText : null;
 	td.createdAt = row.createdAt;
 	td.lastActive = row.lastActive;
-	td.naggedYieldGates = row.naggedYieldGates;
+	td.naggedYieldGates = NaggedGates(row.naggedYieldGates.ids.dup);
 	if (row.yielded)
 		td.yieldTurn();
 	td.needsAttention = row.needsAttention;
@@ -3529,7 +3529,7 @@ struct TaskData
 	private long lastActive_;   // StdTime; 0 = not set
 	@property long lastActive() const { return lastActive_; }
 	@property void lastActive(long value) { lastActive_ = value; catalogChanged(); }
-	NaggedYieldGates naggedYieldGates;
+	NaggedGates naggedYieldGates;
 
 	/// Returns true if this task owns its worktree (worktreeTid == own tid).
 	bool ownsWorktree() const
