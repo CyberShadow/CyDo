@@ -75,23 +75,29 @@ unittest
 			import std.file : readText, remove;
 			import ae.sys.file : realPath;
 			import std.process : wait;
-			import cydo.foundation.platform.process : ProcessSpec;
-			import cydo.runtime.launch.sandbox_renderer : renderWrapper;
+			import std.process : execute;
+			import cydo.foundation.platform.process : inheritReportPipes, ProcessStream;
+			import cydo.runtime.launch.invocation : lowerInvocation, SetupPhase, SpawnInvocation;
 
 			auto expected = [realPath(workDir), "3", "argument with spaces=and equals", "",
 				"last argument", backendHome, nixPath, profileRoot, configuredToken, requiredToken,
 				isolateEnvironment ? "unset" : "backend only"].join("\n") ~ "\n";
 
-			// Run the rendered env wrapper without the separate sandbox-init executable.
-			auto wrapped = ProcessSpec(renderWrapper(launch.recipe, spec) ~ spec.argv);
-			foreach (i, command; [spec, wrapped])
-			{
-				auto path = i == 0 ? "direct" : "env-wrapped";
-				auto child = spawnDetached(command);
-				assert(wait(child) == 0, path);
-				assert(readText(result) == expected, path);
-				remove(result);
-			}
+			auto child = spawnDetached(spec);
+			assert(wait(child) == 0, "direct");
+			assert(readText(result) == expected, "direct");
+			remove(result);
+
+			// The chain a spawn lowers to: the env wrapper and both init stages.
+			auto phase = SetupPhase.preparing;
+			auto lowered = lowerInvocation(SpawnInvocation.forTask(launch, argv),
+				ProcessStream.inherit, ProcessStream.inherit, ProcessStream.inherit, phase);
+			scope (exit) lowered.closeReportPipes();
+			inheritReportPipes(lowered.childFds);
+			auto status = execute(lowered.process.argv, null, lowered.config);
+			assert(status.status == 0, status.output);
+			assert(readText(result) == expected, "lowered");
+			remove(result);
 		}
 	}
 }

@@ -2,7 +2,8 @@ module cydo.runtime.launch.sandbox_renderer;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
-import std.algorithm : canFind, splitter, startsWith;
+import std.algorithm : canFind, filter, sort, splitter, startsWith;
+import std.array : array;
 import std.exception : enforce;
 import std.file : exists, isDir, isSymlink, mkdirRecurse, tempDir;
 import std.logger : tracef;
@@ -120,6 +121,7 @@ struct SandboxInitArgs
 	bool requireNonInitParent;
 	int[] keepFds;
 	ProcessResourceLimits resourceLimits;
+	Nullable!int envFd;
 }
 
 string[] sandboxInitArgs(SandboxInitArgs options)
@@ -134,6 +136,8 @@ string[] sandboxInitArgs(SandboxInitArgs options)
 			args ~= ["--exec-status-fd", options.execStatusFd.get.to!string];
 		if (options.requireNonInitParent)
 			args ~= "--require-non-init-parent";
+		if (!options.envFd.isNull)
+			args ~= ["--env-fd", options.envFd.get.to!string];
 		foreach (fd; options.keepFds)
 			args ~= ["--keep-fd", fd.to!string];
 		if (options.resourceLimits.addressSpace)
@@ -369,20 +373,37 @@ private string[] renderSandbox(const ref LinuxLaunchRecipe recipe, ref const Pro
 
 	string[] args = recipe.bwrapArgs.dup;
 	if (child.replaceEnvironment)
-	{
 		args ~= "--clearenv";
-		foreach (entry; child.baselineEnv)
-			args ~= ["--setenv", entry.name, entry.value];
-	}
-	foreach (name, value; child.env)
-		args ~= ["--setenv", name, value];
-	if (recipe.gitOverlay.length > 0)
-		args ~= ["--setenv", "GIT_CONFIG_GLOBAL", recipe.gitOverlay];
 	if (child.cwd.length > 0)
 		args ~= ["--chdir", child.cwd];
-	foreach (entry; child.driverEnv)
-		args ~= ["--setenv", entry.name, entry.value];
 	return args ~ "--";
+}
+
+/// The child's configured variables, in order; later entries win.
+package(cydo.runtime.launch) EnvironmentEntry[] childEnvironment(const ref LinuxLaunchRecipe recipe,
+	ref const ProcessSpec child)
+{
+	EnvironmentEntry[] entries;
+	if (child.replaceEnvironment)
+		entries ~= child.baselineEnv;
+	foreach (name; child.env.keys.sort())
+		entries ~= EnvironmentEntry(name, child.env[name]);
+	if (recipe.gitOverlay.length > 0)
+		entries ~= EnvironmentEntry("GIT_CONFIG_GLOBAL", recipe.gitOverlay);
+	entries ~= child.driverEnv;
+	return entries;
+}
+
+/// The variables sandbox-init sets for the child. They are passed through a
+/// descriptor to keep their values off command lines.
+package(cydo.runtime.launch) EnvironmentEntry[] transferredEnvironment(const ref LinuxLaunchRecipe recipe,
+	ref const ProcessSpec child)
+{
+	auto entries = childEnvironment(recipe, child);
+	// PWD entries are not passed on under bwrap, because bwrap sets PWD itself.
+	if (recipe.bwrapArgs.length > 0)
+		entries = entries.filter!(entry => entry.name != "PWD").array;
+	return entries;
 }
 
 package(cydo.runtime.launch) string[] renderWrapper(const ref LinuxLaunchRecipe recipe,
@@ -422,6 +443,13 @@ package(cydo) string[] commandPrefixForTest(ProcessLaunch launch, bool scoped = 
 			return prefix ~ sandboxInitArgs(SandboxInitArgs.init) ~ launch.core.argv;
 		}
 	return launch.core.argv;
+}
+
+/// The variables sandbox-init sets for a launch's command.
+version (linux) version (unittest)
+package(cydo) EnvironmentEntry[] childEnvironmentForTest(ProcessLaunch launch)
+{
+	return transferredEnvironment(launch.recipe, launch.core);
 }
 
 version (linux) version (unittest)
@@ -513,30 +541,18 @@ void materializeNativeHistoryProfile(ref ResolvedSandbox sandbox,
 version (linux)
 private string[] buildEnvPrefix(ref const ProcessSpec child)
 {
-	bool hasEnv = child.env.length > 0 || child.replaceEnvironment || child.driverEnv.length > 0;
 	bool hasWorkDir = child.cwd.length > 0;
 
-	if (!hasEnv && !hasWorkDir)
+	if (!child.replaceEnvironment && !hasWorkDir)
 		return null;
 
 	string[] args = ["env"];
 
-	// Options (-i, -C) must come before KEY=VALUE assignments;
-	// GNU env stops option parsing at the first NAME=VALUE argument.
 	if (child.replaceEnvironment)
 		args ~= "-i";
 
 	if (hasWorkDir)
 		args ~= ["-C", child.cwd];
-
-	if (child.replaceEnvironment)
-		foreach (entry; child.baselineEnv)
-			args ~= entry.name ~ "=" ~ entry.value;
-
-	foreach (k, v; child.env)
-		args ~= k ~ "=" ~ v;
-	foreach (entry; child.driverEnv)
-		args ~= entry.name ~ "=" ~ entry.value;
 
 	return args;
 }
@@ -677,8 +693,14 @@ unittest
 	scope (exit) prefixLease.release();
 	assert(buildCommandPrefix(prefixLease.launch.artifacts, sandbox, "/tmp/task with spaces") == [
 		"env", "-i", "-C", "/tmp/task with spaces",
-		"HOME=/tmp/backend home", "NIX_PATH=nixpkgs=/tmp/nixpkgs", "HOME=/tmp/agent home",
 	] ~ expectedLinuxSandboxInitArgv());
+	auto launchLease = prepareCommandLaunch(sandbox, "/tmp/task with spaces");
+	scope (exit) launchLease.release();
+	assert(childEnvironmentForTest(launchLease.launch) == [
+		EnvironmentEntry("HOME", "/tmp/backend home"),
+		EnvironmentEntry("NIX_PATH", "nixpkgs=/tmp/nixpkgs"),
+		EnvironmentEntry("HOME", "/tmp/agent home"),
+	]);
 }
 
 @("Linux bwrap launch preserves process isolation, environment and cwd argv")
@@ -704,10 +726,15 @@ unittest
 		bwrap, "--unshare-ipc", "--unshare-pid", "--as-pid-1", "--unshare-uts", "--unshare-cgroup",
 		"--share-net", "--die-with-parent", "--dev-bind", "/", "/",
 		"--tmpfs", control, "--remount-ro", control,
-		"--clearenv", "--setenv", "HOME", "/tmp", "--setenv", "NIX_PATH", "nixpkgs=/tmp/nixpkgs",
-		"--setenv", "TOKEN", "value with spaces=and equals",
-		"--chdir", "/tmp/task with spaces", "--",
+		"--clearenv", "--chdir", "/tmp/task with spaces", "--",
 	] ~ expectedLinuxSandboxInitArgv());
+	auto launchLease = prepareCommandLaunch(sandbox, "/tmp/task with spaces");
+	scope (exit) launchLease.release();
+	assert(childEnvironmentForTest(launchLease.launch) == [
+		EnvironmentEntry("HOME", "/tmp"),
+		EnvironmentEntry("NIX_PATH", "nixpkgs=/tmp/nixpkgs"),
+		EnvironmentEntry("TOKEN", "value with spaces=and equals"),
+	]);
 }
 
 unittest
@@ -732,8 +759,9 @@ unittest
 	auto launch = launchLease.launch;
 	assert(launch.workDir == "/tmp/cydo-launch");
 	assert(commandPrefixForTest(launch)[0 .. 3] == ["env", "-C", "/tmp/cydo-launch"]);
-	assert(commandPrefixForTest(launch).canFind("CYDO_TEST_TOKEN=value"));
-	assert(commandPrefixForTest(launch).canFind("CYDO_TEST_NATIVE_HISTORY_ROOT=" ~ profileRoot));
+	assert(childEnvironmentForTest(launch).canFind(EnvironmentEntry("CYDO_TEST_TOKEN", "value")));
+	assert(childEnvironmentForTest(launch).canFind(
+		EnvironmentEntry("CYDO_TEST_NATIVE_HISTORY_ROOT", profileRoot)));
 
 	assert(sandbox.env == originalEnv && sandbox.paths.snapshot == originalPaths);
 	assert(launch.artifacts.files.length == 0);
@@ -1234,6 +1262,24 @@ unittest
 	assert(executableMountPaths(binPath).canFind(binDir));
 }
 
+/// Run a command through the lowered launch chain, which sets its environment.
+version (linux) version (unittest)
+private auto executeLaunch(ProcessLaunch launch, string[] command)
+{
+	import cydo.foundation.platform.process : inheritReportPipes, ProcessStream;
+	import cydo.runtime.launch.invocation : lowerInvocation, SetupPhase, SpawnInvocation,
+		TaskSpawnOptions;
+	import std.process : execute;
+
+	auto phase = SetupPhase.preparing;
+	auto lowered = lowerInvocation(SpawnInvocation.forTask(launch, command,
+		TaskSpawnOptions(reportBwrapChild: false)), ProcessStream.inherit, ProcessStream.inherit,
+		ProcessStream.inherit, phase);
+	scope (exit) lowered.closeReportPipes();
+	inheritReportPipes(lowered.childFds);
+	return execute(lowered.process.argv, null, lowered.config);
+}
+
 version (unittest)
 private string resolveTestExecutable(string name)
 {
@@ -1253,7 +1299,7 @@ version (unittest)
 private void checkTaskTmpdirRoundTrip(bool isolated, string[] command, string[] executables = null)
 {
 	import std.file : readText, rmdirRecurse, write;
-	import std.process : execute, environment;
+	import std.process : environment;
 	import cydo.runtime.launch.sandbox_materialization : taskTmpAgentPath,
 		taskTmpHostPath;
 
@@ -1277,11 +1323,10 @@ private void checkTaskTmpdirRoundTrip(bool isolated, string[] command, string[] 
 		"renderer task TMPDIR fixture", "command");
 	foreach (executable; executables)
 		registerTestExecutable(sandbox, executable, origin);
-	auto prefixLease = testLaunch();
-	scope (exit) prefixLease.release();
-	auto prefix = buildCommandPrefix(prefixLease.launch.artifacts, sandbox, "");
+	auto lease = prepareCommandLaunch(sandbox, "");
+	scope (exit) lease.release();
 
-	auto result = execute(prefix ~ command);
+	auto result = executeLaunch(lease.launch, command);
 	assert(result.status == 0, result.output);
 	assert(result.output == "from-host\n");
 	assert(readText(buildPath(hostTmp, "output")) == sandbox.env["TMPDIR"]);
@@ -1618,9 +1663,8 @@ unittest
 
 unittest // Env and direct launches execute the rendered sandbox-init stanza.
 {
-	import std.process : execute;
-
 	auto gitEnv = rendererTestGitEnv();
+	auto scratch = TestDir("sr");
 	ResolvedSandbox sandbox;
 	auto prefixLease = testLaunch();
 	scope (exit) prefixLease.release();
@@ -1630,13 +1674,18 @@ unittest // Env and direct launches execute the rendered sandbox-init stanza.
 
 	assert(direct == [cydoBinaryPath, "sandbox-init", "--open-file-limit",
 		inheritedOpenFileSoftLimit().to!string, "--"]);
+	auto directLease = prepareCommandLaunch(sandbox, "");
+	scope (exit) directLease.release();
 
 	sandbox.env["CYDO_TEST_MARK"] = "value";
-	auto env = buildCommandPrefix(prefixLease.launch.artifacts, sandbox, "");
-	assert(env == ["env", "CYDO_TEST_MARK=value"] ~ direct);
+	auto env = buildCommandPrefix(prefixLease.launch.artifacts, sandbox, scratch.path);
+	assert(env == ["env", "-C", scratch.path] ~ direct);
+	auto envLease = prepareCommandLaunch(sandbox, scratch.path);
+	scope (exit) envLease.release();
 
-	foreach (prefix; [direct, env])
-		assert(execute(prefix ~ ["/bin/sh", "-c", "exit 7"]).status == 7);
+	foreach (launch, mark; [directLease.launch: "unset", envLease.launch: "value"])
+		assert(executeLaunch(launch, ["/bin/sh", "-c",
+			`test "${CYDO_TEST_MARK-unset}" = "$1" && exit 7`, "probe", mark]).status == 7);
 }
 
 unittest // Scope wrapping preserves the sandbox command and survives launch cloning.
@@ -1742,16 +1791,20 @@ unittest // Replace an explicit global config only after rendering all sandbox e
 	sandbox.env = ["GIT_CONFIG_GLOBAL": custom, "CYDO_TEST_GIT_CONFIG": "value"];
 
 	auto prefixLease = testLaunch();
-	auto args = buildSandboxPrefix(prefixLease.launch.artifacts, sandbox, "", "");
+	auto core = childSpec(sandbox, "");
+	auto recipe = materializeLinuxRecipe(sandbox, prefixLease.launch.artifacts, "", tempDir());
+	auto args = renderSandbox(recipe, core);
 	assert(prefixLease.launch.artifacts.files.length == 1);
 	auto overlay = prefixLease.launch.artifacts.files[0];
 	assert(dirName(overlay) == runtimeDir(sandbox.runtimeBase));
 	assert(exists(overlay));
 	assert(args.canFind(["--ro-bind", overlay, overlay]));
 	assert(args.canFind(["--ro-bind", custom, custom]));
-	assert(args[0 .. $ - 4].canFind(["--setenv", "GIT_CONFIG_GLOBAL", custom]));
-	assert(args[0 .. $ - 4].canFind(["--setenv", "CYDO_TEST_GIT_CONFIG", "value"]));
-	assert(args[$ - 4 .. $] == ["--setenv", "GIT_CONFIG_GLOBAL", overlay, "--"]);
+	assert(childEnvironment(recipe, core) == [
+		EnvironmentEntry("CYDO_TEST_GIT_CONFIG", "value"),
+		EnvironmentEntry("GIT_CONFIG_GLOBAL", custom),
+		EnvironmentEntry("GIT_CONFIG_GLOBAL", overlay),
+	]);
 
 	prefixLease.release();
 	assert(!exists(overlay));
@@ -1762,9 +1815,12 @@ unittest // Replace an explicit global config only after rendering all sandbox e
 	unrestricted.isolate_processes = true;
 	auto unrestrictedLease = testLaunch();
 	scope (exit) unrestrictedLease.release();
-	auto unrestrictedArgs = buildSandboxPrefix(unrestrictedLease.launch.artifacts, unrestricted, "", "");
+	auto unrestrictedCore = childSpec(unrestricted, "");
+	auto unrestrictedRecipe = materializeLinuxRecipe(unrestricted,
+		unrestrictedLease.launch.artifacts, "", tempDir());
+	auto unrestrictedArgs = renderSandbox(unrestrictedRecipe, unrestrictedCore);
 	assert(unrestrictedArgs.canFind(["--dev-bind", "/", "/"]));
-	assert(!unrestrictedArgs.canFind(["--setenv", "GIT_CONFIG_GLOBAL"]));
+	assert(childEnvironment(unrestrictedRecipe, unrestrictedCore).length == 0);
 	assert(!unrestrictedArgs.canFind("--ro-bind"));
 	assert(unrestrictedLease.launch.artifacts.files.length == 0);
 }
@@ -1830,6 +1886,47 @@ unittest // Mount present default global configs at their original paths and ski
 	foreach (message; logger.messages)
 		assert(!message.canFind("skipping non-existent path") || !message.canFind(xdgConfig),
 			message);
+}
+
+unittest // Real bwrap starts the command in the explicit cwd and names it in PWD.
+{
+	import cydo.foundation.testing : externalTestsEnabled;
+
+	if (!externalTestsEnabled("real bwrap working directory"))
+		return;
+	findBwrap();
+	auto shell = resolveTestExecutable("bash");
+	auto readlink = resolveTestExecutable("readlink");
+	auto grep = resolveTestExecutable("grep");
+	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
+	auto root = realPath(scratch.path);
+	auto explicit = realPath(scratch.sub("explicit"));
+	auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
+		root, "working directory test");
+
+	foreach (isolate; [false, true])
+	{
+		ResolvedSandbox sandbox;
+		sandbox.isolate_filesystem = true;
+		sandbox.isolate_processes = true;
+		sandbox.isolate_environment = isolate;
+		sandbox.runtimeBase = RuntimeDirBase(root, "cydo");
+		sandbox.accountDir = buildPath(root, "etc");
+		mkdirRecurse(sandbox.accountDir);
+		// The explicit --chdir directory supplies PWD, not the configured value.
+		sandbox.env["PWD"] = "/configured/pwd";
+		sandbox.paths.set(explicit, PathMode.ro, origin);
+		foreach (executable; [cydoBinaryPath, shell, readlink, grep])
+			registerTestExecutable(sandbox, executable, origin);
+
+		auto lease = prepareCommandLaunch(sandbox, explicit);
+		scope (exit) lease.release();
+		auto result = executeLaunch(lease.launch, [shell, "-ec",
+			`"$1" /proc/$$/cwd; "$2" -z '^PWD=' /proc/$$/environ; :`, "probe", readlink, grep]);
+		assert(result.status == 0, result.output);
+		assert(result.output == explicit ~ "\nPWD=" ~ explicit ~ "\0", result.output);
+	}
 }
 
 unittest // Real Git resolves symlinked global configs and reads the overlay through a symlinked runtime base.
@@ -1907,15 +2004,16 @@ unittest // Real Git resolves symlinked global configs and reads the overlay thr
 		registerTestExecutable(sandbox, shell, origin);
 		registerTestExecutable(sandbox, git, origin);
 
-		auto prefixLease = testLaunch();
-		scope (exit) prefixLease.release();
-		auto args = buildCommandPrefix(prefixLease.launch.artifacts, sandbox, "/tmp");
-		assert(prefixLease.launch.artifacts.files.length == 1);
-		auto overlay = prefixLease.launch.artifacts.files[0];
+		auto lease = prepareCommandLaunch(sandbox, "/tmp");
+		scope (exit) lease.release();
+		auto args = commandPrefixForTest(lease.launch);
+		assert(lease.launch.artifacts.files.length == 1);
+		auto overlay = lease.launch.artifacts.files[0];
 		assert(dirName(overlay) == buildPath(realPath(physicalRuntime), "cydo"), overlay);
 		assert(args.canFind(["--ro-bind", overlay, overlay]));
-		assert(args.canFind(["--setenv", "GIT_CONFIG_GLOBAL", overlay]));
-		auto result = execute(args ~ [shell, "-exc", `
+		assert(childEnvironmentForTest(lease.launch).canFind(
+			EnvironmentEntry("GIT_CONFIG_GLOBAL", overlay)));
+		auto result = executeLaunch(lease.launch, [shell, "-exc", `
 			git=$1
 			[[ $GIT_CONFIG_GLOBAL == "$4" ]]
 			author=$("$git" var GIT_AUTHOR_IDENT)
@@ -2002,10 +2100,9 @@ unittest // Real bwrap keeps Git config and hooks read-only while Git writes suc
 	registerTestExecutable(sandbox, git, origin);
 
 
-	auto prefixLease = testLaunch();
-	scope (exit) prefixLease.release();
-	auto args = buildCommandPrefix(prefixLease.launch.artifacts, sandbox, worktree);
-	auto result = execute(args ~ [shell, "-exc", `
+	auto lease = prepareCommandLaunch(sandbox, worktree);
+	scope (exit) lease.release();
+	auto result = executeLaunch(lease.launch, [shell, "-exc", `
 		git=$1
 		"$git" config core.bare true && exit 1
 		[[ $("$git" config --local --get core.bare) == false ]]
@@ -2066,11 +2163,10 @@ unittest // An empty_dir can contain child binds while its own filesystem is rea
 	registerTestExecutable(sandbox, shell, origin);
 	foreach (tool; tools)
 		registerTestExecutable(sandbox, tool, origin);
-	auto prefixLease = testLaunch();
-	scope (exit) prefixLease.release();
-	auto args = buildCommandPrefix(prefixLease.launch.artifacts, sandbox, "");
+	auto lease = prepareCommandLaunch(sandbox, "");
+	scope (exit) lease.release();
 
-	auto result = execute(args ~ [shell, "-ec",
+	auto result = executeLaunch(lease.launch, [shell, "-ec",
 		`test "$("$2" -A "$1" | "$3")" = "$(printf 'child\nlinked')" &&
 		test "$("$4" "$1/linked")" = child &&
 		test "$("$5" "$1/linked")" = "child contents" &&
@@ -2232,7 +2328,9 @@ net.createConnection(mcp).on("connect", function () {
         .on("error", error => assert.equal(error.code, "ENOENT"));
 });
 `;
-		auto result = execute(args ~ [node, "-e",
+		auto launchLease = prepareCommandLaunch(sandbox, "");
+		scope (exit) launchLease.release();
+		auto result = executeLaunch(launchLease.launch, [node, "-e",
 			probe, agentMcp, agentControl, masked ? "true" : "false", sharedTmp ? runtime : ""]);
 		assert(result.status == 0, profile[0] ~ ": " ~ result.output);
 	}
@@ -2441,12 +2539,11 @@ unittest // Real Git respects writable targets, unreadable sources and masks.
 		registerTestExecutable(sandbox, cydoBinaryPath, origin);
 		registerTestExecutable(sandbox, git, origin);
 
-		auto prefixLease = testLaunch();
-		scope (exit) prefixLease.release();
-		auto args = buildCommandPrefix(prefixLease.launch.artifacts, sandbox, "/tmp");
+		auto lease = prepareCommandLaunch(sandbox, "/tmp");
+		scope (exit) lease.release();
 		if (scenario == "writable")
-			assert(args.canFind(["--bind", target, target]));
-		auto result = execute(args ~ [git, "var", "GIT_AUTHOR_IDENT"]);
+			assert(commandPrefixForTest(lease.launch).canFind(["--bind", target, target]));
+		auto result = executeLaunch(lease.launch, [git, "var", "GIT_AUTHOR_IDENT"]);
 		assert(result.status == 0 && result.output.startsWith(author ~ " "),
 			scenario ~ ": " ~ result.output);
 	}

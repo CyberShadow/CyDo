@@ -81,7 +81,7 @@ layer runtime-services
   storage: cydo.runtime.storage*
 
 layer process
-  process: cydo.agent.process cydo.agent.process_launch_lease_test cydo.agent.terminal
+  process: cydo.agent.process cydo.agent.process_launch_lease_test cydo.agent.process_environment_test cydo.agent.terminal
 
 layer launch
   launch: cydo.runtime.launch*

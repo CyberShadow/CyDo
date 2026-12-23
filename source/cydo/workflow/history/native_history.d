@@ -5,7 +5,8 @@ module cydo.workflow.history.native_history;
 
 import std.traits : FieldNameTuple;
 import cydo.foundation.json : isOwnedJson;
-version (unittest) import cydo.runtime.launch.sandbox_renderer : commandPrefixForTest, wrapperForTest;
+version (unittest) import cydo.runtime.launch.sandbox_renderer : childEnvironmentForTest, commandPrefixForTest,
+	wrapperForTest;
 import cydo.foundation.platform.process : EnvironmentEntry;
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
@@ -766,15 +767,15 @@ unittest
 		if (isolated)
 			expected ~= "-i";
 		expected ~= ["-C", workDir];
-		if (isolated)
-			expected ~= "HOME=" ~ isolatedBaselineHome;
-		// The caller already compares this environment to the complete golden;
-		// preserve its runtime iteration order in the emitted argv.
-		foreach (key, value; launch.sandbox.env)
-			expected ~= key ~ "=" ~ value;
-		foreach (entry; launch.coreForTest.driverEnv)
-			expected ~= entry.name ~ "=" ~ entry.value;
 		assert(wrapperForTest(launch) == expected);
+		EnvironmentEntry[] expectedEnvironment;
+		if (isolated)
+			expectedEnvironment ~= EnvironmentEntry("HOME", isolatedBaselineHome);
+		// The caller already compares this environment to the complete golden.
+		foreach (key; launch.sandbox.env.keys.dup.sort())
+			expectedEnvironment ~= EnvironmentEntry(key, launch.sandbox.env[key]);
+		expectedEnvironment ~= launch.coreForTest.driverEnv;
+		assert(childEnvironmentForTest(launch) == expectedEnvironment);
 		version (linux)
 			{
 			import cydo.foundation.process : inheritedOpenFileSoftLimit;
@@ -905,6 +906,8 @@ unittest
 		assertFullPrefix(isolatedLaunch, isolatedWorkDir, true,
 			isolatedHome);
 		assert(!commandPrefixForTest(isolatedLaunch).canFind(backendProfileSentinel));
+		foreach (entry; childEnvironmentForTest(isolatedLaunch))
+			assert(entry.value != backendProfileSentinel, entry.name);
 		environment.remove(golden.profileEnvName);
 	}
 }

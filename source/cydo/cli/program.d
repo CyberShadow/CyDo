@@ -598,12 +598,13 @@ static:
 			Option!(ulong, "Set the address space limit in bytes.", "N") addressSpaceLimit = 0,
 			Option!(ulong, "Set the CPU time limit in seconds.", "N") cpuTimeLimit = 0,
 			Option!(ulong, "Set the file size limit in bytes.", "N") fileSizeLimit = 0,
+			Option!(int, "Set the NUL-terminated NAME=VALUE environment records read from this descriptor, then close it.", "FD") envFd = -1,
 			immutable(string)[] command = null)
 		{
 			import cydo.runtime.launch.sandbox_init : SandboxInitOptions, runSandboxInit;
 
 			runSandboxInit(SandboxInitOptions(execStatusFd, requireNonInitParent, keepFd,
-				openFileLimit, addressSpaceLimit, cpuTimeLimit, fileSizeLimit), command);
+				openFileLimit, addressSpaceLimit, cpuTimeLimit, fileSizeLimit, envFd), command);
 		}
 
 		@("Hold a memory scope populated until stdin closes (internal).")

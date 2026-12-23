@@ -544,12 +544,35 @@ version (linux)
 		return fds;
 	}
 
+	private extern (C) int memfd_create(const(char)*, uint) nothrow @nogc;
+
+	/// An anonymous file holding `contents`, rewound for the child to read.
+	int createMemoryFile(const(void)[] contents, string message)
+	{
+		import core.stdc.stdio : SEEK_SET;
+		import core.sys.posix.unistd : close, lseek, write;
+		import std.exception : errnoEnforce;
+
+		enum MFD_CLOEXEC = 1u;
+		auto fd = memfd_create("cydo", MFD_CLOEXEC);
+		errnoEnforce(fd >= 0, message);
+		scope (failure) close(fd);
+		while (contents.length)
+		{
+			auto written = write(fd, contents.ptr, contents.length);
+			errnoEnforce(written > 0, message);
+			contents = contents[written .. $];
+		}
+		errnoEnforce(lseek(fd, 0, SEEK_SET) == 0, message);
+		return fd;
+	}
+
 	void inheritReportPipes(scope const(int)[] fds)
 	{
 		import core.sys.posix.fcntl : F_SETFD, fcntl;
 		import std.exception : errnoEnforce;
 
-		// Only the event-loop thread uses inheritFDs, and these writers close
+		// Only the event-loop thread uses inheritFDs, and these descriptors close
 		// when the constructor returns. Other launches close extra fds at exec.
 		foreach (fd; fds)
 			errnoEnforce(fcntl(fd, F_SETFD, 0) == 0, "Inherit launch pipe writer");

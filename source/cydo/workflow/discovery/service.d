@@ -1440,6 +1440,7 @@ unittest
 	import std.file : readText, setAttributes, write;
 	import std.string : split;
 
+	import cydo.foundation.platform.process : resolveSpawnExecutable;
 	import cydo.foundation.testing : ScopedEnv;
 
 	auto scratch = TestDir("discovery-session");
@@ -1447,12 +1448,18 @@ unittest
 	auto wrapper = buildPath(scratch.path, "env");
 	// Observe the first process in the rendered command, before any sandbox
 	// setup. Return an empty discover result so the service completes normally.
+	// The wrapper replaces PATH, so name its tools absolutely.
+	auto sed = resolveSpawnExecutable("sed");
+	auto tr = resolveSpawnExecutable("tr");
 	write(wrapper, "#!/bin/sh\n" ~ q"SH
 [ "$1" = -C ] && [ "$2" = / ] &&
-	[ "$4" = "${11}" ] && [ "$5" = sandbox-init ] && [ "$6" = --exec-status-fd ] &&
-	[ "$8" = --open-file-limit ] && [ "${10}" = -- ] && [ "${12}" = discover ] || exit 1
+	[ "$3" = "${12}" ] && [ "$4" = sandbox-init ] && [ "$5" = --exec-status-fd ] &&
+	[ "$7" = --env-fd ] && [ "$9" = --open-file-limit ] && [ "${11}" = -- ] &&
+	[ "${13}" = discover ] || exit 1
 IFS=' ' read -r pid comm state ppid pgid sid rest < /proc/self/stat || exit 1
-printf '%s %s\n' "$pid" "$sid" > "${3#*=}" || exit 1
+SH" ~ "observation=$(" ~ sed ~ ` -z -n 's/^CYDO_DISCOVERY_OBSERVATION=//p' "/proc/self/fd/$8" | `
+		~ tr ~ ` -d '\0')` ~ "\n" ~ q"SH
+printf '%s %s\n' "$pid" "$sid" > "$observation" || exit 1
 printf '[]\n'
 SH");
 	setAttributes(wrapper, octal!700);

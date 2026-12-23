@@ -2,7 +2,8 @@ module cydo.workflow.sessions.task_runner;
 
 import std.traits : FieldNameTuple;
 version (unittest) import cydo.foundation.platform.process : ProcessSpec;
-version (unittest) import cydo.runtime.launch.sandbox_renderer : commandPrefixForTest;
+version (unittest) import cydo.runtime.launch.sandbox_renderer : childEnvironmentForTest,
+	commandPrefixForTest;
 version (unittest) import cydo.runtime.launch.types : LaunchIsolation, LinuxLaunchRecipe, testLaunch, testLaunchVariant;
 import cydo.workflow.workspace.project_repos : ProjectRepoResolution, probeProjectRepo;
 
@@ -9300,6 +9301,8 @@ unittest
 				"--bind", physicalTaskDir, physicalTaskDir]));
 			assert(!commandPrefixForTest(launch.processLaunch).canFind(logicalTaskRoot));
 			assert(!commandPrefixForTest(launch.processLaunch).canFind(logicalTaskDir));
+			foreach (entry; childEnvironmentForTest(launch.processLaunch))
+				assert(entry.value != logicalTaskRoot && entry.value != logicalTaskDir, entry.name);
 		});
 }
 
@@ -9399,6 +9402,8 @@ version (unittest) private void assertDefaultTaskDirectoryLaunch(bool migrated)
 				assert(cmd.canFind(["--symlink", physicalTasksRoot, tasksRoot]));
 				assert(paths.exact(fixture.workspaceRoot).get.effectiveMode == PathMode.ro);
 				assert(!cmd.canFind(legacyTasksRoot));
+				foreach (entry; childEnvironmentForTest(launch.processLaunch))
+					assert(entry.value != legacyTasksRoot, entry.name);
 			}
 		});
 }

@@ -222,6 +222,7 @@ unittest
 		["sandbox-init"],
 		["sandbox-init", "--open-file-limit=garbage", "--", "true"],
 		["sandbox-init", "--exec-status-fd=-2", "--", "true"],
+		["sandbox-init", "--env-fd=-2", "--", "true"],
 		["sandbox-init", "--keep-fd=3", "--exec-status-fd=4", "--", "true"],
 		["scope-holder", "extra"],
 		["convert-image", "extra"],

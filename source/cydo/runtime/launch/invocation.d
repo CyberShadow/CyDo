@@ -3,14 +3,15 @@ module cydo.runtime.launch.invocation;
 import cydo.foundation.json : isOwnedJson;
 import std.traits : FieldNameTuple;
 import cydo.foundation.platform.process : ProcessSpec, ProcessStream, EnvironmentEntry;
-import cydo.runtime.launch.sandbox_renderer : ProcessResourceLimits, renderWrapper,
-	resolvedProcessSpec;
+import cydo.runtime.launch.sandbox_renderer : ProcessResourceLimits, childEnvironment,
+	renderWrapper, resolvedProcessSpec, transferredEnvironment;
 import cydo.runtime.launch.types : LaunchIsolation, LaunchLease, LinuxLaunchRecipe, ProcessLaunch;
 import std.process : Config;
 import std.typecons : Nullable;
-version (linux) import cydo.foundation.platform.process : closeProcessFd, createReportPipe,
-	isExecutableFile, resolveSpawnExecutable;
+version (linux) import cydo.foundation.platform.process : closeProcessFd, createMemoryFile,
+	createReportPipe, isExecutableFile, resolveSpawnExecutable;
 version (linux) import cydo.runtime.launch.sandbox_renderer : SandboxInitArgs, sandboxInitArgs;
+version (linux) import cydo.runtime.launch.sandbox_init : encodeEnvironment;
 
 struct TaskSpawnOptions
 {
@@ -220,12 +221,17 @@ string invocationIdentity(ref SpawnInvocation launch)
 		return "direct\n" ~ configuration(spec.argv, nativeProcessEnvironment(spec), spec.cwd)
 			~ "\n" ~ toJson(spec.replaceEnvironment);
 	}
+	string[][] childEnv;
+	if (!launch.recipe.isNull)
+		foreach (entry; childEnvironment(launch.recipe.get, launch.core))
+			childEnv ~= [entry.name, entry.value];
 	return "wrapped\n" ~ configuration(launch.wrapperArgs() ~ launch.core.argv,
 		launch.launcherEnv, launch.launcherCwd)
 		~ "\n" ~ toJson(launch.bwrapIndex)
 		~ "\n" ~ toJson(launch.memoryScopeSlice)
 		~ "\n" ~ toJson(launch.requireNonInitParent)
-		~ "\n" ~ toJson(launch.resourceLimits);
+		~ "\n" ~ toJson(launch.resourceLimits)
+		~ "\n" ~ toJson(childEnv);
 }
 
 package(cydo) struct LoweredInvocation
@@ -293,6 +299,13 @@ package(cydo) LoweredInvocation lowerInvocation(SpawnInvocation launch, ProcessS
 		auto execFds = createReportPipe("Create exec status pipe");
 		result.execStatusFd = execFds[0];
 		result.childFds = [execFds[1]];
+		Nullable!int envFd;
+		if (!launch.recipe.isNull)
+		{
+			envFd = createMemoryFile(encodeEnvironment(transferredEnvironment(launch.recipe.get, core)),
+				"Create child environment file");
+			result.childFds ~= envFd.get;
+		}
 		if (!launch.bwrapIndex.isNull)
 		{
 			advanceSetupPhase(phase, SetupPhase.bwrapInfoPipe);
@@ -303,7 +316,8 @@ package(cydo) LoweredInvocation lowerInvocation(SpawnInvocation launch, ProcessS
 			wrapper = wrapper[0 .. index] ~ ["--info-fd", infoFds[1].to!string] ~ wrapper[index .. $];
 		}
 		auto command = wrapper
-			~ sandboxInitArgs(SandboxInitArgs(Nullable!int(execFds[1]), launch.requireNonInitParent))
+			~ sandboxInitArgs(SandboxInitArgs(Nullable!int(execFds[1]), launch.requireNonInitParent,
+				envFd: envFd))
 			~ core.argv;
 		if (!wrapper.length)
 			command[0] = resolveSpawnExecutable(command[0]);

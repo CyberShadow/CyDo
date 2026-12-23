@@ -9121,27 +9121,21 @@ private void checkClaudeRewindRecipe(int exitStatus, bool failSpawn, bool killed
 	auto executable = buildPath(scratch.path, "claude");
 	auto borrowed = buildPath(scratch.path, "caller-owned");
 	write(borrowed, "");
-	// Exercise recipe rendering without requiring a namespace. Verify the
-	// rewind overlay exists before dispatching the real rewind shell command.
+	// Exercise recipe rendering without requiring a namespace. The inner
+	// sandbox-init sets the environment, and the rewind command verifies the
+	// overlay it names before doing anything else.
 	write(wrapper, "#!/bin/sh\n" ~ q"SH
-while [ "$#" -gt 0 ]; do
-	if [ "$1" = --setenv ] && [ "$2" = GIT_CONFIG_GLOBAL ]; then
-		[ -f "$3" ] || exit 99
-		overlay=$3
-	fi
-	[ "$1" = -- ] && break
-	shift
-done
-[ -n "$overlay" ] || exit 98
-shift
-while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+while [ "$1" != -- ]; do shift; done
 shift
 printf 'wrapper stdout\n'
 printf 'wrapper stderr' >&2
 printf ' wrapper stdout\n'
 exec "$@"
 SH");
-	write(executable, "#!/bin/sh\n" ~ (killed
+	write(executable, "#!/bin/sh\n" ~ q"SH
+case $GIT_CONFIG_GLOBAL in */cydo-gitconfig-*) ;; *) exit 98 ;; esac
+[ -f "$GIT_CONFIG_GLOBAL" ] || exit 99
+SH" ~ (killed
 		? "printf 'No file checkpoint found' >&2\nkill -KILL $$\n"
 		: "printf 'stdout\\n'\nprintf 'stderr' >&2\nexit " ~ exitStatus.to!string ~ "\n"));
 	setAttributes(wrapper, octal!700);

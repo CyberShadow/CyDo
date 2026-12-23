@@ -15,10 +15,15 @@ import core.sys.posix.sys.resource : RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT
 	getrlimit, rlimit, setrlimit;
 import core.sys.posix.sys.wait : WEXITSTATUS, WIFEXITED, WIFSIGNALED, WNOHANG,
 	WTERMSIG, waitpid;
-import core.sys.posix.unistd : _CS_PATH, _exit, close, confstr, execv, fork, getpid, getppid, write;
+import core.sys.posix.unistd : _CS_PATH, _exit, close, confstr, execv, fork, getpid,
+	getppid, read, write;
+import std.algorithm : countUntil;
 import std.exception : enforce;
 import std.getopt : GetOptException;
-import std.string : toStringz;
+import std.process : environment;
+import std.string : representation, toStringz;
+
+import cydo.foundation.platform.process : EnvironmentEntry;
 
 struct SandboxInitOptions
 {
@@ -26,6 +31,56 @@ struct SandboxInitOptions
 	bool requireNonInitParent;
 	int[] keepFds;
 	ulong openFileLimit, addressSpaceLimit, cpuTimeLimit, fileSizeLimit;
+	int envFd = -1;
+}
+
+/// The NUL-terminated `NAME=VALUE` records read through `--env-fd`.
+package(cydo) string encodeEnvironment(const EnvironmentEntry[] entries)
+{
+	string records;
+	foreach (entry; entries)
+	{
+		// Values are secrets: name only the variable.
+		enforce(entry.name.length && entry.name.representation.countUntil('=') < 0
+			&& entry.name.representation.countUntil(0) < 0
+			&& entry.value.representation.countUntil(0) < 0,
+			"Invalid environment variable: " ~ entry.name);
+		records ~= entry.name ~ "=" ~ entry.value ~ "\0";
+	}
+	return records;
+}
+
+private void applyEnvironment(int fd)
+{
+	const(char)[] records;
+	char[4096] buffer;
+	while (true)
+	{
+		auto count = read(fd, buffer.ptr, buffer.length);
+		if (count == 0)
+			break;
+		if (count < 0)
+		{
+			if (errno == EINTR)
+				continue;
+			fail("sandbox-init: env-fd", 1);
+		}
+		records ~= buffer[0 .. count];
+	}
+	// The command and its descendants must not inherit the descriptor.
+	if (close(fd) != 0)
+		fail("sandbox-init: env-fd", 1);
+
+	while (records.length)
+	{
+		auto end = records.representation.countUntil(0);
+		enforce(end >= 0, "sandbox-init: unterminated environment record");
+		auto record = records[0 .. end];
+		auto separator = record.representation.countUntil('=');
+		enforce(separator > 0, "sandbox-init: malformed environment record");
+		environment[record[0 .. separator]] = record[separator + 1 .. $];
+		records = records[end + 1 .. $];
+	}
 }
 
 private extern (C) long syscall(long, ...) nothrow @nogc;
@@ -46,6 +101,7 @@ void runSandboxInit(SandboxInitOptions options, immutable(string)[] command)
 		"Usage: --keep-fd and --exec-status-fd cannot be combined");
 	enforce!GetOptException(command.length > 0, "Usage: cydo sandbox-init -- <command> [args…]");
 	enforce!GetOptException(execStatusFd >= -1, "Invalid exec status fd");
+	enforce!GetOptException(options.envFd >= -1, "Invalid environment fd");
 	applyLimit(RLIMIT_AS, options.addressSpaceLimit, "sandbox-init: address-space-limit");
 	applyLimit(RLIMIT_CPU, options.cpuTimeLimit, "sandbox-init: cpu-time-limit");
 	applyLimit(RLIMIT_FSIZE, options.fileSizeLimit, "sandbox-init: file-size-limit");
@@ -72,6 +128,8 @@ void runSandboxInit(SandboxInitOptions options, immutable(string)[] command)
 
 	if (execStatusFd >= 0 && fcntl(execStatusFd, F_SETFD, FD_CLOEXEC) < 0)
 		fail("sandbox-init: exec-status-fd", 1);
+	if (options.envFd >= 0)
+		applyEnvironment(options.envFd);
 	auto argv = new const(char)*[command.length + 1];
 	foreach (i, arg; command)
 		argv[i] = arg.toStringz;

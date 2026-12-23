@@ -147,6 +147,8 @@ workspaces:
     root: /home/alice/ws
     sandbox:
       allow_privileged_task_overrides: true
+      env:
+        CYDO_VM_SECRET: cydo-vm-env-sentinel
       limits:
         memory: {high: infinity}
 total_agent_limits:
@@ -198,6 +200,10 @@ with subtest("session and one-shot scopes"):
     assert not journal_has(holder_pattern, service_unit, after), one_shot_scope
     populated = populated_scopes(slice_group)
     assert populated == [scope], populated
+    # The agent has the variable; neither the units' descriptions nor the traced
+    # command lines do.
+    machine.succeed(f"grep -zqx CYDO_VM_SECRET=cydo-vm-env-sentinel /proc/{pid}/environ", timeout=HANG_TIMEOUT)
+    assert not journal_has("cydo-vm-env-sentinel")
 
 
 with subtest("OOM containment and live reload"):
