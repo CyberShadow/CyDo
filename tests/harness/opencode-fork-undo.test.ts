@@ -783,19 +783,24 @@ const privateUndoWrapper = "/tmp/cydo-test-workspace/opencode-private-undo";
 const privateUndoRelay = `
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { createInterface } from "node:readline";
 const [cli, holdStage, stageHeld, ...args] = process.argv.slice(2);
 const worker = spawn(cli, args, { stdio: ["inherit", "pipe", "inherit"] });
 process.on("SIGTERM", () => worker.kill("SIGTERM"));
 worker.on("exit", (code) => process.exit(code ?? 1));
+function publishMarker(path, value) {
+  const temporary = path + ".tmp";
+  writeFileSync(temporary, value);
+  renameSync(temporary, path);
+}
 const [ready] = await once(createInterface({ input: worker.stdout }), "line");
 const { url } = JSON.parse(ready);
 const server = createServer((incoming, downstream) => {
   if (incoming.method === "POST" && incoming.url.endsWith("/revert/stage") && existsSync(holdStage)) {
     incoming.resume();
-    incoming.on("end", () => writeFileSync(stageHeld, String(worker.pid)));
+    incoming.on("end", () => publishMarker(stageHeld, String(worker.pid)));
     return;
   }
   const proxy = request(new URL(incoming.url, url), {
@@ -920,13 +925,13 @@ agents:
           "Undo failed: OpenCode HTTP client closed",
         ]);
         client.undoTask(tid, anchor, false, true, false, preview.scope);
-        const worker = await client.waitFor(
+        const pid = await client.waitFor(
           "native stage held by the relay",
           () =>
-            existsSync(stageHeld)
-              ? Number(readFileSync(stageHeld, "utf8"))
-              : undefined,
+            existsSync(stageHeld) ? readFileSync(stageHeld, "utf8") : undefined,
         );
+        assert.match(pid, /^[1-9]\d*$/, "relay must publish the worker pid");
+        const worker = Number(pid);
         try {
           assert.deepEqual(nativeMessageRows(client, tid), original);
         } finally {
