@@ -798,7 +798,7 @@ harnessTest(
 
       await client.waitFor(
         "parent receives the final result",
-        () => deliveries().length,
+        () => deliveries().length > 0,
       );
       await client.waitForTurnIdle(parent);
       assert.equal(deliveries().length, 1);
