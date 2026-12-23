@@ -401,10 +401,15 @@ with subtest("kernel OOM of Claude resumes the task"):
     assert client("kill-and-resume", tid, f"run command touch {marker}; "
                   f"while test ! -e {gate}; do sleep 0.1; done; head -c 2G /dev/zero | tail")["submitted"]
     retry(lambda _: path_exists(marker), timeout_seconds=HANG_TIMEOUT)
-    bash_pid, = [
-        member for member, process in scope_members(group, process_snapshot()).items()
+    # The wait loop forks for each sleep. Until it execs, that child has the
+    # shell's exe and argv, so select the shell by parentage.
+    shells = {
+        member: process for member, process in scope_members(group, process_snapshot()).items()
         if process["exe"] == "bash" and any(marker in arg for arg in process["argv"])
-    ]
+    }
+    roots = [member for member, process in shells.items() if process["ppid"] not in shells]
+    assert len(roots) == 1, shells
+    bash_pid = roots[0]
     machine.succeed(f"echo -500 > /proc/{bash_pid}/oom_score_adj", timeout=HANG_TIMEOUT)
     machine.succeed(alice(f"echo 1000 > /proc/{pid}/oom_score_adj; touch {gate}"), timeout=HANG_TIMEOUT)
     wait_agent_gone(scope, members)
