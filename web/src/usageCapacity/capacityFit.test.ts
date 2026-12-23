@@ -1062,20 +1062,6 @@ describe("evidence", () => {
     expect(fitCapacity(withDays(row.days)).bands()).toEqual(fit.bands());
   });
 
-  it("is provisional below 10 days with evidence, not calendar days", () => {
-    // Every other day: 9 days with evidence span 17 calendar days.
-    const spaced = syntheticRow({ seed: 11, days: 20 }).days.filter(
-      (_, i) => i % 2 === 0,
-    );
-
-    expect(complete(withDays(spaced.slice(0, 9))).segments).toMatchObject([
-      { provisional: true },
-    ]);
-    expect(complete(withDays(spaced)).segments).toMatchObject([
-      { provisional: false },
-    ]);
-  });
-
   const roundingOnly = (result: CapacityResult) => {
     for (const day of result.days) {
       const spread = Math.exp(Z80 * Math.sqrt(1 / 6 / day.rise ** 2));

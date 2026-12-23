@@ -9,9 +9,22 @@ import type {
 } from "./usageCapacity/types";
 
 type Call =
-  | { op: "line"; from: number[]; to: number[]; dash: number[] }
+  | {
+      op: "line";
+      from: number[];
+      to: number[];
+      dash: number[];
+      alpha: number;
+    }
   | { op: "rect"; rect: number[]; fill: unknown }
-  | { op: "text"; text: string; at: number[]; maxWidth: number };
+  | {
+      op: "text";
+      text: string;
+      at: number[];
+      maxWidth: number;
+      fill: unknown;
+      alpha: number;
+    };
 
 /** A canvas that records lines, filled rectangles and texts. */
 function recorder() {
@@ -22,6 +35,7 @@ function recorder() {
   const gradient = { stops: 0, addColorStop: () => void gradient.stops++ };
   const ctx = {
     fillStyle: "" as unknown,
+    globalAlpha: 1,
     save() {},
     restore() {},
     clip() {},
@@ -30,11 +44,19 @@ function recorder() {
     setLineDash: (pattern: number[]) => (dash = pattern),
     moveTo: (x: number, y: number) => (from = [x, y]),
     lineTo: (x: number, y: number) => (to = [x, y]),
-    stroke: () => calls.push({ op: "line", from, to, dash }),
+    stroke: () =>
+      calls.push({ op: "line", from, to, dash, alpha: ctx.globalAlpha }),
     fillRect: (...rect: number[]) =>
       calls.push({ op: "rect", rect, fill: ctx.fillStyle }),
     fillText: (text: string, x: number, y: number, maxWidth: number) =>
-      calls.push({ op: "text", text, at: [x, y], maxWidth }),
+      calls.push({
+        op: "text",
+        text,
+        at: [x, y],
+        maxWidth,
+        fill: ctx.fillStyle,
+        alpha: ctx.globalAlpha,
+      }),
     measureText: (text: string) => ({ width: 6 * text.length }),
     createLinearGradient: () => gradient,
   };
@@ -61,13 +83,11 @@ function segment(
   first: number,
   last: number,
   value: number,
-  provisional: boolean,
   range: [number, number] | null,
 ): CapacitySegment {
   return {
     start: FIRST + first * DAY,
     end: FIRST + last * DAY,
-    provisional,
     averageMix: { value, range },
     raw: null,
     costs: [],
@@ -107,7 +127,7 @@ const days = [day(0), day(1), day(2, { suspect: true }), day(3), day(4)];
 const view = (range: [number, number] | null): CapacityView => ({
   outcome: "fit",
   days: days as CapacityDay[],
-  segments: [segment(0, 3, 10, false, range), segment(3, 5, 30, true, range)],
+  segments: [segment(0, 3, 10, range), segment(3, 5, 30, range)],
   changes: [
     {
       at: FIRST + 3 * DAY,
@@ -143,26 +163,79 @@ it("draws a gradient per day and a cross instead for a suspect day", () => {
   ]);
 });
 
-it("draws the level solid when settled and dashed when provisional", () => {
+it("draws the level solid", () => {
   const level = (value: number) =>
     lines(draw(view(null)).calls).filter(
       (c) => c.from[1] === 200 - value && c.to[1] === 200 - value,
     );
   expect(level(10).map((c) => c.dash)).toEqual([[]]);
-  expect(level(30).map((c) => c.dash)).toEqual([[6, 4]]);
+  expect(level(30).map((c) => c.dash)).toEqual([[]]);
 });
 
 it("marks a change with a dashed line and its label", () => {
   const { calls } = draw(view(null));
   expect(calls.filter((c) => c.op === "text")).toEqual([
-    { op: "text", text: "Allowance ×3", at: [305, 3], maxWidth: 72 },
+    {
+      op: "text",
+      text: "Allowance ×3",
+      at: [305, 3],
+      maxWidth: 72,
+      fill: "#eeeeee",
+      alpha: 1,
+    },
   ]);
   expect(lines(calls)).toContainEqual({
     op: "line",
     from: [300, 0],
     to: [300, 200],
     dash: [4, 4],
+    alpha: 1,
   });
+});
+
+it("marks a possible change with a lighter line and its label, in order of time", () => {
+  const capacity = view(null);
+  if (capacity.outcome !== "fit") throw new Error("Expected a level");
+  capacity.possible = {
+    at: FIRST + 1 * DAY,
+    variable: { type: "allowance" },
+    factor: 1.3,
+    confidence: 0.975,
+  };
+  const { calls } = draw(capacity);
+
+  const dashed = lines(calls).filter((c) => c.dash.join() === "4,4");
+  expect(dashed.map((c) => [c.from[0], c.alpha])).toEqual([
+    [100, 0.5],
+    [300, 1],
+  ]);
+  const texts = calls.filter((c) => c.op === "text");
+  expect(texts.map((c) => [c.text, c.fill])).toEqual([
+    ["Possible change: allowance ×1.3, 97%", "#888888"],
+    ["Allowance ×3", "#eeeeee"],
+  ]);
+  // The faint line leaves the labels at full strength.
+  expect(texts.map((c) => c.alpha)).toEqual([1, 1]);
+});
+
+it("does not split the level at a possible change", () => {
+  const capacity = view(null);
+  if (capacity.outcome !== "fit") throw new Error("Expected a level");
+  const level = (of: CapacityView) =>
+    lines(draw(of).calls).filter((c) => c.from[1] === c.to[1]);
+  const without = level(capacity);
+
+  expect(
+    level({
+      ...capacity,
+      possible: {
+        at: FIRST + 1 * DAY,
+        variable: { type: "allowance" },
+        factor: 1.3,
+        confidence: 0.975,
+      },
+    }),
+  ).toEqual(without);
 });
 
 it("draws the band of the level only once it has a range", () => {

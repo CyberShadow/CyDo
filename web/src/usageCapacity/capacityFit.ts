@@ -44,8 +44,6 @@ import type {
 /** Below this many fitted days or points of rise there is no level. */
 const MIN_FIT_DAYS = 4;
 const MIN_RISE = 10;
-/** A segment with fewer fitted days is provisional. */
-const SETTLED_DAYS = 10;
 /** Fewer days with comparable neighbours cannot calibrate the day ranges. */
 const MIN_COMPARABLE = 10;
 /** Kind ratios are only borrowed from a row with this many fitted days. */
@@ -376,7 +374,6 @@ export function fitCapacity(response: UsageCapacityResponse): CapacityFit {
   const segments: CapacitySegment[] = cuts.map((cut, s) => ({
     start: starts[s]!,
     end: starts[s + 1] ?? fitDays.at(-1)!.end,
-    provisional: (cuts[s + 1] ?? row.days.length) - cut < SETTLED_DAYS,
     averageMix: { value: level(thetaAt(fit, cut)), range: null },
     raw: raw[s] === null ? null : { value: raw[s]!, range: null },
     costs: costs(s, null),

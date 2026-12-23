@@ -132,14 +132,6 @@
   background: var(--text);
 }
 
-.usage-chart-legend .usage-capacity-provisional {
-  background: repeating-linear-gradient(
-    to right,
-    var(--text) 0 6px,
-    transparent 6px 10px
-  );
-}
-
 .usage-chart-legend .usage-capacity-band {
   height: 10px;
   background: color-mix(in srgb, var(--text) 22%, transparent);
@@ -164,6 +156,10 @@
     var(--text-dim) 0 4px,
     transparent 4px 8px
   );
+}
+
+.usage-chart-legend .usage-capacity-possible {
+  opacity: 0.5;
 }
 
 .usage-chart-legend .usage-capacity-suspect {

@@ -11,6 +11,7 @@ import { useUsageCapacity } from "../useUsageCapacity";
 import { drawCapacityMarks } from "../usageCapacityMarks";
 import {
   changeLabel,
+  formatConfidence,
   formatFactor,
   formatRange,
   kindNames,
@@ -18,6 +19,7 @@ import {
   modelName,
   periodOf,
   numberFormat,
+  possibleChangeLabel,
   scaleTop,
   unusableReasons,
   type CapacityUnit,
@@ -71,10 +73,12 @@ function formatLevel({ value, range }: Level) {
 }
 
 function formatChange(change: CapacityChange) {
-  const label = changeLabel(change);
-  if (!change.range) return label;
-  const [low, high] = change.range;
-  return `${label} (80% range ${formatFactor(low)} to ${formatFactor(high)})`;
+  let label = changeLabel(change);
+  if (change.range) {
+    const [low, high] = change.range;
+    label += ` (80% range ${formatFactor(low)} to ${formatFactor(high)})`;
+  }
+  return `${label}. Confidence that something changed: ${formatConfidence(change.confidence)}`;
 }
 
 /** Shares of the day's tokens by model and by kind, largest model first. */
@@ -107,16 +111,18 @@ function dayFacts(view: CapacityView, unit: CapacityUnit, day: ShownDay) {
   const fit = view.outcome === "fit" ? view : undefined;
   const segment = fit && periodOf(fit.segments, day);
   const level = segment?.[unit];
-  const changes = fit?.changes.filter((c) => c.at === day.start) ?? [];
+  const changes = (fit?.changes.filter((c) => c.at === day.start) ?? []).map(
+    formatChange,
+  );
+  if (fit?.possible?.at === day.start)
+    changes.push(possibleChangeLabel(fit.possible));
   const shown = day[unit];
   return {
     ...tokenShares(day),
     value: shown && numberFormat.format(shown.value),
     range: shown?.range && formatRange(shown.range),
-    level:
-      level &&
-      `${formatLevel(level)}${segment.provisional ? ", provisional" : ""}`,
-    changes: changes.map(formatChange),
+    level: level && formatLevel(level),
+    changes,
     suspect: day.suspect ? suspectReason : undefined,
   };
 }
@@ -297,18 +303,13 @@ function CapacityPlot({
 function Legend({ view, unit }: { view: CapacityView; unit: CapacityUnit }) {
   const runs = levelRuns(view, unit);
   const changes = view.outcome === "fit" && view.changes.length > 0;
+  const possible = view.outcome === "fit" && view.possible !== null;
   return (
     <ul class="usage-chart-legend">
-      {runs.some((run) => !run.provisional) && (
+      {runs.length > 0 && (
         <li>
           <span class="usage-capacity-level" />
           Level
-        </li>
-      )}
-      {runs.some((run) => run.provisional) && (
-        <li>
-          <span class="usage-capacity-provisional" />
-          Provisional level
         </li>
       )}
       {runs.some((run) => run.range) && (
@@ -334,6 +335,12 @@ function Legend({ view, unit }: { view: CapacityView; unit: CapacityUnit }) {
         <li>
           <span class="usage-capacity-change" />
           Change
+        </li>
+      )}
+      {possible && (
+        <li>
+          <span class="usage-capacity-change usage-capacity-possible" />
+          Possible change
         </li>
       )}
       {view.days.some((day) => day.suspect) && (
@@ -373,7 +380,6 @@ function CostTable({
       <caption>
         MTok per 1% of the limit (80% range),{" "}
         {current ? "current period" : "period"} from {formatDay(segment.start)}
-        {segment.provisional ? ", provisional" : ""}
       </caption>
       <thead>
         <tr>

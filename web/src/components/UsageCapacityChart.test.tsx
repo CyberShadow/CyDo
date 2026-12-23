@@ -17,6 +17,7 @@ import {
   syntheticRow,
   type Design,
 } from "../test-support/usageCapacityRows";
+import vectors from "../testing/usage-capacity-vectors.json";
 import { fitCapacity } from "../usageCapacity/capacityFit";
 import { ThemeContext, type Theme } from "../useTheme";
 import { UsageCapacityChart } from "./UsageCapacityChart";
@@ -129,7 +130,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** Allowance doubles on day 24, so the last segment is provisional. */
+/** Allowance doubles on day 24. */
 const changed: Design = {
   seed: 5,
   days: 30,
@@ -273,7 +274,6 @@ it("shows the level first, then its bands on the same scale", async () => {
   const before = (await chart.plot()).options.scales.y.range;
   expect(chart.legend()).toEqual([
     "Level",
-    "Provisional level",
     "Day, with its 80% range",
     "Change",
   ]);
@@ -300,9 +300,9 @@ it("describes a day in the tooltip and in the table", async () => {
     expect.arrayContaining([
       expect.stringMatching(/^80% range [\d.]+–[\d.]+$/),
       expect.stringMatching(/^[\d,.]+ MTok, \d+ points?$/),
-      expect.stringMatching(/^Level [\d.]+ \([\d.]+–[\d.]+\), provisional$/),
+      expect.stringMatching(/^Level [\d.]+ \([\d.]+–[\d.]+\)$/),
       expect.stringMatching(
-        /^Allowance ×[\d.]+ \(80% range ×[\d.]+ to ×[\d.]+\)$/,
+        /^Allowance ×[\d.]+ \(80% range ×[\d.]+ to ×[\d.]+\)\. Confidence that something changed: over 99\.9%$/,
       ),
       "Live",
       "By model: Opus 100%",
@@ -348,10 +348,8 @@ it("follows the hovered segment with the cost table, else the current one", asyn
 
   const current = chart.costs();
   expect(current).toContain("current period from");
-  expect(current).toContain("provisional");
   await chart.hover(3);
   expect(chart.costs()).not.toContain("current");
-  expect(chart.costs()).not.toContain("provisional");
   await chart.hover(null);
   expect(chart.costs()).toBe(current);
   expect(chart.table("Cost by model and token kind")[1]![0]).toBe("Opus");
@@ -645,6 +643,44 @@ it("keeps no bands of a worker cancelled by a limit switch", async () => {
   expect(chart.table("Work per 1% of plan used")).toEqual([]);
   await chart.reply(first);
   expect(workers).toHaveLength(2);
+});
+
+it("shows a possible change on its day, without splitting the level", async () => {
+  const chart = mount();
+  // Its second model's cache writes look dearer on one day, not surely enough.
+  const data = vectors.find((v) => v.name === "secondModel")!
+    .response as UsageCapacityResponse;
+  await chart.reply(data.row);
+  await workers[0]!.reply("bands");
+  const { result } = fitCapacity(data);
+  if (result.outcome !== "fit" || !result.possible)
+    throw new Error("Expected a possible change");
+  const index = data.row.days.findIndex(
+    (day) => day.start === result.possible!.at,
+  );
+  const label = /^Possible change: Opus cache write cost ×[\d.]+, \d\d%$/;
+
+  expect(chart.legend()).toContain("Possible change");
+  expect(chart.legend()).not.toContain("Change");
+  expect(periods(chart.root)).toBeUndefined();
+  await chart.hover(index);
+  expect(chart.tooltip()).toContainEqual(expect.stringMatching(label));
+  const rows = chart.table("Work per 1% of plan used");
+  expect(rows[index + 1]!.at(-1)).toMatch(label);
+  expect(rows.filter((row) => row.at(-1)!.includes("Possible"))).toHaveLength(
+    1,
+  );
+  await chart.hover(index - 1);
+  expect(chart.tooltip().join()).not.toContain("Possible change");
+});
+
+it("has no possible change in the legend without one", async () => {
+  const chart = mount();
+  await chart.reply(syntheticRow(changed));
+  await workers[0]!.reply("bands");
+
+  expect(chart.legend()).toContain("Change");
+  expect(chart.legend()).not.toContain("Possible change");
 });
 
 /** Allowance and cache read cost both change on day 24. */

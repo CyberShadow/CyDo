@@ -60,8 +60,6 @@ export interface CapacitySegment {
   /** Unix seconds, from the first day with fitted evidence to the next change. */
   start: number;
   end: number;
-  /** Too few days with fitted evidence to be settled. */
-  provisional: boolean;
   averageMix: Level;
   /** Null when the segment's fitted days used none of the limit. */
   raw: Level | null;

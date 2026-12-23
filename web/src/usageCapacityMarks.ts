@@ -2,6 +2,7 @@
 import {
   changeLabel,
   levelRuns,
+  possibleChangeLabel,
   spread,
   type CapacityUnit,
   type CapacityView,
@@ -35,8 +36,9 @@ const DAY = 86_400;
 const GRADIENT_STOPS = 24;
 /** A day's gradient reaches this many log standard deviations from its value. */
 const GRADIENT_REACH = 2.6;
-const PROVISIONAL_DASH = [6, 4];
 const CHANGE_DASH = [4, 4];
+/** A possible change's line is this much lighter than a change's. */
+const POSSIBLE_ALPHA = 0.5;
 const LABEL_LINE = 16;
 
 function withAlpha(hex: string, alpha: number) {
@@ -147,20 +149,35 @@ export function drawCapacityMarks(
   }
   ctx.strokeStyle = colors.text;
   ctx.lineWidth = 2 * ratio;
+  dashed([]);
   runs.forEach((run, i) => {
-    dashed(run.provisional ? PROVISIONAL_DASH : []);
     line(x(run.start), y(run.value), x(run.end), y(run.value));
     if (!run.joinsNext) return;
-    dashed([]);
     line(x(run.end), y(run.value), x(run.end), y(runs[i + 1]!.value));
   });
 
   if (view.outcome === "fit") {
+    const marks = view.changes.map((change) => ({
+      at: change.at,
+      label: changeLabel(change),
+      possible: false,
+    }));
+    if (view.possible)
+      marks.push({
+        at: view.possible.at,
+        label: possibleChangeLabel(view.possible),
+        possible: true,
+      });
+    marks.sort((a, b) => a.at - b.at);
+
     ctx.strokeStyle = colors.dim;
     ctx.lineWidth = ratio;
     dashed(CHANGE_DASH);
-    for (const change of view.changes)
-      line(x(change.at), plot.top, x(change.at), bottom);
+    for (const { at, possible } of marks) {
+      ctx.globalAlpha = possible ? POSSIBLE_ALPHA : 1;
+      line(x(at), plot.top, x(at), bottom);
+    }
+    ctx.globalAlpha = 1;
     dashed([]);
 
     // Labels go after all lines, so that no line crosses one.
@@ -170,9 +187,9 @@ export function drawCapacityMarks(
     const gap = 8 * ratio;
     /** The horizontal extents of the labels placed on each row. */
     const rows: [number, number][][] = [];
-    for (const change of view.changes) {
-      const at = x(change.at);
-      const label = changeLabel(change);
+    for (const mark of marks) {
+      const at = x(mark.at);
+      const { label } = mark;
       // A label wider than the plot is condensed, to keep its factor visible.
       const width = Math.min(ctx.measureText(label).width, plot.width);
       // Right of its line, else left of it, but not past the plot's left edge.
@@ -195,7 +212,7 @@ export function drawCapacityMarks(
         width + 4 * ratio,
         15 * ratio,
       );
-      ctx.fillStyle = colors.text;
+      ctx.fillStyle = mark.possible ? colors.dim : colors.text;
       ctx.fillText(label, left, top, width);
     }
   }

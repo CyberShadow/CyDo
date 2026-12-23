@@ -8,9 +8,11 @@ import {
 import {
   changeLabel,
   failedView,
+  formatConfidence,
   levelRuns,
   modelName,
   periodOf,
+  possibleChangeLabel,
   scaleTop,
   utcOffsets,
   type CapacityView,
@@ -63,9 +65,33 @@ it.each<[ChangeVariable, number, string]>([
     "Opus output cost ×0.5",
   ],
 ])("names a change of %j with its direction", (variable, factor, label) => {
+  expect(changeLabel({ at: 0, variable, factor, confidence: 1 })).toBe(label);
+});
+
+it.each([
+  [1, "over 99.9%"],
+  [0.99901, "over 99.9%"],
+  [0.999, "99.9%"],
+  [0.99899, "99.8%"],
+  [0.99259, "99.2%"],
+  [0.9901, "99%"],
+  [0.99, "99%"],
+  [0.98999, "98%"],
+  [0.975, "97%"],
+  [0.95, "95%"],
+])("never rounds a confidence of %s up: %s", (confidence, text) => {
+  expect(formatConfidence(confidence)).toBe(text);
+});
+
+it.each<[ChangeVariable, string]>([
+  [{ type: "allowance" }, "allowance"],
+  [{ type: "tokenKind", kind: "cacheWrite" }, "cache write cost"],
+  [{ type: "model", model: "fable" }, "Fable cost"],
+  [{ type: "cell", model: "opus", kind: "output" }, "Opus output cost"],
+])("words a possible change of %j inside a sentence", (variable, subject) => {
   expect(
-    changeLabel({ at: 0, variable, factor, confidence: 1, range: null }),
-  ).toBe(label);
+    possibleChangeLabel({ at: 0, variable, factor: 1.3, confidence: 0.975 }),
+  ).toBe(`Possible change: ${subject} ×1.3, 97%`);
 });
 
 it("writes families as names and keeps model slugs", () => {
@@ -89,16 +115,10 @@ function day(index: number, range: Range = [9, 11]): ShownDay {
   };
 }
 
-function segment(
-  first: number,
-  last: number,
-  value: number,
-  provisional = false,
-): CapacitySegment {
+function segment(first: number, last: number, value: number): CapacitySegment {
   return {
     start: FIRST + first * DAY,
     end: FIRST + last * DAY,
-    provisional,
     averageMix: { value, range: [value - 1, value + 1] },
     raw: { value: 2 * value, range: null },
     costs: [],
@@ -139,14 +159,13 @@ describe("the level line", () => {
   it("steps to the next level at a change, unless evidence is far apart", () => {
     const view = fit(
       [day(0), day(1), day(2), day(12), day(13)],
-      [segment(0, 2, 10), segment(2, 12, 20, true), segment(12, 14, 30)],
+      [segment(0, 2, 10), segment(2, 12, 20), segment(12, 14, 30)],
     );
     expect(spans(view)).toEqual([
       [0, 2, 10, true],
       [2, 3, 20, false],
       [12, 14, 30, false],
     ]);
-    expect(levelRuns(view, "averageMix")[1]!.provisional).toBe(true);
   });
 
   it("ignores suspect days as evidence", () => {

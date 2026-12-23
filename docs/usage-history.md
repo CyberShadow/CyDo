@@ -55,12 +55,18 @@ recorded history, independently of the range selector.
   short when certain, faint and long when the plan readings moved little. A
   cross marks a day left out of the fit. The tooltip says why.
 - **Level.** The step line is one value per stretch between changes, with its
-  80% band. It is dashed while the stretch has under 10 days with evidence
-  (provisional). It breaks across more than 7 days without evidence.
+  80% band. It breaks across more than 7 days without evidence.
 - **Changes.** A dashed vertical line names what changed and by how much.
   "Allowance ×2.3" means 2.3 times as much work per 1%. Every other label names
   a cost: "Cache read cost ×1.8" or "Opus output cost ×0.5". The tooltip on
-  the day of the change gives its 80% range.
+  the day of the change gives its 80% range and the confidence that something
+  changed, never more than "over 99.9%". That confidence says how rarely noise
+  alone would produce a change this large. It does not say that the name, date
+  or size is right.
+- **Possible changes.** A fainter line, such as "Possible change: allowance
+  ×1.3, 97%", marks a change that is not certain enough to split the level: it
+  has a confidence between 95% and 99%. About 3–5% of limits without any change
+  show one at any time.
 - **Details.** Hover a day for its value, tokens, plan points, level, live or
   imported origin, and token shares by model and kind. **View work per 1% of
   plan used data** holds the same per day, plus a cost table: MTok per 1% for
@@ -94,61 +100,145 @@ of the account.
 
 The browser fits the cost as the product of an allowance, a factor per model,
 a factor per token kind, and a factor per model and kind. It then adds one
-change at a time, refitting everything, until the day errors are within the
-expected noise. A change must also pay a penalty of twice the Bayesian
-information criterion. A narrower explanation, such as one token kind, must fit
-clearly better than a broader one. A stretch needs at least 4 days for an
-allowance change, and 3 days on which a model, kind or cell is active (with 4
-fitted days) for the others. At most 8 changes are found. **These stopping
-constants were tuned on the same data they are judged on.**
+change at a time, refitting everything, while a scan test finds more than noise.
+
+- **Scan.** For every model, kind, cell or the allowance, and every day it may
+  change on, estimate how much the error would drop with a change there. The
+  statistic is the largest of these drops.
+- **Noise.** Redraw the errors of whole days (and, separately, what is left of
+  each 3-hour block) around a fit that already has the two most promising
+  changes, so that real changes do not count as noise, and scan each redraw
+  again. The share of redraws that reach the observed statistic is p. The test
+  also counts an error that all blocks of a day share. A fixed random seed
+  keeps p from flickering.
+- **Stop.** A change is added only while p is below 0.01. The first step with p
+  between 0.01 and 0.05 gives the possible change, with a confidence of 1 − p
+  for the step's p, if a change that can be refitted and named has its own p
+  below 0.05.
+- **Confidence.** The displayed confidence is 1 − p. It is the confidence that
+  something changed, not that the name, date or size shown is right.
+- **Name.** The best few dates of each variable are refitted. A change can stand
+  for its breadth (the allowance, a model or kind, or a cell) only if its own
+  drop is significant at the threshold in use, 0.01 or, for a possible change,
+  0.05. The broadest breadth with such a change is taken, and in it the one
+  that fits best. A narrower variable within 3 calendar days replaces it if it
+  fits better and that variable, on that day, adds to it with p below 0.2. A
+  narrower name is therefore a best guess: it need not be significant on its
+  own.
+- **Nothing to name.** A step can have p below 0.01 while no change that can be
+  refitted reaches 0.01 on its own, for example when the largest drop belongs
+  to a change that cannot be measured. Then the change named with 0.05 in place
+  of 0.01 is shown as possible if its own p is below 0.05, with a confidence
+  of 1 − p for that p, not the step's. No further change is looked for.
+
+A stretch needs at least 4 days for an allowance change, and 3 days on which a
+model, kind or cell is active (with 4 fitted days) for the others. At most 8
+changes are found. **The constants of the test were tuned on simulations of the
+same kind as the figures below, though with other seeds.**
 
 Level bands come from 200 resamples of the days.
 
 ### How reliable changes are
 
-These figures come from synthetic histories: 30 days, 200 runs per setting.
-"Day scatter" is how much a day's plan readings scatter against its tokens. In
-the two-model mix, the second model takes 0–60% of each day's tokens at random
-and costs 3× as much per token. Brackets are 95% intervals.
+These figures come from synthetic histories. "Day scatter" is how much a day's
+plan readings scatter against its tokens. In the two-model mix, the second
+model takes 0–60% of each day's tokens at random and costs 3× as much per token.
+Day errors are either normal or "real-shaped": drawn from the day errors of
+real limits, which have heavier tails.
 
-Histories without any change that show one:
-
-| Day scatter | Claude-like mix | Codex-like mix | Two models |
-| --- | --- | --- | --- |
-| 6% | 1.5% [0.5–4.3] | 4.0% [2.0–7.7] | 5.0% [2.7–9.0] |
-| 13% | 6.5% [3.8–10.8] | 10.0% [6.6–14.9] | 7.5% [4.6–12.0] |
-| 20% | 10.5% [7.0–15.5] | 13.0% [9.0–18.4] | 11.0% [7.4–16.1] |
-| 27% | 9.0% [5.8–13.8] | 11.5% [7.8–16.7] | 12.0% [8.2–17.2] |
-
-A doubled allowance found within 2 days of its date, and also named
-"Allowance" (found / named):
+**A history without any change shows one in about 1–2% of cases at 30 days, and
+about 1% beyond.** By history length (30 days, 120 days, 1 year and 2 years),
+with half of each cell's errors normal and half real-shaped (2,000, 1,000, 600
+and 300 runs):
 
 | Day scatter | Claude-like mix | Codex-like mix | Two models |
 | --- | --- | --- | --- |
-| 6% | 100 / 100% | 100 / 100% | 100 / 100% |
-| 13% | 100 / 100% | 100 / 100% | 100 / 100% |
-| 20% | 98.5 / 97.5% | 99 / 99% | 99.5 / 94% |
-| 27% | 94 / 92.5% | 95 / 94% | 95.5 / 85.5% |
+| 6% | 0.8 / 0.8 / 0.8 / 0.3% | 1.9 / 0.8 / 1.0 / 1.0% | 1.8 / 0.7 / 0.8 / 0.7% |
+| 13% | 0.8 / 1.3 / 1.3 / 0.3% | 2.2 / 1.8 / 1.0 / 1.3% | 1.9 / 1.2 / 0.8 / 1.0% |
+| 20% | 0.7 / 1.0 / 0.7 / 1.0% | 1.9 / 1.6 / 1.5 / 0.3% | 1.4 / 1.0 / 0.5 / 1.3% |
+| 27% | 1.1 / 1.8 / 1.2 / 1.0% | 1.9 / 1.9 / 1.7 / 1.0% | 2.0 / 1.0 / 1.5 / 0.3% |
 
-With tokens varying by ±10% only (40 days), 9.5% [6.2–14.4] of histories
-without a change show one, and a doubling is always found and named.
+- Pooled over mixes and scatters, the rate at the four lengths is 1.2, 1.0, 1.0
+  and 0.4% with normal errors, and 1.9, 1.5, 1.1 and 1.2% with real-shaped ones.
+- Looking again as data arrives adds up: while an unchanged history grows from
+  30 to 120 days, checked every 4 days, a false change shows at some point in
+  12–13% of histories with real-shaped errors (Claude-like mix, 6% and 13%
+  scatter, 1,000 runs each), and in 4–6% with normal ones (400 runs each).
+- False changes are rare but not always small: their median size is ×1.6, and
+  ×1.3–2.3 by mix and scatter. Check the tooltip's range before trusting a
+  change.
 
-False changes are usually small, but not always: roughly, their median size
-grows with the scatter from ×1.06 to ×1.31 with one model and from ×1.14 to
-×1.77 with two, and single two-model cases reached ×11.8. Check the tooltip's
-range before trusting a change.
-
-The longer the history, the longer a new change takes to appear. How often a
-doubled allowance is found, by days with evidence since the change (one model,
-6% scatter, 100 runs each):
+How often a doubled allowance is found within 2 days of its date, by days with
+evidence since the change (one model, normal errors, 100 runs each). At 6% day
+scatter:
 
 | History | 4 days | 6 | 10 | 14 | 20 |
 | --- | --- | --- | --- | --- | --- |
-| 30 days | 86% | 100% | 100% | 100% | 100% |
-| 60 days | 71% | 99% | 100% | 100% | 100% |
-| 120 days | 24% | 68% | 100% | 100% | 100% |
-| 365 days | 1% | 4% | 32% | 81% | 99% |
-| 730 days | 0% | 0% | 0% | 4% | 31% |
+| 30 days | 100% | 100% | 100% | 100% | 100% |
+| 60 days | 100% | 100% | 100% | 100% | 100% |
+| 120 days | 100% | 100% | 100% | 100% | 100% |
+| 1 year | 100% | 100% | 100% | 100% | 100% |
+| 2 years | 100% | 100% | 100% | 100% | 100% |
+
+At 13% scatter it is found in 99–100% of runs in every cell. At 27%:
+
+| History | 4 days | 6 | 10 | 14 | 20 |
+| --- | --- | --- | --- | --- | --- |
+| 30 days | 71% | 88% | 96% | 94% | 93% |
+| 120 days | 58% | 80% | 93% | 93% | 95% |
+| 1 year | 37% | 55% | 90% | 91% | 98% |
+| 2 years | 43% | 38% | 94% | 90% | 94% |
+
+A found allowance change is named correctly in all but 0–1% of these runs. At
+27% scatter, 1 and 2 year histories also show a second, false change in up to
+16% of runs.
+
+A temporary change needs both of its edges found. For a doubled allowance at 6%
+scatter (real-shaped errors, 100 runs each):
+
+| Length | 60-day history | 120 days | 1 year |
+| --- | --- | --- | --- |
+| 7 days | 97% | 82% | 14% |
+| 14 days | 100% | 100% | 99% |
+| 30 days | 100% | 100% | 100% |
+
+**A one-week change in a long history is mostly missed.**
+
+Changes of a single cost are harder than changes of the allowance, the more so
+the noisier the data. At 13% scatter, a halved output cost is found in 34–54%
+of histories, and a halved cache write cost of the main model alone in 8% or
+fewer (30-day histories 15 days after the change, and 120-day, 1-year and
+2-year ones 20 days after; 100 runs up to 120 days, 50 beyond; real-shaped
+errors). These mixes let token kinds vary independently. Real kinds rise and fall
+together, so naming is worse in practice.
+
+### Correlated days
+
+The test treats days as independent. If neighbouring days err together, it
+reports more false changes than its threshold says. At 13% scatter (Claude-like
+mix, real-shaped errors; 2,000 runs, 1,000 at 1 year), where uncorrelated days
+give about 1%:
+
+| Correlation of neighbouring days | 30 days | 120 days | 1 year |
+| --- | --- | --- | --- |
+| 0.15 | 2% | 2% | 2% |
+| 0.3 | 6% | 8% | 7% |
+| 0.5 | 18% | 27% | 28% |
+
+How much real days correlate is not yet known: the data is too short to tell it
+from zero. Redrawing runs of days would tolerate correlation better, but finds
+temporary changes less often.
+
+### Follow-ups
+
+1. Keep stretches that cannot be fitted out of the days that are redrawn, then
+   re-run the calibration. See the stretch without plan rise below.
+2. Measure the correlation of day errors again once a limit has about 100 days
+   with evidence.
+3. Build the matrices of a gain and its residual moments from one predicted
+   rise. The matrices use the rise the weights were built from, the moments
+   that of the current fit, so a gain is an approximation. p stays calibrated
+   because observed and simulated residuals take the same path.
 
 ### Limits of the chart
 
@@ -156,8 +246,17 @@ doubled allowance is found, by days with evidence since the change (one model,
   cases are marked suspect. Tokens credited to the wrong account are not
   detected.
 - A label names the broadest variable that fits, and is not proof of cause;
-  another may fit about as well. Output cost changes are mostly missed. A true
-  date can lose to a neighbouring one.
+  another may fit about as well. A true date can lose to a neighbouring one.
+- When the plan percentage does not move for several days despite usage, the
+  test may miss that stretch, and other changes of the same limit with it: the
+  days without rise stay in the noise and widen it. In a synthetic design (30
+  days, days 11–15 with usage but no rise, a changed cache read cost after
+  them, 3% day scatter, 20 seeds), the stretch was told apart in 12 runs, and no
+  change was reported in 4, 2 of them without a possible change either. A real
+  limit has had such a stretch. Such days are not left out as suspect, which
+  only concerns a rise without tokens.
+- The test takes borrowed token kind ratios as exact. Slow drifts, and changes
+  in both directions at once, have not been simulated.
 - Level bands keep change dates fixed and treat days as independent, so they
   are probably too narrow. A blank near the 4× cutoff depends on the random
   resamples.

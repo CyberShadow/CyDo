@@ -3,11 +3,11 @@ import type { UsageCapacityResponse } from "./generated/protocol";
 import { stretchOf } from "./usageCapacity/fit";
 import { KINDS, summarize, type TokenKind } from "./usageCapacity/fitRow";
 import type {
-  CapacityChange,
   CapacityDay,
   CapacityResult,
   CapacitySegment,
   ChangeVariable,
+  PossibleChange,
   Range,
   UnusableReason,
 } from "./usageCapacity/types";
@@ -142,8 +142,38 @@ function changeSubject(variable: ChangeVariable): string {
   }
 }
 
-export function changeLabel({ variable, factor }: CapacityChange): string {
+export function changeLabel({ variable, factor }: PossibleChange): string {
   return `${changeSubject(variable)} ${formatFactor(factor)}`;
+}
+
+const confidenceFormat = new Intl.NumberFormat(undefined, {
+  style: "percent",
+  maximumFractionDigits: 1,
+});
+
+/**
+ * Rounded down, so that it never reads as more than it is: to tenths of a
+ * percent from 99% on. Beyond 99.9% the test's tail estimate is too optimistic
+ * to tell apart.
+ */
+export function formatConfidence(confidence: number): string {
+  if (confidence > 0.999) return `over ${confidenceFormat.format(0.999)}`;
+  const steps = confidence >= 0.99 ? 1000 : 100;
+  return confidenceFormat.format(Math.floor(confidence * steps) / steps);
+}
+
+export function possibleChangeLabel({
+  variable,
+  factor,
+  confidence,
+}: PossibleChange): string {
+  const subject = changeSubject(variable);
+  // A model's name keeps its capital inside the sentence.
+  const named =
+    variable.type === "allowance" || variable.type === "tokenKind"
+      ? subject[0]!.toLowerCase() + subject.slice(1)
+      : subject;
+  return `Possible change: ${named} ${formatFactor(factor)}, ${formatConfidence(confidence)}`;
 }
 
 /** The log standard deviation behind a day's 80% range. */
@@ -178,7 +208,6 @@ export interface LevelRun {
   end: number;
   value: number;
   range: Range | null;
-  provisional: boolean;
   /** The line continues into the next run, stepping to its value. */
   joinsNext: boolean;
 }
@@ -213,7 +242,6 @@ export function levelRuns(view: CapacityView, unit: CapacityUnit): LevelRun[] {
         end: joinsNext ? next.start : stretch.end,
         value: level.value,
         range: level.range,
-        provisional: segment.provisional,
         joinsNext,
       },
     ];
