@@ -81,6 +81,7 @@ import { useLocation } from "preact-iso";
 import {
   Connection,
   type ConnectionStatus,
+  type ConnectionWait,
   type DraftSaveTrigger,
 } from "./connection";
 import {
@@ -349,6 +350,7 @@ export interface TaskManager {
   retainHistory: (tids: ReadonlySet<number>) => void;
   connected: boolean;
   connectionStatus: ConnectionStatus;
+  connectionWait: ConnectionWait | null;
   signedOut: boolean;
   tasksLoaded: boolean;
   canActivateSuggestion: (uuid: string, fill: boolean) => boolean;
@@ -1077,6 +1079,9 @@ export function useTaskManager(
   >(new Map());
   const [tasksListEpoch, setTasksListEpoch] = useState<number | null>(null);
   const [notices, setNotices] = useState<Record<string, Notice>>({});
+  const [connectionWait, setConnectionWait] = useState<ConnectionWait | null>(
+    null,
+  );
   const [signedOut, setSignedOut] = useState(false);
   const [localNotices, setLocalNotices] = useState<Record<string, Notice>>({});
   const [agentUsage, setAgentUsage] = useState<
@@ -4017,23 +4022,7 @@ export function useTaskManager(
       setSignedOut(true);
     };
 
-    conn.onConnectionDelayed = (delayed) => {
-      setLocalNotices((prev) => {
-        if (delayed)
-          return {
-            ...prev,
-            connection_delayed: {
-              level: "warning",
-              description:
-                "Your browser is delaying the connection after earlier failures.",
-              impact: "Close other CyDo tabs or restart the browser.",
-            },
-          };
-        if (!("connection_delayed" in prev)) return prev;
-        const { connection_delayed: _, ...rest } = prev;
-        return rest;
-      });
-    };
+    conn.onWaitChange = setConnectionWait;
 
     conn.onProtocolMismatch = (serverBuildId) => {
       const action = classifyProtocolMismatch(
@@ -5743,6 +5732,7 @@ export function useTaskManager(
     retainHistory,
     connected,
     connectionStatus,
+    connectionWait,
     signedOut,
     tasksLoaded,
     settingsEntryPoint,

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Connection } from "./connection";
+import { Connection, type ConnectionWait } from "./connection";
 import {
   PROTOCOL_FINGERPRINT,
   type AgentUsageMessage,
@@ -211,19 +211,46 @@ describe("Connection client behavior", () => {
     conn.disconnect();
   });
 
-  describe("WebSocket delay detection", () => {
+  it("counts only the page's first wait from the page load", async () => {
+    vi.useFakeTimers();
+    vi.resetModules();
+    const { Connection: PageConnection } = await import("./connection");
+    vi.advanceTimersByTime(5000);
+    const waits: (ConnectionWait | null)[] = [];
+    for (let i = 0; i < 2; i++) {
+      const conn = new PageConnection();
+      conn.onWaitChange = (wait) => waits.push(wait);
+      vi.stubGlobal("crypto", {
+        getRandomValues: crypto.getRandomValues.bind(crypto),
+      });
+      conn.connect();
+      conn.disconnect();
+    }
+    expect(waits.map((wait) => wait?.since)).toEqual([0, 5000]);
+  });
+
+  describe("connection wait", () => {
     let conn: Connection;
     let socket: MockWebSocket;
-    let onDelayed: ReturnType<typeof vi.fn<(delayed: boolean) => void>>;
+    let waits: (ConnectionWait | null)[];
+    const stages = () => waits.map((wait) => wait?.stage ?? null);
+    const unseen = { status: 200, json: () => ({ seen: false }) };
+    const seen = { status: 200, json: () => ({ seen: true }) };
 
     beforeEach(() => {
       vi.useFakeTimers();
       vi.stubGlobal("crypto", {
         getRandomValues: crypto.getRandomValues.bind(crypto),
       });
+      // Whichever test runs first, the one under test is not the page's first.
+      new Connection();
+      vi.advanceTimersByTime(1000);
       conn = new Connection();
-      onDelayed = vi.fn<(delayed: boolean) => void>();
-      conn.onConnectionDelayed = onDelayed;
+      waits = [];
+      conn.onWaitChange = (wait) => {
+        // connect() republishes the unchanged wait.
+        if (waits.at(-1) !== wait) waits.push(wait);
+      };
       conn.connect();
       socket = MockWebSocket.instances[0]!;
       socket.readyState = MockWebSocket.CONNECTING;
@@ -232,8 +259,6 @@ describe("Connection client behavior", () => {
     afterEach(() => {
       conn.disconnect();
     });
-
-    const unseen = { status: 200, json: () => ({ seen: false }) };
 
     it("generates a fresh attempt ID without secure-context APIs", () => {
       const first = new URL(socket.url).searchParams.get("attempt");
@@ -246,8 +271,14 @@ describe("Connection client behavior", () => {
       expect(second).not.toBe(first);
     });
 
-    it.each(["open", "close", "disconnect"] as const)(
-      "reports an unseen attempt once and clears it on %s",
+    it("starts as connecting and ends at the matching handshake", () => {
+      expect(waits).toEqual([{ stage: "connecting", since: 1000 }]);
+      completeHandshake(socket);
+      expect(stages()).toEqual(["connecting", "opening", null]);
+    });
+
+    it.each(["open", "close"] as const)(
+      "reports an unseen attempt as delayed until %s",
       async (action) => {
         vi.mocked(fetch).mockResolvedValueOnce(unseen as unknown as Response);
         await vi.advanceTimersByTimeAsync(2999);
@@ -258,45 +289,100 @@ describe("Connection client behavior", () => {
           `/_/api/websocket-attempt?attempt=${attempt}`,
           { cache: "no-store" },
         );
-        expect(onDelayed).toHaveBeenCalledExactlyOnceWith(true);
+        expect(stages()).toEqual(["connecting", "delayed"]);
         if (action === "open") socket.emitOpen();
-        else if (action === "close") socket.emitClose();
-        else conn.disconnect();
-        expect(onDelayed.mock.calls).toEqual([[true], [false]]);
+        else void socket.emitClose();
+        expect(stages()).toEqual([
+          "connecting",
+          "delayed",
+          action === "open" ? "opening" : "connecting",
+        ]);
       },
     );
 
-    it.each([
+    const answers = (response: unknown) => () =>
+      vi.mocked(fetch).mockResolvedValueOnce(response as Response);
+    const inconclusive: [string, () => void][] = [
       [
-        "the server saw the attempt",
-        { status: 200, json: () => ({ seen: true }) },
+        "a network error",
+        () => vi.mocked(fetch).mockRejectedValueOnce(new Error("offline")),
       ],
-      ["the probe returned 401", { status: 401 }],
-      ["the probe failed", null],
-    ])("leaves Connecting… in place when %s", async (_reason, response) => {
-      const onSessionEnded = vi.fn();
-      conn.onSessionEnded = onSessionEnded;
-      if (response)
-        vi.mocked(fetch).mockResolvedValueOnce(response as Response);
-      else vi.mocked(fetch).mockRejectedValueOnce(new Error("offline"));
-      await vi.advanceTimersByTimeAsync(6000);
-      expect(fetch).toHaveBeenCalledTimes(1);
-      expect(onDelayed).not.toHaveBeenCalled();
-      expect(onSessionEnded).not.toHaveBeenCalled();
+      ["a 401", answers({ status: 401 })],
+      ["a 502", answers({ status: 502 })],
+      [
+        "an unparsable body",
+        answers({
+          status: 200,
+          json: () => Promise.reject(new SyntaxError("Unexpected token <")),
+        }),
+      ],
+      [
+        "an interrupted body",
+        answers({
+          status: 200,
+          json: () => Promise.reject(new TypeError("network error")),
+        }),
+      ],
+    ];
+
+    it("reports a seen attempt as opening", async () => {
+      answers(seen)();
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(stages()).toEqual(["connecting", "opening"]);
+    });
+
+    it.each(inconclusive)(
+      "leaves the initial dial's stage after %s",
+      async (_name, respond) => {
+        const onSessionEnded = vi.fn();
+        conn.onSessionEnded = onSessionEnded;
+        respond();
+        await vi.advanceTimersByTimeAsync(6000);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(stages()).toEqual(["connecting"]);
+        expect(onSessionEnded).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(inconclusive)(
+      "leaves a reconnect dial opening after %s",
+      async (_name, respond) => {
+        completeHandshake(socket);
+        void socket.emitClose();
+        await vi.advanceTimersByTimeAsync(1000);
+        const next = MockWebSocket.instances[1]!;
+        next.readyState = MockWebSocket.CONNECTING;
+        vi.mocked(fetch).mockClear();
+        respond();
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(waits.at(-1)?.stage).toBe("opening");
+      },
+    );
+
+    it("stops reporting the server unreachable once a probe returns 401", async () => {
+      completeHandshake(socket);
+      void socket.emitClose();
+      vi.mocked(fetch).mockResolvedValueOnce({ status: 502 } as Response);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(waits.at(-1)?.stage).toBe("unreachable");
+      vi.mocked(fetch).mockResolvedValueOnce({ status: 401 } as Response);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(waits.at(-1)?.stage).toBe("connecting");
     });
 
     it.each(["open", "disconnect"] as const)(
-      "cancels the delay probe on %s before the timer expires",
+      "cancels the delay check on %s before the timer expires",
       async (action) => {
         if (action === "open") socket.emitOpen();
         else conn.disconnect();
         await vi.advanceTimersByTimeAsync(3000);
         expect(fetch).not.toHaveBeenCalled();
-        expect(onDelayed).not.toHaveBeenCalled();
+        expect(stages()).not.toContain("delayed");
       },
     );
 
-    it("ignores an unseen result when the socket opened during the probe", async () => {
+    it("ignores an unseen result when the socket opened during the check", async () => {
       let resolve!: (response: Response) => void;
       vi.mocked(fetch).mockReturnValueOnce(
         new Promise<Response>((complete) => {
@@ -308,7 +394,29 @@ describe("Connection client behavior", () => {
       socket.emitOpen();
       resolve(unseen as unknown as Response);
       await vi.advanceTimersByTimeAsync(0);
-      expect(onDelayed).not.toHaveBeenCalled();
+      expect(stages()).toEqual(["connecting", "opening"]);
+    });
+
+    it("keeps the start of a wait across probes and restarts it on disconnect", async () => {
+      completeHandshake(socket);
+      vi.advanceTimersByTime(4000);
+      vi.setSystemTime(0);
+      void socket.emitClose();
+      expect(waits.at(-1)).toEqual({ stage: "connecting", since: 5000 });
+
+      vi.mocked(fetch).mockRejectedValueOnce(new Error("offline"));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(waits.at(-1)).toEqual({ stage: "unreachable", since: 5000 });
+      vi.mocked(fetch).mockResolvedValueOnce({ status: 502 } as Response);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(waits.at(-1)).toEqual({ stage: "unreachable", since: 5000 });
+
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(MockWebSocket.instances).toHaveLength(2);
+      expect(waits.at(-1)).toEqual({ stage: "opening", since: 5000 });
+
+      void MockWebSocket.instances[1]!.emitClose();
+      expect(waits.at(-1)).toEqual({ stage: "connecting", since: 5000 });
     });
   });
 

@@ -250,6 +250,7 @@ export function useExportedTaskManager(): TaskManager {
     retainHistory: noop,
     connected: false,
     connectionStatus: "disconnected",
+    connectionWait: null,
     signedOut: false,
     tasksLoaded: true,
     isCatalogTaskConfirmed: () => true,

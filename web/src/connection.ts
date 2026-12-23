@@ -44,7 +44,40 @@ export type ConnectionStatus = "connecting" | "connected" | "disconnected";
 
 export type { DraftSaveTrigger } from "./protocol";
 
+/**
+ * What the page knows while it has no live connection. "unreachable" means a
+ * reconnect probe failed and no dial is pending. "opening" and "delayed"
+ * follow an HTTP answer from the server; "delayed" adds that the server had not
+ * seen the WebSocket attempt some seconds after it was started.
+ */
+export type ConnectionStage =
+  | "connecting"
+  | "unreachable"
+  | "opening"
+  | "delayed";
+
+export interface ConnectionWait {
+  stage: ConnectionStage;
+  /**
+   * When the page was loaded or the connection was lost, on the
+   * performance.now() clock.
+   */
+  since: number;
+}
+
 const WEBSOCKET_DELAY_CHECK_MS = 3000;
+
+let pageLoadClaimed = false;
+
+/**
+ * The page's first connection has been waited for since the page was loaded,
+ * which is the clock's origin. A later one, after the app remounts, has not.
+ */
+function initialWaitStart(): number {
+  const since = pageLoadClaimed ? performance.now() : 0;
+  pageLoadClaimed = true;
+  return since;
+}
 
 export class Connection {
   constructor(
@@ -55,11 +88,14 @@ export class Connection {
   ) {}
 
   private status: ConnectionStatus = "connecting";
+  private wait: ConnectionWait | null = {
+    stage: "connecting",
+    since: initialWaitStart(),
+  };
   private ws: WebSocket | null = null;
   private probeDelay = RECONNECT_PROBE_INITIAL_MS;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private delayCheckTimer: ReturnType<typeof setTimeout> | undefined;
-  private delayed = false;
   private disposed = false;
   private socketGeneration = 0;
   private teardownRawFrameGate: (() => void) | null = null;
@@ -90,7 +126,7 @@ export class Connection {
     | null = null;
   onControlMessage: ((msg: ControlMessage) => void) | null = null;
   onProtocolMismatch: ((serverBuildId: string | null) => void) | null = null;
-  onConnectionDelayed: ((delayed: boolean) => void) | null = null;
+  onWaitChange: ((wait: ConnectionWait | null) => void) | null = null;
   onSessionEnded: (() => void) | null = null;
   onStatusChange: ((status: ConnectionStatus) => void) | null = null;
   onClientError: ((message: string) => void) | null = null;
@@ -112,7 +148,7 @@ export class Connection {
   }
 
   connect() {
-    this.clearDelayCheck();
+    this.cancelDelayCheck();
     this.teardownRawFrameGate?.();
     this.teardownRawFrameGate = null;
     const generation = ++this.socketGeneration;
@@ -141,6 +177,7 @@ export class Connection {
     this.ws = ws;
     this.status = "connecting";
     ws.binaryType = "arraybuffer";
+    this.onWaitChange?.(this.wait);
 
     type RawFrame = string | ArrayBuffer;
     let firstTaskListSeen = false;
@@ -159,21 +196,18 @@ export class Connection {
       void fetch(`${serverEndpoints.webSocketAttempt}?attempt=${attempt}`, {
         cache: "no-store",
       })
-        .then(async (response) =>
-          response.status === 200 && isConnecting()
-            ? ((await response.json()) as WebSocketAttemptStatus)
-            : null,
-        )
-        .catch(() => null)
-        .then((result) => {
-          if (isConnecting() && result?.seen === false) {
-            this.delayed = true;
-            this.onConnectionDelayed?.(true);
-          }
-        });
+        .then(async (response) => {
+          if (response.status !== 200) return;
+          const { seen } = (await response.json()) as WebSocketAttemptStatus;
+          if (isConnecting()) this.setStage(seen ? "opening" : "delayed");
+        })
+        // Without an answer the check says nothing about the pending dial.
+        .catch(() => null);
     }, WEBSOCKET_DELAY_CHECK_MS);
     ws.onopen = () => {
-      if (isCurrent()) this.clearDelayCheck();
+      if (!isCurrent()) return;
+      this.cancelDelayCheck();
+      this.setStage("opening");
     };
 
     const canDispatchRawFrames = () => acceptingRawFrames && isCurrent();
@@ -236,6 +270,8 @@ export class Connection {
       () => {
         this.probeDelay = RECONNECT_PROBE_INITIAL_MS;
         this.status = "connected";
+        this.wait = null;
+        this.onWaitChange?.(this.wait);
         this.onStatusChange?.(this.status);
       },
     );
@@ -305,10 +341,15 @@ export class Connection {
     ws.onclose = () => {
       teardownRawFrameGate();
       if (!isCurrent()) return;
-      this.clearDelayCheck();
+      this.cancelDelayCheck();
       if (this.status === "connected") {
         this.status = "disconnected";
+        this.wait = { stage: "connecting", since: performance.now() };
+        this.onWaitChange?.(this.wait);
         this.onStatusChange?.(this.status);
+      } else {
+        // This attempt failed, so nothing is being opened until the next one.
+        this.setStage("connecting");
       }
       this.scheduleServerProbe(isCurrent);
     };
@@ -725,26 +766,36 @@ export class Connection {
         .catch(() => null)
         .then((response) => {
           if (!isCurrent()) return;
-          if (response?.status === 401) this.onSessionEnded?.();
-          else if (response?.ok) this.connect();
-          else this.scheduleServerProbe(isCurrent);
+          if (response?.status === 401) {
+            // The server answered, so it is not unreachable, and nothing retries.
+            this.setStage("connecting");
+            this.onSessionEnded?.();
+          } else if (response?.ok) {
+            this.setStage("opening");
+            this.connect();
+          } else {
+            this.setStage("unreachable");
+            this.scheduleServerProbe(isCurrent);
+          }
         });
     }, this.probeDelay);
     this.probeDelay = nextReconnectProbeDelay(this.probeDelay);
   }
 
-  private clearDelayCheck() {
+  private cancelDelayCheck() {
     clearTimeout(this.delayCheckTimer);
     this.delayCheckTimer = undefined;
-    if (this.delayed) {
-      this.delayed = false;
-      this.onConnectionDelayed?.(false);
-    }
+  }
+
+  private setStage(stage: ConnectionStage) {
+    if (!this.wait || this.wait.stage === stage) return;
+    this.wait = { ...this.wait, stage };
+    this.onWaitChange?.(this.wait);
   }
 
   disconnect() {
     this.disposed = true;
-    this.clearDelayCheck();
+    this.cancelDelayCheck();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

@@ -83,6 +83,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Toast } from "./components/Toast";
 import { LogoBanner } from "./components/LogoBanner";
 import { NoticeBar } from "./components/NoticeBar";
+import { ConnectionWaitStatus } from "./components/ConnectionWaitStatus";
 import { isPlainLeftClick } from "./utils";
 import { subtaskResultParent } from "./subtaskResultParent";
 import {
@@ -378,6 +379,7 @@ function AppContent() {
     retainHistory,
     connected,
     connectionStatus,
+    connectionWait,
     signedOut,
     tasksLoaded,
     canActivateSuggestion,
@@ -520,10 +522,7 @@ function AppContent() {
       delete window.__cydoE2e?.undo;
     };
   }, [fork, undo]);
-  const connectionNoticeKey = localNotices.protocol_mismatch
-    ? "protocol_mismatch"
-    : "connection_delayed";
-  const connectionNotice = localNotices[connectionNoticeKey];
+  const protocolMismatchNotice = localNotices.protocol_mismatch;
   const mergedNotices = useMemo(
     () => ({ ...notices, ...localNotices }),
     [notices, localNotices],
@@ -545,10 +544,10 @@ function AppContent() {
             Log in
           </a>
         </main>
-      ) : connectionNotice ? (
-        <NoticeBar notices={{ [connectionNoticeKey]: connectionNotice }} />
+      ) : protocolMismatchNotice ? (
+        <NoticeBar notices={{ protocol_mismatch: protocolMismatchNotice }} />
       ) : (
-        <span>Connecting…</span>
+        <ConnectionWaitStatus wait={connectionWait} />
       )}
     </div>
   );
@@ -890,7 +889,9 @@ function AppContent() {
               )}
               {!home &&
                 !connected &&
-                (signedOut || connectionNotice) &&
+                (signedOut ||
+                  protocolMismatchNotice ||
+                  connectionWait?.stage === "delayed") &&
                 connectionOverlay}
               {home && (
                 <div class="welcome-corner-controls">

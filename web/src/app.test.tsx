@@ -15,7 +15,11 @@ import { paneIdentity, taskUsageAgent } from "./taskProjections";
 
 import { TaskStore } from "./taskStore";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
-import type { Connection, ConnectionStatus } from "./connection";
+import type {
+  Connection,
+  ConnectionStatus,
+  ConnectionWait,
+} from "./connection";
 import {
   h,
   options,
@@ -84,6 +88,7 @@ const state = vi.hoisted(() => ({
   connected: true,
   signedOut: false,
   connectionStatus: undefined as ConnectionStatus | undefined,
+  connectionWait: null as ConnectionWait | null,
   tasksLoaded: true,
   getByTid: vi.fn(),
   ordinaryDraftStore: null as
@@ -243,6 +248,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         connectionStatus:
           state.connectionStatus ??
           (state.connected ? "connected" : "disconnected"),
+        connectionWait: state.connectionWait,
         tasksLoaded: state.tasksLoaded,
         canActivateSuggestion: () => false,
         send: vi.fn(),
@@ -525,6 +531,7 @@ beforeEach(() => {
   state.connected = true;
   state.signedOut = false;
   state.connectionStatus = undefined;
+  state.connectionWait = null;
   state.tasksLoaded = true;
   state.ui = {};
   state.customCss = undefined;
@@ -3940,43 +3947,35 @@ describe("missing numeric tasks", () => {
     expectPlaceholderFrame(renderToString(h(App, {})), "connecting");
   });
 
-  it("explains a delayed connection in the overlay", () => {
-    state.connected = false;
-    state.connectionStatus = "connecting";
-    state.tasksLoaded = false;
-    state.localNotices = {
-      connection_delayed: {
-        level: "warning",
-        description:
-          "Your browser is delaying the connection after earlier failures.",
-        impact: "Close other CyDo tabs or restart the browser.",
-      },
-    };
-
-    const html = renderToString(h(App, {}));
-
-    expect(html).toContain('class="connection-overlay"');
-    expect(html).toContain(
-      "Your browser is delaying the connection after earlier failures.",
-    );
-    expect(html).toContain("Close other CyDo tabs or restart the browser.");
-    expect(html).not.toContain("Connecting…");
-  });
-
   it.each([null, String(tid)])(
-    "shows the protocol mismatch reload action while connecting on route %s",
+    "explains a delayed connection below the stage on route %s",
     (activeTaskId) => {
       state.activeTaskId = activeTaskId;
       state.connected = false;
       state.connectionStatus = "connecting";
       state.tasksLoaded = false;
+      state.connectionWait = { stage: "delayed", since: performance.now() };
+
+      const html = renderToString(h(App, {}));
+
+      expect(html).toContain('class="connection-overlay"');
+      expect(html).toContain("Server is up, opening the live connection…");
+      expect(html).toContain(
+        "CyDo is reachable, but the live connection is taking a long time to open.",
+      );
+      expect(html).toContain("Closing other CyDo tabs can help.");
+    },
+  );
+
+  it.each([null, String(tid)])(
+    "shows only the protocol mismatch reload action while connecting on route %s",
+    (activeTaskId) => {
+      state.activeTaskId = activeTaskId;
+      state.connected = false;
+      state.connectionStatus = "connecting";
+      state.tasksLoaded = false;
+      state.connectionWait = { stage: "delayed", since: performance.now() };
       state.localNotices = {
-        connection_delayed: {
-          level: "warning",
-          description:
-            "Your browser is delaying the connection after earlier failures.",
-          impact: "Close other CyDo tabs or restart the browser.",
-        },
         protocol_mismatch: {
           level: "alert",
           description: "Reloading did not load a matching UI.",
@@ -3990,7 +3989,8 @@ describe("missing numeric tasks", () => {
 
       expect(html).toContain('class="connection-overlay"');
       expect(html).toContain("Reloading did not load a matching UI.");
-      expect(html).not.toContain("Your browser is delaying the connection");
+      expect(html).not.toContain("CyDo is reachable");
+      expect(html).not.toContain("connection-stage");
       expect(html).toMatch(
         /<button[^>]*notice-action-button[^>]*>Reload<\/button>/,
       );
