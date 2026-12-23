@@ -993,7 +993,7 @@ class TransportAdapter
 		if (request.method == "PUT")
 			handleLiveFileWrite(request, conn, response, tid, path);
 		else
-			liveFileLookup_(tid, path, serveSandboxRead(conn, response));
+			liveFileLookup_(tid, path, serveSandboxRead(conn, response, path));
 	}
 
 	private void handleLiveFileWrite(HttpRequest request, HttpServerConnection conn, HttpResponseEx response,
@@ -1181,7 +1181,8 @@ class TransportAdapter
 			});
 	}
 
-	private SandboxReadReady serveSandboxRead(HttpServerConnection conn, HttpResponseEx response)
+	private SandboxReadReady serveSandboxRead(HttpServerConnection conn, HttpResponseEx response,
+		string shownPath = null)
 	{
 		conn.conn.handleReadData = null;
 		return (SandboxReadResult result) {
@@ -1195,6 +1196,10 @@ class TransportAdapter
 				response.headers["Cache-Control"] = "no-store";
 				if (result.etag.length)
 					response.headers["ETag"] = result.etag;
+				// Only a directory listing is JSON; no shown file has that type.
+				if (shownPath !is null && result.mediaType != "application/json")
+					foreach (name, value; shownFileHeaders(shownPath, result.mediaType))
+						response.headers[name] = value;
 				conn.sendResponse(response.serveData(Data(result.bytes), result.mediaType));
 				return;
 			case SandboxReadStatus.taskNotFound:
@@ -2742,6 +2747,7 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 
 	immutable(ubyte)[] bytes = [0x89, 0x50, 0, 0xFF];
 	enum tag = `"sha256-test-tag"`;
+	enum playable = "sandbox allow-same-origin; default-src 'none'; media-src 'self'";
 	enum listing = `{"entries":[],"total":0}`;
 	enum reason = "The task is archived";
 	string[] lookups;
@@ -2772,6 +2778,13 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 				break;
 			case "/missing":
 				ready(SandboxReadResult(SandboxReadStatus.fileNotFound));
+				break;
+			case "/clip.mp4":
+				ready(SandboxReadResult(status: SandboxReadStatus.ok, mediaType: "video/mp4", bytes: bytes, etag: tag));
+				break;
+			case "/data.bin":
+				ready(SandboxReadResult(status: SandboxReadStatus.ok, mediaType: "application/octet-stream",
+					bytes: bytes, etag: tag));
 				break;
 			case "/directory":
 				ready(SandboxReadResult(SandboxReadStatus.ok, "application/json", listing.asBytes));
@@ -2846,6 +2859,25 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 	assert(directory.startsWith("HTTP/1.1 200 ") && directory.endsWith("\r\n\r\n" ~ listing), directory);
 	auto directoryHeaders = directory[0 .. directory.indexOf("\r\n\r\n")].toLower;
 	assert(!directoryHeaders.canFind("\r\netag:"), directoryHeaders);
+	assert(!directoryHeaders.canFind("\r\ncontent-disposition:"), directoryHeaders);
+	assert(directoryHeaders.canFind("\r\ncontent-security-policy: sandbox; default-src 'none'\r\n"),
+		directoryHeaders);
+
+	foreach (name, expected; [
+		"clip.mp4": ["video/mp4", playable, "inline; filename*=utf-8''clip.mp4"],
+		"data.bin": ["application/octet-stream", "sandbox; default-src 'none'",
+			"attachment; filename*=utf-8''data.bin"],
+	])
+	{
+		auto file = exchange("tid=17&path=/" ~ name, true);
+		assert(file.startsWith("HTTP/1.1 200 "), file);
+		auto fileHeaders = file[0 .. file.indexOf("\r\n\r\n") + 2].toLower;
+		assert(fileHeaders.canFind("\r\ncontent-type: " ~ expected[0] ~ "\r\n"), fileHeaders);
+		assert(fileHeaders.canFind("\r\ncontent-security-policy: " ~ expected[1].toLower ~ "\r\n"), fileHeaders);
+		assert(fileHeaders.canFind("\r\ncontent-disposition: " ~ expected[2] ~ "\r\n"), fileHeaders);
+		assert(fileHeaders.canFind("\r\netag: " ~ tag ~ "\r\n"), fileHeaders);
+		assert(file[file.indexOf("\r\n\r\n") + 4 .. $].asBytes == bytes);
+	}
 }
 
 unittest // Git routes validate query parameters before dispatching and preserve lookup results.

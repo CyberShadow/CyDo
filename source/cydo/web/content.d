@@ -1,7 +1,7 @@
 module cydo.web.content;
 
 import core.time : MonoTime, minutes;
-import std.algorithm : all, canFind, splitter;
+import std.algorithm : all, canFind, splitter, startsWith;
 import std.ascii : isAlphaNum, isASCII, isDigit, isHexDigit;
 import std.conv : to;
 import std.path : baseName;
@@ -290,6 +290,25 @@ string[string] wrapperHeaders(string authority)
 private alias encodePathSegment = encodeUrlPart!(c => isAlphaNum(c) || c == '-' || c == '_'
 	|| c == '.' || c == '~');
 
+/// Headers for a regular file served by the live-file route.
+string[string] shownFileHeaders(string path, string mediaType)
+{
+	auto playable = mediaType.startsWith("video/") || mediaType.startsWith("audio/");
+	auto disposition = mediaType == "application/octet-stream" ? "attachment" : "inline";
+	// A media file opened in its own tab needs CyDo's origin, or the browser
+	// sends the media request without the SameSite=Strict login cookie.
+	// Never add allow-scripts: combined with allow-same-origin it would run
+	// file content with CyDo's privileges.
+	return [
+		"Content-Security-Policy": playable
+			? "sandbox allow-same-origin; default-src 'none'; media-src 'self'"
+			: "sandbox; default-src 'none'",
+		"Content-Disposition": disposition ~ "; filename*=UTF-8''" ~ encodePathSegment(path.baseName),
+		"X-Content-Type-Options": "nosniff",
+		"Cache-Control": "no-store",
+	];
+}
+
 string renderWrapper(string authority, string token, string path)
 {
 	auto name = path.baseName;
@@ -466,4 +485,34 @@ unittest
 		"Preview.example", "-preview.example",
 	])
 		assert(!validPreviewHost(host), host);
+}
+
+unittest // Live-file headers never let file content run, and name the download.
+{
+	static struct Case
+	{
+		string mediaType;
+		string policy;
+		string disposition;
+	}
+	enum strict = "sandbox; default-src 'none'";
+	enum playable = "sandbox allow-same-origin; default-src 'none'; media-src 'self'";
+	foreach (test; [
+		Case("video/mp4", playable, "inline"),
+		Case("audio/wav", playable, "inline"),
+		Case("image/png", strict, "inline"),
+		Case("application/pdf", strict, "inline"),
+		Case("text/plain; charset=utf-8", strict, "inline"),
+		Case("application/octet-stream", strict, "attachment"),
+	])
+	{
+		auto headers = shownFileHeaders("/dir/a \"b\"\r\nc\u00e9'.x", test.mediaType);
+		assert(headers["Content-Security-Policy"] == test.policy, test.mediaType);
+		assert(!headers["Content-Security-Policy"].canFind("allow-scripts"), test.mediaType);
+		assert(headers["Content-Disposition"]
+			== test.disposition ~ "; filename*=UTF-8''a%20%22b%22%0D%0Ac%C3%A9%27.x",
+			headers["Content-Disposition"]);
+		assert(headers["X-Content-Type-Options"] == "nosniff");
+		assert(headers["Cache-Control"] == "no-store");
+	}
 }

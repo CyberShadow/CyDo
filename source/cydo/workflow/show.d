@@ -15,7 +15,7 @@ import std.typecons : Nullable;
 import std.utf : validate, UTFException;
 
 import cydo.foundation.json : isOwnedJson, jsonParse, toJson;
-import cydo.foundation.media_type : MediaKind, mediaTypeOf;
+import cydo.foundation.media_type : mediaTypeOf;
 import cydo.foundation.platform.directory : DirectoryChildKind, readFileOrDirectory,
 	validateContentReadPaths;
 import ae.utils.promise : Promise;
@@ -205,14 +205,17 @@ ShownFile classifyShownFile(string path, immutable(ubyte)[] bytes)
 {
 	string mediaType;
 	auto media = mediaTypeOf(path);
-	if (!media.isNull && media.get.kind == MediaKind.image)
+	if (!media.isNull)
 		mediaType = media.get.mediaType;
 	else
 	{
-		try validate(cast(string) bytes);
+		try
+		{
+			validate(cast(string) bytes);
+			mediaType = "text/plain; charset=utf-8";
+		}
 		catch (UTFException)
-			throw new Exception(path ~ " is neither a PNG/JPEG/GIF/WebP image nor UTF-8 text");
-		mediaType = "text/plain; charset=utf-8";
+			mediaType = "application/octet-stream";
 	}
 	return ShownFile(mediaType, bytes, shownFileTag(bytes));
 }
@@ -395,8 +398,6 @@ unittest // Invalid filename bytes survive the JSON round trip as a lossy displa
 
 unittest
 {
-	import std.exception : assertThrown;
-
 	foreach (suffix, mediaType; [
 		"PNG": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
 		"gif": "image/gif", "webp": "image/webp",
@@ -407,7 +408,16 @@ unittest
 		== "text/plain; charset=utf-8");
 	assert(classifyShownFile("text.md", cast(immutable(ubyte)[]) "# Héading")
 		.mediaType == "text/plain; charset=utf-8");
-	assertThrown(classifyShownFile("text.txt", [0xFF]));
+	assert(classifyShownFile("text.txt", [0xFF]).mediaType == "application/octet-stream");
+	assert(classifyShownFile("data.bin", [0xFF]).mediaType == "application/octet-stream");
+	assert(classifyShownFile("empty", null).mediaType == "text/plain; charset=utf-8");
+	foreach (path, mediaType; [
+		"clip.mp4": "video/mp4", "song.wav": "audio/wav", "paper.pdf": "application/pdf",
+	])
+	{
+		assert(classifyShownFile(path, [0xFF]).mediaType == mediaType, path);
+		assert(classifyShownFile(path, cast(immutable(ubyte)[]) "text").mediaType == mediaType, path);
+	}
 }
 
 version (linux)

@@ -2399,13 +2399,13 @@ button.task-bar-title {
   text-decoration: none;
 }
 
-:is(.markdown, .resume-bar, .agent-dialog-form)
+:is(.markdown, .resume-bar, .agent-dialog-form, .live-file-notice)
   a:not(.task-link, .local-file-link-label, .expandable-card-label > a) {
   color: var(--info);
   text-decoration: none;
 }
 
-:is(.markdown, .resume-bar, .agent-dialog-form)
+:is(.markdown, .resume-bar, .agent-dialog-form, .live-file-notice)
   a:not(.task-link, .local-file-link-label, .expandable-card-label > a):hover {
   text-decoration: underline;
 }
@@ -2606,6 +2606,21 @@ button.task-bar-title {
   width: 100%;
   height: 100%;
   border: 0;
+}
+
+/* The native player follows the color scheme, not the theme colors. */
+.live-file-audio {
+  display: block;
+  width: 100%;
+  color-scheme: dark;
+}
+
+[data-theme="light"] .live-file-audio {
+  color-scheme: light;
+}
+
+.live-file-audio::-webkit-media-controls-enclosure {
+  border-radius: 0;
 }
 
 .live-file-image-link {
@@ -3042,6 +3057,16 @@ button.task-bar-title {
   flex: 1;
   overflow: auto;
   padding: 8px;
+}
+
+/* A video shrinks with the Live pane so that its controls stay in view. The
+   4px is its bottom margin; below 150px the pane scrolls instead. */
+.file-viewer .content-viewer-body:has(> div > video) {
+  container-type: size;
+}
+
+.file-viewer .content-viewer-body > div > video {
+  max-height: clamp(150px, 100cqh - 4px, 400px);
 }
 
 .file-viewer .edit-history {

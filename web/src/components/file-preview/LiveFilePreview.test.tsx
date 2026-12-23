@@ -116,6 +116,110 @@ describe("LiveFilePreview", () => {
     ).toBe("data:image/png;base64,iVBORw0KGgo=");
   });
 
+  async function showUnread(path: string, headers: Record<string, string>) {
+    const response = new Response(new Uint8Array([0xff]), { headers });
+    const cancel = vi.spyOn(response.body!, "cancel");
+    const reads = (["text", "blob", "arrayBuffer", "json"] as const).map(
+      (method) => vi.spyOn(response, method),
+    );
+    const held = heldResponse(response);
+    stubFetch().mockReturnValue(held.pending);
+    const root = await mountPreview(path);
+    await reportIntersection();
+    await held.deliver();
+    await actPoll({
+      description: `preview of ${path}`,
+      ready: () => !root.textContent.includes("Loading…"),
+    });
+    expect(cancel).toHaveBeenCalledOnce();
+    for (const read of reads) expect(read).not.toHaveBeenCalled();
+    return root;
+  }
+
+  it.each([
+    ["video", "video/mp4", "/x/a.mp4", "tool-result-image"],
+    ["audio", "audio/wav", "/x/a.wav", "live-file-audio"],
+  ])(
+    "plays %s from the versioned live-file URL",
+    async (element, mediaType, path, className) => {
+      const root = await showUnread(path, {
+        "Content-Type": mediaType,
+        ETag: '"sha256-abc"',
+      });
+      const player = root.querySelector(element)!;
+      expect(player.getAttribute("src")).toBe(
+        `/_/api/live-file?tid=7&path=${encodeURIComponent(path)}&version=%22sha256-abc%22`,
+      );
+      expect(player.getAttribute("preload")).toBe("metadata");
+      expect(player.hasAttribute("controls")).toBe(true);
+      expect(player.className).toBe(className);
+    },
+  );
+
+  it("offers a download when the browser cannot play a file", async () => {
+    const root = await showUnread("/x/a.mp4", {
+      "Content-Type": "video/mp4",
+      ETag: '"sha256-abc"',
+    });
+    await act(() => {
+      root.querySelector("video")!.dispatchEvent(new Event("error"));
+    });
+    expect(root.querySelector("video")).toBeNull();
+    expect(root.textContent).toContain("Cannot play this file in the browser");
+    const link = root.querySelector("a")!;
+    expect(link.getAttribute("href")).toBe(
+      "/_/api/live-file?tid=7&path=%2Fx%2Fa.mp4",
+    );
+    expect(link.getAttribute("download")).toBe("a.mp4");
+  });
+
+  it.each([
+    ["application/pdf", "/x/a.pdf", "PDF document, 2 MiB", "Open"],
+    ["application/octet-stream", "/x/a.bin", "Binary file, 2 MiB", "Download"],
+  ])(
+    "describes a %s response and links to it",
+    async (mediaType, path, label, action) => {
+      const root = await showUnread(path, {
+        "Content-Type": mediaType,
+        "Content-Length": "2097152",
+      });
+      expect(root.textContent).toBe(`${label} ${action}`);
+      const link = root.querySelector("a")!;
+      expect(link.getAttribute("href")).toBe(
+        `/_/api/live-file?tid=7&path=${encodeURIComponent(path)}`,
+      );
+      expect(link.getAttribute("target")).toBe(
+        action === "Open" ? "_blank" : null,
+      );
+      expect(link.getAttribute("download")).toBe(
+        action === "Download" ? "a.bin" : null,
+      );
+    },
+  );
+
+  it("omits an unknown size", async () => {
+    const root = await showUnread("/x/a.bin", {
+      "Content-Type": "application/octet-stream",
+    });
+    expect(root.textContent).toBe("Binary file Download");
+  });
+
+  it.each([404, 422])(
+    "shows no player for a media file that answers %s",
+    async (status) => {
+      const held = heldResponse(new Response("gone", { status }));
+      stubFetch().mockReturnValue(held.pending);
+      const root = await mountPreview("/x/a.mp4");
+      await reportIntersection();
+      await held.deliver();
+      await actPoll({
+        description: "unavailable media file",
+        ready: () => root.textContent.includes("Unavailable: gone"),
+      });
+      expect(root.querySelector("video")).toBeNull();
+    },
+  );
+
   it("renders HTML in the trusted wrapper and toggles to highlighted source", async () => {
     const source = "<h1>Local gallery</h1>";
     const held = heldResponse(new Response(source));

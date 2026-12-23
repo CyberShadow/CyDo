@@ -245,9 +245,9 @@ unittest // Live-file lookup reads through the task's existing launch.
 	assert(missingResult.status == SandboxReadStatus.fileNotFound, missingResult.reason);
 
 	auto binaryResult = lookup(binary);
-	assert(binaryResult.status == SandboxReadStatus.unavailable);
-	assert(binaryResult.reason == binary ~ " is neither a PNG/JPEG/GIF/WebP image nor UTF-8 text",
-		binaryResult.reason);
+	assert(binaryResult.status == SandboxReadStatus.ok, binaryResult.reason);
+	assert(binaryResult.mediaType == "application/octet-stream");
+	assert(binaryResult.bytes == [cast(ubyte) 0xFF]);
 
 	auto markdownResult = lookup(markdown);
 	assert(markdownResult.status == SandboxReadStatus.ok, markdownResult.reason);
