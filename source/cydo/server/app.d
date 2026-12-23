@@ -875,7 +875,7 @@ class App : CatalogObserver
 		taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 			projectRepo: path => projectRepos.lookup(path),
 			actionRefusals: (ref TaskData task) => currentTaskRefusals(task),
-			attachExtensionDialogs: &workflowTools.attachExtensionDialogs,
+			attachAgentDialogs: &workflowTools.attachAgentDialogs,
 			pauseAvailabilityChanged: &schedulePauseAvailability,
 			nativeTitleObserved: (int tid, string title) => derivedTextJobs.adoptNativeTitle(tid, title),
 			publishPauseChange: (int tid) {

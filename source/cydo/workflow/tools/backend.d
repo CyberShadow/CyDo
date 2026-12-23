@@ -31,7 +31,7 @@ import ae.utils.vec : Vec;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
 
-import cydo.agent.session : AgentDialog, ExtensionDialogSession, SubmissionOutcome, isSubmissionDeliveryFailure;
+import cydo.agent.session : AgentDialog, AgentDialogSession, SubmissionOutcome, isSubmissionDeliveryFailure;
 import cydo.domain.tasks.model : submitThroughWake;
 import cydo.agent.terminal : TerminalProcess;
 import cydo.domain.policy.permissions : PermissionDecision, PermissionEscalation, PermissionPrompt,
@@ -2329,7 +2329,7 @@ public:
 		host_.persistNeedsAttention(tid, task.needsAttention);
 	}
 
-	void attachExtensionDialogs(int tid, ExtensionDialogSession session)
+	void attachAgentDialogs(int tid, AgentDialogSession session)
 	{
 		if (agentDialogs_ is null)
 			agentDialogs_ = new AgentDialogs;

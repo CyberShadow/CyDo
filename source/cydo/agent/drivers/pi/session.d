@@ -69,7 +69,7 @@ private struct PiConnection
 	void delegate() signalScopeKill;
 }
 
-final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialogSession, LiveSwitchSession
+final class PiSession : AgentSession, AbortedToolCallCorrection, AgentDialogSession, LiveSwitchSession
 {
 	mixin OpenedModelReport;
 

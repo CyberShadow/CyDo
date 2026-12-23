@@ -2,7 +2,7 @@ module cydo.workflow.tools.agent_dialogs;
 
 import ae.sys.timing : TimerTask, setTimeout;
 import core.time : msecs;
-import cydo.agent.session : AgentDialog, agentDialogNowMs, AgentDialogOutcome, ExtensionDialogSession;
+import cydo.agent.session : AgentDialog, agentDialogNowMs, AgentDialogOutcome, AgentDialogSession;
 import cydo.protocol : AgentDialogKind, AgentDialogMessage, AgentDialogPayload, AgentDialogResponseRequest,
 	AgentDialogResult;
 import std.algorithm : canFind, countUntil;
@@ -14,7 +14,7 @@ final class AgentDialogs
 	private struct Entry
 	{
 		AgentDialog dialog;
-		ExtensionDialogSession session;
+		AgentDialogSession session;
 		TimerTask timer;
 	}
 
@@ -25,7 +25,7 @@ final class AgentDialogs
 		return (tid in queues) !is null;
 	}
 
-	void add(int tid, ExtensionDialogSession session, AgentDialog dialog)
+	void add(int tid, AgentDialogSession session, AgentDialog dialog)
 	{
 		auto queue = queues.get(tid, null);
 		assert(queue.countUntil!(entry => entry.dialog.id == dialog.id) < 0);

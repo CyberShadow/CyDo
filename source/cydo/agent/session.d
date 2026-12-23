@@ -303,7 +303,7 @@ struct AgentDialogOutcome
 	string value;
 }
 
-interface ExtensionDialogSession
+interface AgentDialogSession
 {
 	@property void onDialogRequested(void delegate(AgentDialog) handler);
 	@property void onDialogSettled(void delegate(string id) handler);

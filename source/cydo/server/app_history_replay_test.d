@@ -2383,7 +2383,7 @@ unittest
 	f.pipeline.host_.taskState = &f.app.taskState;
 	auto pi = new FakePi;
 	pi.finishStartup();
-	f.app.workflowTools.attachExtensionDialogs(f.tid, pi.session);
+	f.app.workflowTools.attachAgentDialogs(f.tid, pi.session);
 
 	auto start = f.open();
 	f.disconnectHistory();
@@ -2423,7 +2423,7 @@ unittest
 	app.clientHub.addAttention(attention);
 	auto pi = new FakePi;
 	pi.finishStartup();
-	app.workflowTools.attachExtensionDialogs(tid, pi.session);
+	app.workflowTools.attachAgentDialogs(tid, pi.session);
 	pi.event(`{"type":"extension_ui_request","method":"confirm","id":"prompt","title":"Confirm"}`);
 	drainNextTicks();
 	assert(attention.sent.length == 1 && jsonParse!TaskAttentionMessage(attention.sent[0]).needsAttention);

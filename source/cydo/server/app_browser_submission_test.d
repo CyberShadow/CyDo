@@ -2858,7 +2858,7 @@ unittest
 			{
 				dialog = new FakePi;
 				dialog.finishStartup();
-				app.workflowTools.attachExtensionDialogs(tid, dialog.session);
+				app.workflowTools.attachAgentDialogs(tid, dialog.session);
 				dialog.event(`{"type":"extension_ui_request","method":"confirm","id":"matrix-dialog","title":"Confirm"}`);
 			}
 			else

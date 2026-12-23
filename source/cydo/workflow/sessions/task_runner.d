@@ -42,7 +42,7 @@ import cydo.agent.process : ExecFailure;
 public import cydo.agent.process : SandboxedCommandResult;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
-import cydo.agent.session : unsupportedImageInput, InputState, AgentDialog, AgentDialogOutcome, ExtensionDialogSession, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, ReturnCause, McpStatusSession, NativeHistoryMutationSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
+import cydo.agent.session : unsupportedImageInput, InputState, AgentDialog, AgentDialogOutcome, AgentDialogSession, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, ReturnCause, McpStatusSession, NativeHistoryMutationSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionStartSuperseded, SessionSubmissionCancelled, SubmissionOutcome, ReportedStartFailure, TaskWakeFailed, ToolPermissionRequest, LiveSwitchSession, NativeModelRefusal;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
@@ -956,7 +956,7 @@ struct TaskSessionRunnerHost
 	ProjectRepoResolution delegate(string projectPath) projectRepo;
 	TaskActionRefusals delegate(ref TaskData) actionRefusals;
 	Promise!LaunchGitProbes delegate(LaunchGitProbes delegate()) runLaunchProbe;
-	void delegate(int, ExtensionDialogSession) attachExtensionDialogs;
+	void delegate(int, AgentDialogSession) attachAgentDialogs;
 	RuntimeDirBase runtimeBase;
 	Nullable!(string[]) bwrapCandidates;
 	void delegate(int, PlanUsageSource, string, AgentDriver) usageSessionStarted;
@@ -3624,7 +3624,7 @@ public:
 		task.requestTurnEnd();
 		notifyOutboxStop(tid);
 		queue.supersedeQueuedUserWakes();
-		if (auto dialogs = cast(ExtensionDialogSession) session)
+		if (auto dialogs = cast(AgentDialogSession) session)
 			dialogs.cancelDialogsForEnd();
 		if (auto routes = tid in resourceSessions_)
 			foreach (child; (*routes).keys)
@@ -5075,9 +5075,9 @@ public:
 
 		if (auto pi = cast(PiSession) session)
 			pi.onIdleChanged = () => publishMappedSessionHistoryOperations(tid, session);
-		if (auto dialogs = cast(ExtensionDialogSession) session)
-			if (host_.attachExtensionDialogs)
-				host_.attachExtensionDialogs(tid, dialogs);
+		if (auto dialogs = cast(AgentDialogSession) session)
+			if (host_.attachAgentDialogs)
+				host_.attachAgentDialogs(tid, dialogs);
 
 		auto sharedTmpRun = started.sharedTmpRun;
 		session.onExit = (int exitCode) {
@@ -10460,7 +10460,7 @@ unittest
 		});
 }
 
-version (unittest) private final class EndDialogTestSession : YieldGateTestSession, ExtensionDialogSession
+version (unittest) private final class EndDialogTestSession : YieldGateTestSession, AgentDialogSession
 {
 	int cancellations;
 	@property void onDialogRequested(void delegate(AgentDialog) handler) {}

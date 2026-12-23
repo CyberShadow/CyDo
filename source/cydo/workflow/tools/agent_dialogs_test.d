@@ -3,7 +3,7 @@ module cydo.workflow.tools.agent_dialogs_test;
 version (unittest):
 
 import ae.net.asockets : socketManager;
-import cydo.agent.session : AgentDialog, AgentDialogOutcome, ExtensionDialogSession;
+import cydo.agent.session : AgentDialog, AgentDialogOutcome, AgentDialogSession;
 import core.time : Duration;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, PermissionSettings;
 import cydo.domain.tasks.model : PendingPermission, TaskData;
@@ -13,7 +13,7 @@ import cydo.protocol : TaskStatus, AgentDialogKind, AgentDialogMessage, AgentDia
 import cydo.workflow.tools.backend : makeTestWorkflowToolsBackend,
 	WorkflowToolsBackend, WorkflowToolsHost;
 
-private final class DialogSession : ExtensionDialogSession
+private final class DialogSession : AgentDialogSession
 {
 	void delegate(AgentDialog) request;
 	void delegate(string) settle;
@@ -66,7 +66,7 @@ private final class DialogTest
 		host.clearPermissionPrompt = (int id) {};
 		backend = makeTestWorkflowToolsBackend(host);
 		session = new DialogSession;
-		backend.attachExtensionDialogs(tid, session);
+		backend.attachAgentDialogs(tid, session);
 	}
 
 	void respond(string id, AgentDialogResult result, string value = null, int taskId = tid)
