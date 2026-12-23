@@ -52,7 +52,7 @@ import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsag
 import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.foundation.system.framing : isSystemFramed, ParsedSystemFraming,
 	stripTaskSystemPromptWrapper, tryParseSystemFraming;
-import cydo.foundation.system.known_messages : KnownSystemMessageKind, KnownSystemMessageMatch,
+import cydo.foundation.system.known_messages : isHarnessFramed, KnownSystemMessageKind, KnownSystemMessageMatch,
 	tryKnownSystemMessageMatch;
 import cydo.foundation.text.title : truncateTitle;
 import cydo.protocol;
@@ -115,7 +115,7 @@ private final class AgyCutTracker
 	HistoryBoundary takeUserBoundary(string text, bool steering = false)
 	{
 		scope (exit) clear();
-		if (step_.length > 0 && !steering && !isSystemFramed(systemKeyword_, text))
+		if (step_.length > 0 && !steering && !isHarnessFramed(systemKeyword_, text))
 			return HistoryBoundary("before:" ~ step_, HistoryBoundaryKind.user);
 		return HistoryBoundary.init;
 	}
@@ -5201,6 +5201,8 @@ unittest
 @("Antigravity system-framed prompts consume the prior cut without exposing it")
 unittest
 {
+	import cydo.foundation.system.known_messages : wrapKnownSystemMessage;
+
 	auto dir = TestDir("agy-boundary-system");
 	auto f = new AgyLifecycleFixture(dir.path);
 	scope (exit) f.assertWritesComplete();
@@ -5211,8 +5213,17 @@ unittest
 	stream.prompt("[SYSTEM: Task prompt: a -> b]\n\nreply with \"ONE\"\n\n  two \n\n[/SYSTEM]");
 	f.reply(agyEndTurn);
 	stream.prompt("next");
+	stream.assistant("ready", "step-3");
 	f.reply(agyEndTurn);
-	stream.check(["user ", "root stop through:step-1", "user ", "user "]);
+	stream.prompt(wrapKnownSystemMessage("SYSTEM", KnownSystemMessageKind.waitEnded, "body"));
+	stream.assistant("ready", "step-5");
+	f.reply(agyEndTurn);
+	stream.prompt(wrapKnownSystemMessage("SYSTEM", KnownSystemMessageKind.waitEndedByUser, "body"));
+	f.reply(agyEndTurn);
+	stream.prompt(wrapKnownSystemMessage("SYSTEM", KnownSystemMessageKind.waitEndedByMessage, "body"));
+	f.reply(agyEndTurn);
+	stream.check(["user ", "root stop through:step-1", "user ", "user ", "root stop through:step-3",
+		"user ", "root stop through:step-5", "user before:step-5", "user "]);
 }
 
 @("Antigravity adds a boundary to a steer only on cold replay")

@@ -16,7 +16,7 @@ import cydo.agent.drivers.codex.app_server : extractCodexErrorMessage;
 import cydo.agent.drivers.codex.rollout : extractCommandInput;
 import cydo.agent.drivers.codex.user_message : isCodexContextualFragment, isCodexPermissionsInstructionsText;
 import cydo.agent.drivers.codex.rpc : ItemCompletedParams, ItemStartedParams, SO, Sourced, ThreadItem, ThreadItemEntry, ThreadMetadata, Turn;
-import cydo.foundation.system.framing : isSystemFramed;
+import cydo.foundation.system.known_messages : isHarnessFramed;
 import cydo.foundation.text.title : truncateTitle;
 import cydo.protocol : CollabAgentInput, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
 	ItemCompletedEvent, ItemResultEvent, ItemStartedEvent, SessionCompactedEvent,
@@ -696,7 +696,7 @@ TranslatedEvent[] translateThreadHistory(Sourced!ThreadMetadata thread, Sourced!
 
 					ev.is_meta = isCodexPermissionsInstructionsText(text) || ev.content.any!(
 						block => block.type == "text" && isCodexContextualFragment(block.text));
-					attachUserBoundary(ev, turn.id, ev.is_meta || isSystemFramed(systemKeyword, text),
+					attachUserBoundary(ev, turn.id, ev.is_meta || isHarnessFramed(systemKeyword, text),
 						seenUserMessage);
 					events ~= TranslatedEvent(toJson(ev), rawItem, ts);
 					foreach (event; unrecognized)
@@ -1212,6 +1212,8 @@ unittest
 
 unittest
 {
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
+
 	auto turns = ascendingTurns(nineTurnTurnsPage)[0 .. 2];
 	auto page = pageItems(nineTurnItemsPage);
 	auto openers = [page[0], page[3]];
@@ -1226,6 +1228,21 @@ unittest
 		"user [" ~ ordinary ~ "] user=before:T2",
 		"turn success",
 	]);
+
+	foreach (noticeKind; [KnownSystemMessageKind.waitEnded, KnownSystemMessageKind.waitEndedByMessage])
+	{
+		const notice = wrapKnownSystemMessage("CYDO", noticeKind, "body");
+		const byUser = wrapKnownSystemMessage("CYDO", KnownSystemMessageKind.waitEndedByUser, "body");
+		openers[0].value.item.content = jsonParse!SO(`[{"type":"text","text":` ~ toJson(notice) ~ `}]`);
+		openers[1].value.item.content = jsonParse!SO(`[{"type":"text","text":` ~ toJson(byUser) ~ `}]`);
+		assertOutline(outline(translateThreadHistory(fixtureThread(), turns, openers, "CYDO"), turns), [
+			"session/init",
+			"user [" ~ notice ~ "]",
+			"turn success",
+			"user [" ~ byUser ~ "] user=before:T2",
+			"turn success",
+		]);
+	}
 }
 
 unittest

@@ -12,8 +12,8 @@ import cydo.agent.contract : ResourceDiscovery, TaskResource;
 import cydo.agent.sdk : SdkEvent;
 import cydo.agent.session : AgentSubmissionReceipt;
 import cydo.agent.session_output : SessionOutput;
-import cydo.foundation.system.framing : isSystemFramed, ParsedSystemFraming, tryParseSystemFraming;
-import cydo.foundation.system.known_messages : KnownSystemMessageKind, KnownSystemMessageMatch,
+import cydo.foundation.system.framing : ParsedSystemFraming, tryParseSystemFraming;
+import cydo.foundation.system.known_messages : isHarnessFramed, KnownSystemMessageKind, KnownSystemMessageMatch,
 	systemMessageSubject, tryKnownSystemMessageMatch;
 import cydo.protocol : AgentNoticeEvent, CompactMetadata, ContentBlock, CydoMeta, HistoryBoundary, HistoryBoundaryKind,
 	ItemCompletedEvent, ItemDeltaEvent, ItemResultEvent, ItemStartedEvent, ProcessStderrEvent,
@@ -431,7 +431,7 @@ struct CopilotHistoryCore
 				runOpening = RunOpening.prompt;
 				openingId = event.id;
 				if (!projectionAgent.length
-					&& (!isSystemFramed(systemKeyword, message.content) || hasCorrectionSubject(message.content)))
+					&& (!isHarnessFramed(systemKeyword, message.content) || hasCorrectionSubject(message.content)))
 					user.history_boundary = HistoryBoundary(event.id, HistoryBoundaryKind.user);
 			}
 			rows ~= withEvent(source, user);

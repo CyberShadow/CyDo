@@ -5674,6 +5674,17 @@ unittest
 		assert(visible.length == 2 && jsonParse!TurnResultEvent(visible[0].translated).type == "turn/result");
 		assert(jsonParse!ItemStartedEvent(visible[1].translated).history_boundary
 			== HistoryBoundary("prompt", HistoryBoundaryKind.user));
+
+		auto notice = replay.translateHistoryLine(`{"type":"user.message","id":"notice","data":{"content":`
+			~ toJson(wrapKnownSystemMessage(keyword, KnownSystemMessageKind.waitEnded, "body")) ~ `}}`, 3);
+		assert(jsonParse!ItemStartedEvent(notice[$ - 1].translated).history_boundary == HistoryBoundary.init);
+		auto byUser = replay.translateHistoryLine(`{"type":"user.message","id":"by-user","data":{"content":`
+			~ toJson(wrapKnownSystemMessage(keyword, KnownSystemMessageKind.waitEndedByUser, "body")) ~ `}}`, 4);
+		assert(jsonParse!ItemStartedEvent(byUser[$ - 1].translated).history_boundary
+			== HistoryBoundary("by-user", HistoryBoundaryKind.user));
+		auto byMessage = replay.translateHistoryLine(`{"type":"user.message","id":"by-message","data":{"content":`
+			~ toJson(wrapKnownSystemMessage(keyword, KnownSystemMessageKind.waitEndedByMessage, "body")) ~ `}}`, 5);
+		assert(jsonParse!ItemStartedEvent(byMessage[$ - 1].translated).history_boundary == HistoryBoundary.init);
 	}
 }
 

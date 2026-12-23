@@ -17,7 +17,7 @@ import cydo.agent.drivers.codex.rpc : rpcResult, Sourced, ThreadItemEntry, Threa
 	ThreadTurnsListParams, ThreadTurnsListResult, Turn;
 import cydo.agent.drivers.codex.thread_items : attachUserBoundary, codexChildTitle, translateThreadHistory;
 import cydo.agent.contract : ResourceDiscovery, ResourceRunState, TaskResource;
-import cydo.foundation.system.framing : isSystemFramed;
+import cydo.foundation.system.known_messages : isHarnessFramed;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ItemStartedEvent,
 	TaskResourceKind, TranslatedEvent, TurnStopEvent, translatedEventAs;
 
@@ -247,7 +247,7 @@ TranslatedEvent[] decodeLegacyRollout(string content, string systemKeyword,
 		{
 			auto user = translatedEventAs!ItemStartedEvent(events[pendingUser].translated);
 			attachUserBoundary(user, turnId,
-				user.is_meta || isSystemFramed(systemKeyword, pendingUserText), seenUserMessage);
+				user.is_meta || isHarnessFramed(systemKeyword, pendingUserText), seenUserMessage);
 			events[pendingUser].translated = toJson(user);
 		}
 		pendingUser = -1;
@@ -367,6 +367,7 @@ unittest
 unittest
 {
 	import std.array : join;
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
 
 	void checkOpener(string text, HistoryBoundary boundary)
 	{
@@ -384,6 +385,10 @@ unittest
 
 	checkOpener("[CYDO: Task prompt: x]\n\nbody\n\n[/CYDO]", HistoryBoundary.init);
 	checkOpener("[SYSTEM: not ours]",
+		HistoryBoundary("before:" ~ legacyRolloutFirstTurn, HistoryBoundaryKind.user));
+	foreach (kind; [KnownSystemMessageKind.waitEnded, KnownSystemMessageKind.waitEndedByMessage])
+		checkOpener(wrapKnownSystemMessage("CYDO", kind, "body"), HistoryBoundary.init);
+	checkOpener(wrapKnownSystemMessage("CYDO", KnownSystemMessageKind.waitEndedByUser, "body"),
 		HistoryBoundary("before:" ~ legacyRolloutFirstTurn, HistoryBoundaryKind.user));
 }
 

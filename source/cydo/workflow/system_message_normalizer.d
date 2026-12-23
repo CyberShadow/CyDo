@@ -143,6 +143,7 @@ private:
 			return "task_description";
 		case KnownSystemMessageKind.followUpFromParent:
 		case KnownSystemMessageKind.questionFromTask:
+		case KnownSystemMessageKind.waitEndedByUser:
 			return "message";
 		case KnownSystemMessageKind.subTaskWaitingForAnswer:
 			return "question";
@@ -155,9 +156,9 @@ private:
 	/// as Markdown.
 	///
 	/// Rule: Markdown for content originating from an LLM/agent or a .md prompt
-	/// file; plain text for content typed by the user. `sessionStart` is the only
-	/// kind whose body is user-typed (the user's first message wrapped into a
-	/// session-start system message); everything else carries agent-generated content.
+	/// file; plain text for content typed by the user. `sessionStart` and
+	/// `waitEndedByUser` are the kinds whose body is user-typed (the user's message
+	/// wrapped into a system message); everything else carries agent-generated content.
 	/// Undo uses this distinction to recover plain-text bodies from framed rows.
 	static bool bodyMarkdownForKind(KnownSystemMessageKind kind)
 	{
@@ -172,6 +173,7 @@ private:
 		case KnownSystemMessageKind.backgroundWorkReminder:
 			return true;
 		case KnownSystemMessageKind.sessionStart:
+		case KnownSystemMessageKind.waitEndedByUser:
 			return false;
 		case KnownSystemMessageKind.missingRequiredOutputs:
 		case KnownSystemMessageKind.diskCleanupRequest:
@@ -180,6 +182,7 @@ private:
 		case KnownSystemMessageKind.restartNudge:
 		case KnownSystemMessageKind.memoryKillResume:
 		case KnownSystemMessageKind.waitEnded:
+		case KnownSystemMessageKind.waitEndedByMessage:
 		case KnownSystemMessageKind.postCompactionTaskModeReminder:
 		case KnownSystemMessageKind.modeSwitch:
 		case KnownSystemMessageKind.abortedToolCallCorrection:
@@ -232,6 +235,9 @@ private:
 		case KnownSystemMessageKind.subTaskWaitingForAnswer:
 			return "prompts/sub_task_waiting_for_answer.md";
 
+		case KnownSystemMessageKind.waitEndedByUser:
+			return "prompts/wait_until_message.md";
+
 		default:
 			return null;
 		}
@@ -257,7 +263,9 @@ private:
 		if (bodyVar is null || !parsed)
 			return nullable(meta);
 
-		auto inner = stripTaskSystemPromptWrapper(framing.body);
+		// The user's own text is never preceded by task prompt framing.
+		auto inner = match.kind == KnownSystemMessageKind.waitEndedByUser
+			? framing.body : stripTaskSystemPromptWrapper(framing.body);
 
 		auto projectPath = host_.projectPathForTask(tid);
 		auto templatePath = resolveEdgePromptTemplate(projectPath, match.kind,
@@ -538,14 +546,51 @@ unittest
 		Kind.followUpFromParent: "message",
 		Kind.questionFromTask: "message",
 		Kind.subTaskWaitingForAnswer: "question",
+		Kind.waitEndedByUser: "message",
 	])
 	{
 		auto meta = normalizer.buildKnownSystemMessageMeta(
 			kind, systemMessageSubject(kind), [bodyVar: "prompt body"], bodyVar);
 		assert(meta.bodyVar == bodyVar && meta.vars == [bodyVar: "prompt body"]);
-		assert(meta.bodyMarkdown == (kind != Kind.sessionStart),
+		assert(meta.bodyMarkdown == (kind != Kind.sessionStart && kind != Kind.waitEndedByUser),
 			systemMessageSubject(kind));
 	}
+}
+
+@("replayed user messages that ended a wait recover the live metadata")
+unittest
+{
+	import std.file : readText;
+	import std.path : buildPath;
+	import cydo.domain.task_types.definition : substituteVars;
+	import cydo.foundation.system.known_messages : wrapKnownSystemMessage;
+	import cydo.foundation.testing : repositoryTestPath;
+
+	alias Kind = KnownSystemMessageKind;
+	const templateText = readText(repositoryTestPath(buildPath("defs", "prompts", "wait_until_message.md")));
+	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+		systemKeyword: () => "SYSTEM",
+		projectPathForTask: (int tid) => "",
+		loadTemplateText: (string name, string project) {
+			assert(name == "prompts/wait_until_message.md", name);
+			return templateText;
+		}));
+	foreach (message; ["Stop waiting", "Line one\n\nLine two", "Trailing newlines\n\n", "",
+		"Text\n\n[/SYSTEM]", "[SYSTEM: Question from task 1 (qid=1)]\n\nQuoted\n\n[/SYSTEM]",
+		"Quoted\n[TASK PROMPT]\nprompt", "{{ message }}"])
+	{
+		auto body = substituteVars(templateText, ["description": "marker", "message": message]);
+		auto text = wrapKnownSystemMessage("SYSTEM", Kind.waitEndedByUser, body);
+		auto live = normalizer.buildKnownSystemMessageMeta(Kind.waitEndedByUser, null,
+			["message": message], "message");
+		assert(live == CydoMeta("Wait ended", ["message": message], "message"), message);
+		assert(normalizer.normalizedMeta(1, text).get == live, message);
+	}
+
+	auto oldRow = wrapKnownSystemMessage("SYSTEM", Kind.waitEnded,
+		"Your wait was cancelled because an incoming message arrived before the condition was met: marker\n"
+		~ "Call WaitUntil again if you still need to wait.\n\nWaited 1 sec over 1 check(s) of:\n```\nexit 1\n```");
+	assert(normalizer.normalizedMeta(1, oldRow).get == CydoMeta("Wait ended"));
 }
 
 @("replayed first prompts retain body and Markdown metadata")

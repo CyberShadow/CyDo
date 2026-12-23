@@ -47,7 +47,7 @@ version (unittest) import ae.net.asockets : ConnectionState, DisconnectType,
 version (unittest) import ae.utils.jsonrpc : JsonRpcRequest;
 version (unittest) import cydo.protocol : TaskDiagnosticEvent;
 
-import cydo.foundation.system.framing : isSystemFramed;
+import cydo.foundation.system.known_messages : isHarnessFramed;
 import cydo.protocol : RawHistorySource;
 import cydo.agent.contract : ActionState, ActionSupport, ResourceDiscovery, TaskResource;
 import cydo.agent.session : ImageInputCapability, unsupportedImageInput, LiveTurnSession, NativeRunHost, NativeRunView,
@@ -3963,7 +3963,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			if (auto turnOutput = turnOutputFor(params.turnId))
 				// The context bootstrap occupies the opener position too.
 				attachUserBoundary(ev, params.turnId, submission.isContextBootstrap
-					|| isSystemFramed(systemKeyword_, submission.text)
+					|| isHarnessFramed(systemKeyword_, submission.text)
 					|| isCodexContextualFragment(submission.text)
 					|| isCodexPermissionsInstructionsText(submission.text), turnOutput.hasUserOpener);
 			auto translated = TranslatedEvent(toJson(ev), rawNotification,
@@ -4661,6 +4661,7 @@ unittest
 
 unittest
 {
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
 	import cydo.protocol : ItemStartedEvent;
 
 	import cydo.foundation.testing : drainNextTicks;
@@ -4764,6 +4765,27 @@ unittest
 	assert(emitted.length == beforeEcho + 1);
 	auto nextOpener = jsonParse!ItemStartedEvent(emitted[$ - 1].translated);
 	assert(nextOpener.history_boundary == HistoryBoundary("before:turn-2", HistoryBoundaryKind.user));
+
+	session.handleTurnCompleted(jsonParse!CompletedNotification(
+		`{"params":{"threadId":"thread","turn":{"id":"turn-2","status":"completed"}}}`).params,
+		"completed");
+	echo("turn-3", wrapKnownSystemMessage("CYDO", KnownSystemMessageKind.waitEnded, "body"));
+	assert(jsonParse!ItemStartedEvent(emitted[$ - 1].translated).history_boundary
+		== HistoryBoundary.init);
+
+	session.handleTurnCompleted(jsonParse!CompletedNotification(
+		`{"params":{"threadId":"thread","turn":{"id":"turn-3","status":"completed"}}}`).params,
+		"completed");
+	echo("turn-4", wrapKnownSystemMessage("CYDO", KnownSystemMessageKind.waitEndedByUser, "body"));
+	assert(jsonParse!ItemStartedEvent(emitted[$ - 1].translated).history_boundary
+		== HistoryBoundary("before:turn-4", HistoryBoundaryKind.user));
+
+	session.handleTurnCompleted(jsonParse!CompletedNotification(
+		`{"params":{"threadId":"thread","turn":{"id":"turn-4","status":"completed"}}}`).params,
+		"completed");
+	echo("turn-5", wrapKnownSystemMessage("CYDO", KnownSystemMessageKind.waitEndedByMessage, "body"));
+	assert(jsonParse!ItemStartedEvent(emitted[$ - 1].translated).history_boundary
+		== HistoryBoundary.init);
 }
 
 unittest

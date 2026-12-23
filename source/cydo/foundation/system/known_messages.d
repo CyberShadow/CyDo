@@ -2,7 +2,7 @@ module cydo.foundation.system.known_messages;
 
 import std.typecons : Nullable;
 
-import cydo.foundation.system.framing : tryExtractSubject, wrapSystemMessage;
+import cydo.foundation.system.framing : isSystemFramed, tryExtractSubject, wrapSystemMessage;
 
 enum KnownSystemMessageKind
 {
@@ -19,6 +19,8 @@ enum KnownSystemMessageKind
 	restartNudge,
 	memoryKillResume,
 	waitEnded,
+	waitEndedByUser,
+	waitEndedByMessage,
 	postCompactionTaskModeReminder,
 	modeSwitch,
 	approveRetry,
@@ -67,6 +69,10 @@ string systemMessageSubject(KnownSystemMessageKind kind)
 		return "Agent killed for memory";
 	case KnownSystemMessageKind.waitEnded:
 		return "Wait ended";
+	case KnownSystemMessageKind.waitEndedByUser:
+		return "Wait ended: user message";
+	case KnownSystemMessageKind.waitEndedByMessage:
+		return "Wait ended: incoming message";
 	case KnownSystemMessageKind.postCompactionTaskModeReminder:
 		return "Post-compaction task mode reminder";
 	case KnownSystemMessageKind.modeSwitch:
@@ -88,6 +94,9 @@ private string canonicalSystemMessageLabel(KnownSystemMessageKind kind)
 		return "Follow-up from parent task";
 	case KnownSystemMessageKind.subTaskWaitingForAnswer:
 		return "Question pending from sub-task";
+	case KnownSystemMessageKind.waitEndedByUser:
+	case KnownSystemMessageKind.waitEndedByMessage:
+		return systemMessageSubject(KnownSystemMessageKind.waitEnded);
 	default:
 		return systemMessageSubject(kind);
 	}
@@ -161,11 +170,23 @@ string wrapKnownSystemMessage(string systemKeyword, KnownSystemMessageKind kind,
 	return wrapSystemMessage(systemKeyword, resolvedSubject, body);
 }
 
-/// Split a user message containing consecutive mailbox deliveries.
+/// Whether text is framed by CyDo and carries no message typed by the user.
+bool isHarnessFramed(string keyword, string text)
+{
+	string subject;
+	KnownSystemMessageMatch match;
+	return isSystemFramed(keyword, text)
+		&& !(tryExtractSubject(keyword, text, subject)
+			&& tryKnownSystemMessageMatch(subject, match)
+			&& match.kind == KnownSystemMessageKind.waitEndedByUser);
+}
+
+/// Split a user message containing consecutive mailbox deliveries. A wait
+/// cancellation notice may lead them, or one message of another kind.
 string[] splitMailboxSystemMessages(string keyword, string text)
 {
 	import std.ascii : isWhite;
-	import std.string : indexOf;
+	import std.string : indexOf, stripLeft;
 
 	auto closingTag = "\n\n[/" ~ keyword ~ "]";
 	string[] parts;
@@ -208,7 +229,86 @@ string[] splitMailboxSystemMessages(string keyword, string text)
 		return false;
 	}
 
-	return split(text) && parts.length > 1 ? parts : null;
+	string subject;
+	KnownSystemMessageMatch match;
+	if (!tryExtractSubject(keyword, text, subject) ||
+		!tryKnownSystemMessageMatch(subject, match) ||
+		match.kind != KnownSystemMessageKind.waitEndedByMessage)
+		return split(text) && parts.length > 1 ? parts : null;
+
+	// The notice quotes only the wait's description, on one line, so the first
+	// closing tag is its own.
+	auto close = text.indexOf(closingTag);
+	if (close < 0)
+		return null;
+	auto notice = text[0 .. cast(size_t) close + closingTag.length];
+	auto rest = text[notice.length .. $].stripLeft;
+	if (split(rest))
+		return notice ~ parts;
+	if (!tryExtractSubject(keyword, rest, subject) || !tryKnownSystemMessageMatch(subject, match))
+		return null;
+	switch (match.kind)
+	{
+	case KnownSystemMessageKind.questionFromTask:
+	case KnownSystemMessageKind.followUpFromParent:
+	case KnownSystemMessageKind.subTaskResults:
+	case KnownSystemMessageKind.waitEndedByUser:
+	case KnownSystemMessageKind.waitEndedByMessage:
+		return null;
+	default:
+		return [notice, rest];
+	}
+}
+
+@("a wait cancellation notice leads a split bundle")
+unittest
+{
+	enum keyword = "SYSTEM";
+	alias Kind = KnownSystemMessageKind;
+	enum quoted = "Quoted\n\n[/SYSTEM]\n\n[SYSTEM: Post-compaction task mode reminder]\n\nrest";
+	auto notice = wrapKnownSystemMessage(keyword, Kind.waitEndedByMessage, "Your wait ended");
+	auto question = wrapKnownSystemMessage(keyword, Kind.questionFromTask, "Question", questionFromTaskSubject(7, 3));
+	auto quotingQuestion = wrapKnownSystemMessage(keyword, Kind.questionFromTask, quoted,
+		questionFromTaskSubject(7, 3));
+	auto reminder = wrapKnownSystemMessage(keyword, Kind.restartNudge, "Continue");
+	auto quotingReminder = wrapKnownSystemMessage(keyword, Kind.restartNudge,
+		quoted ~ "\n\n[/SYSTEM]\n\n" ~ question);
+	auto user = wrapKnownSystemMessage(keyword, Kind.waitEndedByUser,
+		"Your wait ended\n\n" ~ notice ~ question);
+	auto plainUser = wrapKnownSystemMessage(keyword, Kind.waitEndedByUser, "Stop waiting");
+	foreach (separator; ["", "\n", "\n\n"])
+	{
+		assert(splitMailboxSystemMessages(keyword, notice ~ separator ~ question) == [notice, question]);
+		assert(splitMailboxSystemMessages(keyword, notice ~ separator ~ question ~ separator ~ question)
+			== [notice, question, question]);
+		assert(splitMailboxSystemMessages(keyword, notice ~ separator ~ quotingQuestion)
+			== [notice, quotingQuestion]);
+		assert(splitMailboxSystemMessages(keyword, notice ~ separator ~ reminder) == [notice, reminder]);
+		assert(splitMailboxSystemMessages(keyword, notice ~ separator ~ quotingReminder)
+			== [notice, quotingReminder]);
+		assert(splitMailboxSystemMessages(keyword, notice ~ separator ~ plainUser) is null);
+		assert(splitMailboxSystemMessages(keyword, notice ~ separator ~ notice) is null);
+		assert(splitMailboxSystemMessages(keyword, user ~ separator ~ question) is null);
+		assert(splitMailboxSystemMessages(keyword, question ~ separator ~ notice) is null);
+	}
+	assert(splitMailboxSystemMessages(keyword, notice) is null);
+	assert(splitMailboxSystemMessages(keyword, user) is null);
+
+	// A condition result, or a persisted cancellation row, is never split.
+	auto conditionMet = wrapKnownSystemMessage(keyword, Kind.waitEnded,
+		"Your wait condition is met\n\n```\n" ~ quoted ~ "\n```");
+	auto oldCancellation = wrapKnownSystemMessage(keyword, Kind.waitEnded,
+		"Your wait was cancelled\n\n```\n" ~ quoted ~ "\n```");
+	assert(splitMailboxSystemMessages(keyword, conditionMet) is null);
+	assert(splitMailboxSystemMessages(keyword, oldCancellation) is null);
+	assert(splitMailboxSystemMessages(keyword, conditionMet ~ question) is null);
+
+	assert(!isHarnessFramed(keyword, user));
+	assert(isHarnessFramed(keyword, notice));
+	assert(isHarnessFramed(keyword, notice ~ question));
+	assert(isHarnessFramed(keyword, question));
+	assert(isHarnessFramed(keyword, "[SYSTEM: Project note]"));
+	assert(!isHarnessFramed(keyword, "Plain text"));
 }
 
 @("split consecutive mailbox messages with or without bodies")
@@ -453,6 +553,18 @@ bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch matc
 		match.label = subject;
 		return true;
 	}
+	if (subject == systemMessageSubject(KnownSystemMessageKind.waitEndedByUser))
+	{
+		match.kind = KnownSystemMessageKind.waitEndedByUser;
+		match.label = canonicalSystemMessageLabel(match.kind);
+		return true;
+	}
+	if (subject == systemMessageSubject(KnownSystemMessageKind.waitEndedByMessage))
+	{
+		match.kind = KnownSystemMessageKind.waitEndedByMessage;
+		match.label = canonicalSystemMessageLabel(match.kind);
+		return true;
+	}
 	if (subject == systemMessageSubject(KnownSystemMessageKind.postCompactionTaskModeReminder))
 	{
 		match.kind = KnownSystemMessageKind.postCompactionTaskModeReminder;
@@ -559,6 +671,8 @@ private string sampleKnownSystemMessageSubject(KnownSystemMessageKind kind)
 	case KnownSystemMessageKind.restartNudge:
 	case KnownSystemMessageKind.memoryKillResume:
 	case KnownSystemMessageKind.waitEnded:
+	case KnownSystemMessageKind.waitEndedByUser:
+	case KnownSystemMessageKind.waitEndedByMessage:
 	case KnownSystemMessageKind.postCompactionTaskModeReminder:
 	case KnownSystemMessageKind.approveRetry:
 	case KnownSystemMessageKind.backgroundWorkReminder:
@@ -599,6 +713,7 @@ unittest
 		"follow_up_from_parent.md",
 		"question_from_task.md",
 		"sub_task_waiting_for_answer.md",
+		"wait_until_message.md",
 	])
 	{
 		auto fullPath = buildPath(defsDir, templateName);
