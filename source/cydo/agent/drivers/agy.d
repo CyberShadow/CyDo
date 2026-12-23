@@ -584,12 +584,13 @@ package(cydo.agent) final class AgyUpdateTranslator
 
 	private static bool isDaemonCommand(string rawToolName, JSONFragment rawInput)
 	{
-		@JSONPartial static struct RunCommandInput
+		@JSONPartial static struct DaemonInput
 		{
 			bool IsDaemon;
 		}
 
-		return rawToolName == "run_command" && jsonParse!RunCommandInput(rawInput.json).IsDaemon;
+		return (rawToolName == "run_command" || rawToolName == "schedule")
+			&& jsonParse!DaemonInput(rawInput.json).IsDaemon;
 	}
 
 	private static struct AgyToolResult
@@ -5778,6 +5779,7 @@ unittest
 {
 	enum command = `{"sessionUpdate":"tool_call","toolCallId":"command","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"sleep 30"}}`;
 	enum daemon = `{"sessionUpdate":"tool_call","toolCallId":"daemon","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"sleep 30","IsDaemon":true}}`;
+	enum schedule = `{"sessionUpdate":"tool_call","toolCallId":"cron","name":"schedule","status":"in_progress","rawInput":{"CronExpression":"* * * * *","IsDaemon":true}}`;
 	enum completed = `{"sessionUpdate":"tool_call_update","toolCallId":"command","status":"completed","content":[{"type":"content","content":{"type":"text","text":"done"}}]}`;
 
 	static struct Case
@@ -5790,6 +5792,7 @@ unittest
 		Case([command], true),
 		Case([command, completed], false),
 		Case([daemon], false),
+		Case([schedule], false),
 		Case([daemon, command], true),
 	])
 	{

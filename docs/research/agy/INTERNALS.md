@@ -94,17 +94,19 @@ after the owner's reply:
 
 CyDo therefore writes the next prompt at once after a handoff reply only if a
 root tool that started in the current turn is still running, because the turn
-cannot have completed then. A daemon command does not count, and neither does
-a tool that a bare failed update has already closed. Otherwise CyDo waits for
-new current-turn output, and a later update from such a daemon or closed tool
-does not count as that output.
+cannot have completed then. A daemon command or daemon cron job does not
+count, and neither does a tool that a bare failed update has already closed.
+Otherwise CyDo waits for new current-turn output, and a later update from such
+a daemon or closed tool does not count as that output.
 
 **Observed** in task 71835, an ordinary command moved to the background
 (`WaitMsBeforeAsync`) holds the turn: `end_turn` came 7 ms after the
 follow-up output, once the command had finished. A daemon command
 (`IsDaemon: true` in the tool input) does not hold it: `end_turn` came 5 ms
-after the text, about 3.5 s before the command finished. When a daemon
-finishes while agy is idle, agy writes output outside any prompt.
+after the text, about 3.5 s before the command finished. A daemon cron job
+(`schedule` with `IsDaemon: true`) does not hold it either: `end_turn` arrived
+while the job was still open (task 71971). When a daemon finishes while agy is
+idle, agy writes output outside any prompt.
 
 agy 1.5.31 supplied worker-generated `step-N` assistant
 message IDs. Initialize advertised `turnUsage`, and sampled usage updates
