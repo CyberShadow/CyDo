@@ -219,6 +219,18 @@ version (unittest) private enum FirstFailureProbe
 	none, control, openSuccessor, memoryExit,
 }
 
+/// Gate steps that complete through a next-tick batch without any I/O.
+version (unittest) private enum TickStep
+{
+	none, diskOff, diskSetupThrows,
+}
+
+/// What another next-tick handler does before that step's result is accepted.
+version (unittest) private enum TickEvent
+{
+	none, kill, end, userMessage,
+}
+
 version (unittest) private void assertYieldGateRunnerCase(scope ref const(ScopedEnv) gitEnv,
 	string caseName, bool outputsPresent, bool consumerWaiting, bool failedTurn,
 	int exitCode, bool continuation, bool onYield, bool secondExit,
@@ -234,7 +246,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 	FollowUpProbe followUp = FollowUpProbe.none, bool probePause = false,
 	bool bufferedWhilePaused = false, FailedDiskRetryProbe failedDiskRetry = FailedDiskRetryProbe.none,
 	FirstFailureProbe firstFailure = FirstFailureProbe.none, string[]* observations = null,
-	bool deferGitProbe = false)
+	bool deferGitProbe = false, TickStep tickStep = TickStep.none,
+	TickEvent tickEvent = TickEvent.none)
 {
 	import ae.net.asockets : onNextTick, socketManager;
 	import std.algorithm.searching : canFind;
@@ -270,6 +283,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			auto yaml = "task_types:\n"
 				~ "  runner:\n"
 				~ "    model_class: large\n";
+			if (tickStep == TickStep.diskOff)
+				yaml ~= "    disk_cleanup: {on_exit: false}\n";
 			if (onYield)
 				yaml ~= "    on_yield:\n      task_type: next\n      prompt_template: prompts/blank.md\n"
 					~ "  next:\n    model_class: large\n";
@@ -898,6 +913,124 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				runner.spawnTaskSession(2);
 				agent.session = parentSession;
 			}
+			if (tickStep != TickStep.none)
+			{
+				// A consumer-waiting child runs its gates after exit, otherwise on End.
+				const exitPath = consumerWaiting;
+				const setupThrows = tickStep == TickStep.diskSetupThrows;
+				auto task = &tasks[1];
+				auto session = agent.session;
+				const label = caseName ~ (exitPath ? " exit " : " End ") ~ tickStep.to!string;
+				bool interfered;
+				void interfere()
+				{
+					interfered = true;
+					final switch (tickEvent)
+					{
+					case TickEvent.none:
+						break;
+					case TickEvent.kill:
+						assert(runner.killTask(1, true) is null);
+						break;
+					case TickEvent.end:
+						runner.requestTaskEnd(1);
+						break;
+					case TickEvent.userMessage:
+						auto claim = runner.claimTurn(1, TurnPurpose.userWork);
+						if (exitPath)
+							runner.wakeSession(1, (AgentSession target) {
+								task.acceptTurn(claim);
+								return resolve();
+							}).then(() => runner.settleClaim(1, claim, SubmissionOutcome())).ignoreResult();
+						else
+						{
+							// Model the accepted-user mutation performed by App.sendTaskMessage.
+							task.acceptTurn(claim);
+							runner.settleClaim(1, claim, SubmissionOutcome());
+							session.outputCallback(TranslatedEvent(`{"type":"turn/working"}`, null));
+						}
+						break;
+					}
+				}
+
+				session.result();
+				if (exitPath)
+				{
+					drainNextTicks();
+					exitingSharedTmpPath = task.launch.sandbox.sharedTmpPath;
+					diskSetupFailureArmed = setupThrows;
+					session.exit(0);
+					assert(runner.hasPendingExit(1), label);
+				}
+				else
+				{
+					diskSetupFailureArmed = setupThrows;
+					runner.requestTaskEnd(1);
+					assert(1 in runner.endScans_, label);
+				}
+				drainNextTicks();
+
+				void drainBatch()
+				{
+					__traits(getMember, socketManager, "nextTickHandlers").drain();
+				}
+				// The Git result takes two batches to be accepted. These handlers run
+				// ahead of it and put the event into the disk result's batch.
+				onNextTick(socketManager, () {
+					onNextTick(socketManager, () { onNextTick(socketManager, &interfere); });
+				});
+				pendingProbe.fulfill(YieldGitProbes.init);
+				drainBatch();
+				drainBatch();
+				assert(!interfered && !diskSetupFailureArmed, label);
+				assert(diagnostics.length == 0 && deliveries == 0 && failedDeliveries == 0, label);
+				if (exitPath)
+					assert(runner.hasPendingExit(1), label);
+				else
+					assert(1 in runner.endScans_ && !task.processQueue.deadPending, label);
+				drainBatch();
+				assert(interfered, label);
+
+				// End has no session left to close after exit, so the exit result still applies.
+				const applied = tickEvent == TickEvent.none || (exitPath && tickEvent == TickEvent.end);
+				void expectOutcome()
+				{
+					assert(scans == 0 && retries == 0, label);
+					assert(diagnostics == (applied && setupThrows ? ["Disk usage evaluation failed"] : []),
+						label ~ " " ~ diagnostics.to!string);
+					assert((task.status == TaskStatus.failed) == (applied && setupThrows), label);
+					assert(task.failureText == (applied && setupThrows ? diskSetupError : null), label);
+					if (exitPath)
+					{
+						// Kill settles the exit itself. A new message keeps the task running.
+						assert(!runner.hasPendingExit(1), label);
+						assert(failedDeliveries == (applied && setupThrows ? 1 : 0), label);
+						assert(deliveries == (tickEvent == TickEvent.kill || (applied && !setupThrows) ? 1 : 0), label);
+						return;
+					}
+					assert(1 !in runner.endScans_, label);
+					if (tickEvent == TickEvent.userMessage)
+					{
+						assert(task.turns.turnOpen, label);
+						assert(!task.processQueue.deadPending && !session.stdinClosed, label);
+						return;
+					}
+					if (tickEvent == TickEvent.kill)
+					{
+						// Accepting the stale pass would turn the Kill into a user End.
+						assert(!task.processQueue.deadIntentFor(task.sessionIncarnation).userEnd, label);
+					}
+				}
+				expectOutcome();
+				drainNextTicks();
+				expectOutcome();
+				if (!exitPath && (tickEvent == TickEvent.none || tickEvent == TickEvent.end))
+					assert(session.stdinClosed && session.endModes == [EndMode.finishTurn], label);
+				if (exitPath && tickEvent == TickEvent.userMessage)
+					assert(agent.session !is session && runner.sessionForTask(1) is agent.session, label);
+				return;
+			}
+
 			if (endProbe != HeldEndProbe.none)
 			{
 				auto task = &tasks[1];
@@ -989,7 +1122,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				// Process the Git result while leaving the follow-up disk or agent operation pending.
 				void drainProbe()
 				{
-					__traits(getMember, socketManager, "nextTickHandlers").drain();
+					drainNextTicks();
 				}
 
 				final switch (endProbe)
@@ -1441,7 +1574,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				assert(failure && failure.msg == "simulated retry submission failure");
 			}
 			else if (runner.hasPendingExit(1))
-				__traits(getMember, socketManager, "nextTickHandlers").drain();
+				drainNextTicks();
 			if (failBranchProbe)
 			{
 				drainNextTicks();
@@ -1833,6 +1966,46 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			if (!consumerWaiting)
 				assert(checks == 0);
 		});
+}
+
+version (unittest) private void assertTickRace(scope ref const(ScopedEnv) gitEnv,
+	bool exitPath, TickStep step)
+{
+	import std.conv : to;
+	import std.traits : EnumMembers;
+
+	foreach (event; EnumMembers!TickEvent)
+		assertYieldGateRunnerCase(gitEnv, "tick-" ~ event.to!string, true, exitPath, false, 0,
+			false, false, false, deferGitProbe: true, tickStep: step, tickEvent: event,
+			failDiskSetup: step == TickStep.diskSetupThrows);
+}
+
+@("End gates recheck a disabled disk step's result after a next-tick batch")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertTickRace(gitEnv, false, TickStep.diskOff);
+}
+
+@("End gates recheck a disk setup failure after a next-tick batch")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertTickRace(gitEnv, false, TickStep.diskSetupThrows);
+}
+
+@("Exit gates recheck a disabled disk step's result after a next-tick batch")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertTickRace(gitEnv, true, TickStep.diskOff);
+}
+
+@("Exit gates recheck a disk setup failure after a next-tick batch")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertTickRace(gitEnv, true, TickStep.diskSetupThrows);
 }
 
 @("Held End E1 passes the End gates")

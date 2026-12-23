@@ -2058,7 +2058,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				auto before = yieldProbes;
 				app.handleWsMessage(fixture.socket.client, wire);
 				if (yieldProbes != before)
+				{
+					// Stop before the gate retry is delivered.
 					drainSubmissionTick();
+					drainSubmissionTick();
+				}
 				app.taskList.publisher.flush();
 			}
 			void assertEndRefused()

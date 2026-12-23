@@ -4,11 +4,12 @@ import cydo.domain.task_types.definition : OutputType;
 import cydo.domain.tasks.yield_gate : NaggedGates, diskCleanupGate, outputsGate, worktreeBranchGate;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation;
-import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity;
-import cydo.runtime.storage.disk_usage : DiskCategory, maxDiskNixClosures,
+import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity, SharedTmpRuns;
+import cydo.runtime.storage.disk_usage : DiskCategory, SharedTmpBaseline, maxDiskNixClosures,
 	maxDiskNixLinksPerClosure, maxDiskUnmeasuredPaths;
 import cydo.runtime.storage.nix_roots : nixClosureLabel;
 import cydo.workflow.workspace.worktree : WorktreeHeadStatus, worktreeBranchName;
+import ae.utils.promise : Promise;
 import std.typecons : Nullable, nullable;
 import std.algorithm : sort, startsWith;
 import std.conv : to;
@@ -28,6 +29,25 @@ struct GateFinding
 	string gate;
 	GateMessage message;
 	string failureDiagnostic;
+}
+
+struct GateContext
+{
+	int tid;
+	bool isolateFilesystem;
+	immutable(SharedTmpBaseline) baseline;
+	/// Only callable while the evaluation is current.
+	SharedTmpRuns.Run delegate() sharedTmpRun;
+}
+
+struct EndGate
+{
+	string[] ids;
+	Promise!(Nullable!GateFinding) delegate(GateContext) evaluate;
+	/// Failure reason subject when the evaluation itself fails.
+	string failureSubject;
+	/// Completion must stay asynchronous even when every gate has already asked.
+	bool alwaysRuns;
 }
 
 GateFinding missingOutputsFinding(string missing) pure

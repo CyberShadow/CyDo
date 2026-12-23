@@ -19,7 +19,7 @@ version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, rep
 
 import std.traits : EnumMembers;
 import std.conv : to;
-import std.algorithm : canFind;
+import std.algorithm : all, canFind;
 import std.file : exists, isFile, mkdirRecurse, tempDir;
 import std.exception : enforce;
 import std.path : buildPath, dirName, isAbsolute;
@@ -76,7 +76,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.policy.unsandboxed_command : effectiveUnsandboxedCommandExecution,
 	evaluateUnsandboxedCommandExecution, restrictivenessRank;
-import cydo.workflow.sessions.yield_gates : GateFinding, appendYieldNote, checkYieldGates,
+import cydo.workflow.sessions.yield_gates : EndGate, GateContext, GateFinding, appendYieldNote, checkYieldGates,
 	checkDiskCleanupGate, diskCleanupVars, diskCleanupWarranted, DiskCleanupTrigger, shouldRetryYieldGate, evaluateOutputGate,
 	YieldProbeInput, YieldGitProbes;
 import cydo.runtime.storage.disk_usage : DiskScanInput, SharedTmpBaseline, snapshotSharedTmp;
@@ -1604,63 +1604,90 @@ class TaskSessionRunner
 		}
 		assert(task.launch !is null, "End gates run for a task with a live launch");
 		auto sharedTmpPath = task.launch.sandbox.sharedTmpPath;
-		runYieldGates(task, task.launch.sandbox.isolate_filesystem, sharedTmpBaseline(tid), &acceptResult,
-			{
-				removeEndScan(tid);
-				return sharedTmpRuns_.exclusivity(sharedTmpPath, tid);
-			}, () => endTask(tid), (Exception e, string subject) {
+		auto context = GateContext(tid, task.launch.sandbox.isolate_filesystem, sharedTmpBaseline(tid),
+			() => sharedTmpRuns_.current(sharedTmpPath, tid));
+		runYieldGates(endGates(), context, &acceptResult, () => removeEndScan(tid),
+			() => endTask(tid), (Exception e, string subject) {
 			failGateEvaluation(tid, e, subject);
 			endTask(tid);
 		});
 	}
 
-	private void runYieldGates(TaskData* task, bool isolateFilesystem, immutable(SharedTmpBaseline) baseline,
+	private EndGate[] endGates()
+	{
+		return [
+			EndGate([outputsGate, worktreeBranchGate], &evaluateCoreGate, "Pre-yield check failed", true),
+			EndGate([diskCleanupGate], &evaluateDiskCleanupGate, "Disk usage evaluation failed"),
+		];
+	}
+
+	private Promise!(Nullable!GateFinding) evaluateCoreGate(GateContext context)
+	{
+		auto input = yieldProbeInput(context.tid);
+		return host_.runYieldProbe(input, makeYieldProbeJob(input))
+			.then((YieldGitProbes probes) => checkYieldGates(input, probes));
+	}
+
+	private Promise!(Nullable!GateFinding) evaluateDiskCleanupGate(GateContext context)
+	{
+		auto task = requireTask(context.tid, "Yield gates require an existing task");
+		auto config = diskCleanupConfig(task);
+		if (!config.on_exit)
+			return resolve(Nullable!GateFinding.init);
+		auto threshold = config.threshold_bytes;
+		auto paths = diskDisplayPaths(task, context.isolateFilesystem);
+		auto sharedTmpRun = context.sharedTmpRun();
+		return host_.evaluateDiskUsage(context.tid, context.baseline)
+			.then((DiskEvaluation evaluation) => checkDiskCleanupGate(evaluation, threshold,
+				paths.taskDir, paths.temporaryDir, paths.sharedTmpDir, paths.hostTemporaryDir,
+				sharedTmpRun.observedExclusivity));
+	}
+
+	package(cydo) void runYieldGates(EndGate[] gates, GateContext context,
 		void delegate(void delegate() ready) acceptResult,
-		SharedTmpExclusivity delegate() finishChecks,
+		void delegate() finishChecks,
 		void delegate() pass, void delegate(Exception, string) fail)
 	{
-		auto tid = task.tid;
-		assert(!task.paused, "Paused task must not run yield gates");
-		void probeFailed(Exception e)
+		auto tid = context.tid;
+		assert(!requireTask(tid, "Yield gates require an existing task").paused,
+			"Paused task must not run yield gates");
+		void runFrom(size_t index)
 		{
-			acceptResult({
+			if (index == gates.length)
+			{
 				finishChecks();
-				fail(e, "Pre-yield check failed");
-			});
-		}
-		YieldProbeInput input;
-		Promise!YieldGitProbes pendingProbe;
-		try
-		{
-			input = yieldProbeInput(tid);
-			pendingProbe = host_.runYieldProbe(input, makeYieldProbeJob(input));
-		}
-		catch (Exception e)
-		{
-			probeFailed(e);
-			return;
-		}
-		pendingProbe.then((YieldGitProbes probes) {
-			acceptResult({
-				auto current = host_.getTask(tid);
-				auto nagged = current.naggedYieldGates;
-				auto finding = checkYieldGates(input, probes);
-				if (shouldRetryYieldGate(nagged, finding))
-				{
+				pass();
+				return;
+			}
+			auto gate = gates[index];
+			if (!gate.alwaysRuns
+				&& gate.ids.all!(id => host_.getTask(tid).naggedYieldGates.contains(id)))
+				return runFrom(index + 1);
+			void failed(Exception e)
+			{
+				acceptResult({
 					finishChecks();
-					refuseYield(tid, finding.get);
-					return;
-				}
-				if (!diskCleanupConfig(current).on_exit || nagged.contains(diskCleanupGate))
-				{
-					finishChecks();
-					pass();
-					return;
-				}
-				runDiskCleanupGate(current, isolateFilesystem, baseline,
-					acceptResult, finishChecks, pass, fail);
-			});
-		}, &probeFailed).except(&failFast).ignoreResult();
+					fail(e, gate.failureSubject);
+				});
+			}
+			Promise!(Nullable!GateFinding) pending;
+			try
+				pending = gate.evaluate(context);
+			catch (Exception e)
+				pending = reject!(Nullable!GateFinding)(e);
+			pending.then((Nullable!GateFinding finding) {
+				acceptResult({
+					if (shouldRetryYieldGate(host_.getTask(tid).naggedYieldGates, finding))
+					{
+						finishChecks();
+						refuseYield(tid, finding.get);
+					}
+					else
+						runFrom(index + 1);
+				});
+			}, &failed).except(&failFast).ignoreResult();
+		}
+		runFrom(0);
 	}
 
 	void refreshDailyDiskCleanup()
@@ -1769,45 +1796,6 @@ class TaskSessionRunner
 		auto task = requireTask(tid, "Disk display paths require an existing task");
 		assert(task.launch !is null, "Disk display paths are read for a task with a live launch");
 		return diskDisplayPaths(task, task.launch.sandbox.isolate_filesystem);
-	}
-
-	private void runDiskCleanupGate(TaskData* task, bool isolateFilesystem, immutable(SharedTmpBaseline) baseline,
-		void delegate(void delegate() ready) acceptResult,
-		SharedTmpExclusivity delegate() finishChecks,
-		void delegate() pass, void delegate(Exception, string) fail)
-	{
-		auto tid = task.tid;
-		long threshold;
-		DiskDisplayPaths paths;
-		Promise!DiskEvaluation evaluationPromise;
-		try
-		{
-			threshold = diskCleanupConfig(task).threshold_bytes;
-			paths = diskDisplayPaths(task, isolateFilesystem);
-			evaluationPromise = host_.evaluateDiskUsage(tid, baseline);
-		}
-		catch (Exception e)
-		{
-			finishChecks();
-			fail(e, "Disk usage evaluation failed");
-			return;
-		}
-		evaluationPromise.then((DiskEvaluation evaluation) {
-			acceptResult({
-				auto exclusivity = finishChecks();
-				auto diskFinding = checkDiskCleanupGate(evaluation, threshold,
-					paths.taskDir, paths.temporaryDir, paths.sharedTmpDir, paths.hostTemporaryDir, exclusivity);
-				if (shouldRetryYieldGate(host_.getTask(tid).naggedYieldGates, diskFinding))
-					refuseYield(tid, diskFinding.get);
-				else
-					pass();
-			});
-		}, (Exception e) {
-			acceptResult({
-				finishChecks();
-				fail(e, "Disk usage evaluation failed");
-			});
-		}).except(&failFast).ignoreResult();
 	}
 
 	private void failGateEvaluation(int tid, Exception e, string subject)
@@ -5404,14 +5392,14 @@ public:
 					tracef("Discarding stale exit gate evaluation for tid=%d token=%s", tid, token);
 					return false;
 				}
-				runYieldGates(current, launch.processLaunch.sandbox.isolate_filesystem,
-					started.sharedBaseline.get, (void delegate() ready) {
+				auto context = GateContext(tid, launch.processLaunch.sandbox.isolate_filesystem,
+					started.sharedBaseline.get, () => sharedTmpRun);
+				runYieldGates(endGates(), context, (void delegate() ready) {
 						if (stillCurrent())
 							ready();
 					}, {
-						auto exclusivity = sharedTmpRuns_.finish(sharedTmpRun);
+						sharedTmpRuns_.finish(sharedTmpRun);
 						removePendingExit(tid);
-						return exclusivity;
 					}, () => finishTaskExit(tid, exitCode, stderr),
 					(Exception e, string subject) => failGateEvaluation(tid, e, subject));
 				return;
@@ -8495,6 +8483,148 @@ unittest
 		drainNextTicks();
 		assert(1 !in runner.endScans_ && task.failureText.length == 0);
 	}
+}
+
+version (unittest) private final class GateWalk
+{
+	TaskData task;
+	string[] log;
+	GateFinding[] retries;
+	TaskSessionRunner runner;
+
+	this()
+	{
+		task = TaskData(1, "local", "");
+		runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int tid) => &task,
+			markYieldGateNagged: (int tid, string gate) {
+				log ~= "mark " ~ gate;
+				task.naggedYieldGates.mark(gate);
+			},
+			requestYieldGateRetry: (int tid, GateFinding finding) {
+				log ~= "retry " ~ finding.gate;
+				retries ~= finding;
+			},
+		));
+	}
+
+	EndGate gate(string name, string[] ids, Promise!(Nullable!GateFinding) result,
+		bool alwaysRuns = false)
+	{
+		return EndGate(ids, (GateContext context) {
+			assert(context.tid == 1);
+			log ~= "evaluate " ~ name;
+			return result;
+		}, name ~ " failed", alwaysRuns);
+	}
+
+	void run(EndGate[] gates)
+	{
+		runner.runYieldGates(gates, GateContext(1),
+			(void delegate() ready) { ready(); },
+			() { log ~= "finish"; },
+			() { log ~= "pass"; },
+			(Exception e, string subject) { log ~= "fail " ~ subject ~ ": " ~ e.msg; });
+	}
+
+	static Promise!(Nullable!GateFinding) passing()
+	{
+		return resolve(Nullable!GateFinding.init);
+	}
+
+	static Promise!(Nullable!GateFinding) finding(string gate)
+	{
+		return resolve(Nullable!GateFinding(GateFinding(gate)));
+	}
+}
+
+@("End gates run one at a time in list order before passing")
+unittest
+{
+	auto walk = new GateWalk;
+	auto first = new Promise!(Nullable!GateFinding);
+	walk.run([walk.gate("b", ["b"], first), walk.gate("a", ["a"], GateWalk.passing),
+		walk.gate("c", ["c"], GateWalk.passing)]);
+	drainNextTicks();
+	assert(walk.log == ["evaluate b"], "a later gate waits for the pending one");
+	first.fulfill(Nullable!GateFinding.init);
+	drainNextTicks();
+	assert(walk.log == ["evaluate b", "evaluate a", "evaluate c", "finish", "pass"]);
+}
+
+@("An end gate is skipped only when all its IDs were nagged")
+unittest
+{
+	auto walk = new GateWalk;
+	walk.task.naggedYieldGates.mark("a");
+	walk.task.naggedYieldGates.mark("b1");
+	walk.task.naggedYieldGates.mark("b2");
+	walk.run([
+		walk.gate("a", ["a"], GateWalk.finding("a")),
+		walk.gate("b", ["b1", "b2"], GateWalk.finding("b1")),
+		walk.gate("partly", ["a", "c"], GateWalk.passing),
+		walk.gate("d", ["d"], GateWalk.passing),
+	]);
+	drainNextTicks();
+	assert(walk.log == ["evaluate partly", "evaluate d", "finish", "pass"]);
+}
+
+@("An always-running end gate is evaluated when nagged but does not ask again")
+unittest
+{
+	auto walk = new GateWalk;
+	walk.task.naggedYieldGates.mark("a");
+	auto result = new Promise!(Nullable!GateFinding);
+	walk.run([walk.gate("a", ["a"], result, true), walk.gate("b", ["b"], GateWalk.passing)]);
+	drainNextTicks();
+	assert(walk.log == ["evaluate a"], "completion stays asynchronous");
+	result.fulfill(Nullable!GateFinding(GateFinding("a")));
+	drainNextTicks();
+	assert(walk.log == ["evaluate a", "evaluate b", "finish", "pass"]);
+	assert(walk.retries.length == 0);
+}
+
+@("The first end gate finding that was not nagged stops the walk")
+unittest
+{
+	auto walk = new GateWalk;
+	walk.run([walk.gate("a", ["a"], GateWalk.passing), walk.gate("b", ["b"], GateWalk.finding("b")),
+		walk.gate("c", ["c"], GateWalk.finding("c"))]);
+	drainNextTicks();
+	assert(walk.log == ["evaluate a", "evaluate b", "finish", "mark b", "retry b"]);
+	assert(walk.retries == [GateFinding("b")]);
+}
+
+@("A failing end gate reports its subject and stops the walk")
+unittest
+{
+	foreach (failing; [0, 1])
+		foreach (synchronous; [true, false])
+		{
+			auto walk = new GateWalk;
+			EndGate[] gates;
+			foreach (i, name; ["a", "b", "c"])
+			{
+				auto gate = walk.gate(name, [name], GateWalk.passing);
+				if (i == failing)
+				{
+					auto evaluate = (string name) => (GateContext context) {
+						walk.log ~= "evaluate " ~ name;
+						auto error = new Exception("broken");
+						if (synchronous)
+							throw error;
+						return reject!(Nullable!GateFinding)(error);
+					};
+					gate.evaluate = evaluate(name);
+				}
+				gates ~= gate;
+			}
+			walk.run(gates);
+			drainNextTicks();
+			assert(walk.log == (failing == 0
+				? ["evaluate a", "finish", "fail a failed: broken"]
+				: ["evaluate a", "evaluate b", "finish", "fail b failed: broken"]), walk.log.to!string);
+		}
 }
 
 @("Commit output gate requires a clean checkout with a commit beyond the fork base")

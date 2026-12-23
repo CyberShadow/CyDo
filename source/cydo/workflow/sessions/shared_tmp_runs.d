@@ -18,6 +18,11 @@ struct SharedTmpRuns
 		private SharedTmpExclusivity exclusivity;
 		private bool exited;
 
+		SharedTmpExclusivity observedExclusivity() const
+		{
+			return exclusivity;
+		}
+
 		private this(string path, int tid)
 		{
 			this.path = path;
@@ -65,6 +70,11 @@ struct SharedTmpRuns
 	SharedTmpExclusivity exclusivity(string path, int tid)
 	{
 		return runs_[path][tid].exclusivity;
+	}
+
+	Run current(string path, int tid)
+	{
+		return runs_[path][tid];
 	}
 
 	version (unittest) package(cydo) Run trackedRunForTest(string path, int tid)
