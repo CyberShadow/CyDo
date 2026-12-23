@@ -1,12 +1,5 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "preact/hooks";
+import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type UPlot from "uplot";
-import "uplot/dist/uPlot.min.css";
 import { useCurrentTheme } from "../useTheme";
 import {
   alignUsageSeries,
@@ -14,14 +7,19 @@ import {
   usageSampleIndexAt,
   type UsagePoint,
 } from "../usageHistoryData";
+import {
+  plotHeight,
+  plotStyle,
+  tooltipPosition,
+  trackPlot,
+  useUPlot,
+} from "../usagePlot";
 
 export type UsageChartSeries = {
   label: string;
   slot: number;
   points: UsagePoint[];
 };
-
-const loadUPlot = () => import("uplot").then(({ default: uPlot }) => uPlot);
 
 const dateFormat = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
@@ -78,40 +76,20 @@ function ChartCanvas({
 }: ChartProps) {
   const theme = useCurrentTheme();
   const host = useRef<HTMLDivElement>(null);
-  const [Plot, setPlot] = useState<typeof UPlot>();
-  const [loadError, setLoadError] = useState(false);
+  const { Plot, loadError } = useUPlot();
   const [hover, setHover] = useState<{
     left: number;
     total?: number;
     groups: [time: number, values: HoverValue[]][];
   }>();
 
-  useEffect(() => {
-    let active = true;
-    void loadUPlot().then(
-      (uPlot) => {
-        if (active) setPlot(() => uPlot);
-      },
-      () => {
-        if (active) setLoadError(true);
-      },
-    );
-    return () => {
-      active = false;
-    };
-  }, []);
-
   useLayoutEffect(() => {
     if (!Plot) return;
     const uPlot = Plot;
     const target = host.current!;
     const bar = mark === "bar";
-    const css = getComputedStyle(target);
-    const color = (token: string) => css.getPropertyValue(token).trim();
+    const { color, axis, yAxisWidth } = plotStyle(target);
     const colors = series.map(({ slot }) => color(colorToken(slot)));
-    const text = color("--text");
-    const grid = color("--border");
-    const font = `12px ${color("--font-sans")}`;
     const { times, values } = alignUsageSeries(
       series.map(({ points }) => points),
       mark === "step" ? "hold" : "interpolate",
@@ -168,17 +146,11 @@ function ChartCanvas({
       };
     }
 
-    const axis: UPlot.Axis = {
-      font,
-      stroke: text,
-      grid: { stroke: grid, width: 1 },
-      ticks: { stroke: grid, width: 1 },
-    };
     let lineHover: HoverValue[] = [];
     const plot = new uPlot(
       {
         width: Math.max(target.clientWidth, 1),
-        height: 224,
+        height: plotHeight,
         legend: { show: false },
         cursor: {
           x: !bar,
@@ -231,16 +203,7 @@ function ChartCanvas({
             ...axis,
             gap: 6,
             ticks: { ...axis.ticks, size: 6 },
-            size: ({ ctx }, labels: string[] | null) => {
-              ctx.save();
-              ctx.font = font;
-              const width = Math.max(
-                0,
-                ...(labels ?? []).map((label) => ctx.measureText(label).width),
-              );
-              ctx.restore();
-              return width + 14;
-            },
+            size: yAxisWidth,
             values: (_self, ticks) =>
               ticks.map((value) => formatValue(value, unit)),
           },
@@ -340,26 +303,9 @@ function ChartCanvas({
       data,
       target,
     );
-    // uPlot rescales or re-evaluates a visible cursor from its old position.
-    const clearCursor = () => {
-      plot.setCursor({ left: -10, top: -10 });
-    };
-    const onScroll = (event: Event) => {
-      // Conversations behind the modal scroll while they stream.
-      if ((event.target as Node).contains(target)) clearCursor();
-    };
-    const resize = new ResizeObserver(() => {
-      clearCursor();
-      if (target.clientWidth > 0)
-        plot.setSize({ width: target.clientWidth, height: 224 });
-    });
-    resize.observe(target);
-    window.addEventListener("resize", clearCursor);
-    window.addEventListener("scroll", onScroll, true);
+    const release = trackPlot(plot, target);
     return () => {
-      window.removeEventListener("resize", clearCursor);
-      window.removeEventListener("scroll", onScroll, true);
-      resize.disconnect();
+      release();
       plot.destroy();
       setHover(undefined);
     };
@@ -370,12 +316,7 @@ function ChartCanvas({
       <div ref={host} />
       {loadError && <p role="alert">Could not load the chart.</p>}
       {hover && (
-        <div
-          class="usage-chart-tooltip"
-          style={{
-            left: `clamp(0px, ${hover.left}px, 100% - min(15rem, 100%))`,
-          }}
-        >
+        <div class="usage-chart-tooltip" style={tooltipPosition(hover.left)}>
           {hover.groups.map(([time, values]) => (
             <div key={time}>
               <time dateTime={new Date(time * 1000).toISOString()}>

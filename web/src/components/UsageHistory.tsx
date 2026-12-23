@@ -15,6 +15,7 @@ import {
   tokenSeries,
   utilizationPoints,
 } from "../usageHistoryData";
+import { UsageCapacityChart } from "./UsageCapacityChart";
 import { UsageChart, type UsageChartSeries } from "./UsageChart";
 import "./UsageHistory.css";
 
@@ -288,6 +289,15 @@ export function UsageHistory({
           />
         </div>
       )}
+      <UsageCapacityChart
+        account={account}
+        rows={
+          loaded?.selection.account === account
+            ? loaded.response.rows
+            : undefined
+        }
+        live={live}
+      />
     </Modal>
   );
 }

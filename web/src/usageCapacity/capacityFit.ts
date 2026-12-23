@@ -6,7 +6,6 @@ import type {
   UsageCapacityDay,
   UsageCapacityResponse,
   UsageCapacityRow,
-  UsageCapacityTokens,
 } from "../generated/protocol";
 import {
   calibrate,
@@ -26,6 +25,7 @@ import {
   isFitDay,
   KINDS,
   dayTokenCount,
+  summarize,
   type TokenKind,
 } from "./fitRow";
 import { dot } from "./linalg";
@@ -104,21 +104,6 @@ function borrowSource(siblings: UsageCapacityRow[]): Source | null {
       best = { source: { row, fit, wire }, error };
   }
   return best?.source ?? null;
-}
-
-/** A day of the response with its rise and tokens summed. */
-function summarize(day: UsageCapacityDay) {
-  let rise = 0;
-  const byModel = new Map<string, UsageCapacityTokens>();
-  for (const block of day.blocks) {
-    rise += block.rise;
-    for (const tokens of block.tokens) {
-      const total = byModel.get(tokens.model);
-      if (total) for (const kind of KINDS) total[kind] += tokens[kind];
-      else byModel.set(tokens.model, { ...tokens });
-    }
-  }
-  return { rise, tokens: [...byModel.values()] };
 }
 
 interface Point {

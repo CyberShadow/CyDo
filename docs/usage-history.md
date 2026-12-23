@@ -38,6 +38,140 @@ patterns. A short dashed run may be invisible, and single-reading dots from
 limits that share a colour look the same. The tooltip and data table identify
 each limit.
 
+## Work per 1% of plan used
+
+This chart shows how much work 1% of one plan limit buys, and when that
+changed. Pick the limit with **Plan limit**. The first limit that is not
+model-specific is selected at first. The chart always covers the whole
+recorded history, independently of the range selector.
+
+### How to read it
+
+- **Unit.** "Average mix" weights each token by its fitted cost, scaled so that
+  the average token of your history counts as one. "Raw tokens" counts every
+  token as one, so a change in what you do also moves the value. Both show the
+  same changes.
+- **Days.** Each day is a mark whose shade covers its 80% range: strong and
+  short when certain, faint and long when the plan readings moved little. A
+  cross marks a day left out of the fit. The tooltip says why.
+- **Level.** The step line is one value per stretch between changes, with its
+  80% band. It is dashed while the stretch has under 10 days with evidence
+  (provisional). It breaks across more than 7 days without evidence.
+- **Changes.** A dashed vertical line names what changed and by how much.
+  "Allowance ×2.3" means 2.3 times as much work per 1%. Every other label names
+  a cost: "Cache read cost ×1.8" or "Opus output cost ×0.5". The tooltip on
+  the day of the change gives its 80% range.
+- **Details.** Hover a day for its value, tokens, plan points, level, live or
+  imported origin, and token shares by model and kind. **View work per 1% of
+  plan used data** holds the same per day, plus a cost table: MTok per 1% for
+  each model and token kind. The table shows the current stretch between
+  changes; once there are several, **Period** picks an earlier one, and
+  hovering the plot previews the stretch under the pointer. A blank cell has
+  no tokens on the days used for the fit, cannot be measured, or has a range
+  spanning more than 4×; hover it, or use a screen reader, for the reason.
+  When a limit cannot measure its own token kind ratios, it borrows them from
+  another limit if one qualifies, which the details name.
+- **States.** "Calculating…" lasts until the level is ready. Bands follow. With
+  under 4 days of evidence or 10 plan points, only raw daily values show, with
+  "Not enough data for a level yet". Without enough comparable days, day
+  ranges show the rounding of the plan readings only, and the chart says so.
+
+The newest evidence is up to 3 hours old: it ends with the last completed
+3-hour block. An open chart asks again when any account's usage updates after
+the next block has closed.
+
+### Method
+
+The server cuts the plan readings into blocks at local midnight and every 3
+hours after it, and pairs each block's rise in plan points with the tokens
+recorded in it, counted 7.5 minutes after the middle of their five-minute
+bucket because plan readings trail tokens. A day is left out as suspect when the
+plan rose with almost no recorded tokens: an increase counts as dry when its
+tokens per point are under a tenth of the limit's median, and a day is suspect
+when its dry increases are at least 2 points and over 25% of its increases. A
+suspect day of a limit without a model restriction applies to all such limits
+of the account.
+
+The browser fits the cost as the product of an allowance, a factor per model,
+a factor per token kind, and a factor per model and kind. It then adds one
+change at a time, refitting everything, until the day errors are within the
+expected noise. A change must also pay a penalty of twice the Bayesian
+information criterion. A narrower explanation, such as one token kind, must fit
+clearly better than a broader one. A stretch needs at least 4 days for an
+allowance change, and 3 days on which a model, kind or cell is active (with 4
+fitted days) for the others. At most 8 changes are found. **These stopping
+constants were tuned on the same data they are judged on.**
+
+Level bands come from 200 resamples of the days.
+
+### How reliable changes are
+
+These figures come from synthetic histories: 30 days, 200 runs per setting.
+"Day scatter" is how much a day's plan readings scatter against its tokens. In
+the two-model mix, the second model takes 0–60% of each day's tokens at random
+and costs 3× as much per token. Brackets are 95% intervals.
+
+Histories without any change that show one:
+
+| Day scatter | Claude-like mix | Codex-like mix | Two models |
+| --- | --- | --- | --- |
+| 6% | 1.5% [0.5–4.3] | 4.0% [2.0–7.7] | 5.0% [2.7–9.0] |
+| 13% | 6.5% [3.8–10.8] | 10.0% [6.6–14.9] | 7.5% [4.6–12.0] |
+| 20% | 10.5% [7.0–15.5] | 13.0% [9.0–18.4] | 11.0% [7.4–16.1] |
+| 27% | 9.0% [5.8–13.8] | 11.5% [7.8–16.7] | 12.0% [8.2–17.2] |
+
+A doubled allowance found within 2 days of its date, and also named
+"Allowance" (found / named):
+
+| Day scatter | Claude-like mix | Codex-like mix | Two models |
+| --- | --- | --- | --- |
+| 6% | 100 / 100% | 100 / 100% | 100 / 100% |
+| 13% | 100 / 100% | 100 / 100% | 100 / 100% |
+| 20% | 98.5 / 97.5% | 99 / 99% | 99.5 / 94% |
+| 27% | 94 / 92.5% | 95 / 94% | 95.5 / 85.5% |
+
+With tokens varying by ±10% only (40 days), 9.5% [6.2–14.4] of histories
+without a change show one, and a doubling is always found and named.
+
+False changes are usually small, but not always: roughly, their median size
+grows with the scatter from ×1.06 to ×1.31 with one model and from ×1.14 to
+×1.77 with two, and single two-model cases reached ×11.8. Check the tooltip's
+range before trusting a change.
+
+The longer the history, the longer a new change takes to appear. How often a
+doubled allowance is found, by days with evidence since the change (one model,
+6% scatter, 100 runs each):
+
+| History | 4 days | 6 | 10 | 14 | 20 |
+| --- | --- | --- | --- | --- | --- |
+| 30 days | 86% | 100% | 100% | 100% | 100% |
+| 60 days | 71% | 99% | 100% | 100% | 100% |
+| 120 days | 24% | 68% | 100% | 100% | 100% |
+| 365 days | 1% | 4% | 32% | 81% | 99% |
+| 730 days | 0% | 0% | 0% | 4% | 31% |
+
+### Limits of the chart
+
+- It describes recorded work. Use outside CyDo lowers it, and only the clearest
+  cases are marked suspect. Tokens credited to the wrong account are not
+  detected.
+- A label names the broadest variable that fits, and is not proof of cause;
+  another may fit about as well. Output cost changes are mostly missed. A true
+  date can lose to a neighbouring one.
+- Level bands keep change dates fixed and treat days as independent, so they
+  are probably too narrow. A blank near the 4× cutoff depends on the random
+  resamples.
+- If two token kinds keep an exact fixed ratio, one is held at the reference
+  cost and the other then counts as measured.
+- Past values shift slightly as data arrives, and the stretch just before the
+  last completed block can still change until the next block closes. Blocks,
+  and so the fit, depend slightly on your time zone.
+- Live Claude tokens are stamped at the end of a turn, so live days scatter
+  more than imported ones.
+- Antigravity limits show a level only once live tokens accumulate.
+- A day with a very uncertain value can reach beyond the scale. A day lying
+  wholly above it shows as a point on the top edge.
+
 ## Backfill from existing history
 
 The development importer reads plan observations from Prometheus and tokens
@@ -286,5 +420,4 @@ The optional `models` field associates a row with specific models.
   last prompt reply is lost. [Cache fixture](../tests/data/usage-history/agy-nonzero-cache-reply.json) · [Thought fixture](../tests/data/usage-history/agy-nonzero-thought-reply.json)
 - A plan polling period over an hour makes every interval a gap. Late
   observations are dropped. A change that reverses between polls can be
-  missed. Usage history is retained indefinitely. Capacity estimation is
-  deferred to a later phase.
+  missed. Usage history is retained indefinitely.

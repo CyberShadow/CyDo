@@ -122,8 +122,80 @@
   text-align: left;
 }
 
-.usage-chart-table th {
+.usage-chart-table thead th {
   position: sticky;
   top: 0;
   background: var(--bg-secondary);
+}
+
+.usage-chart-legend .usage-capacity-level {
+  background: var(--text);
+}
+
+.usage-chart-legend .usage-capacity-provisional {
+  background: repeating-linear-gradient(
+    to right,
+    var(--text) 0 6px,
+    transparent 6px 10px
+  );
+}
+
+.usage-chart-legend .usage-capacity-band {
+  height: 10px;
+  background: color-mix(in srgb, var(--text) 22%, transparent);
+}
+
+.usage-chart-legend .usage-capacity-day {
+  width: 10px;
+  height: 18px;
+  background: linear-gradient(transparent, var(--chart-1), transparent);
+}
+
+.usage-chart-legend .usage-capacity-point {
+  width: 5px;
+  height: 5px;
+  background: var(--chart-1);
+}
+
+.usage-chart-legend .usage-capacity-change {
+  width: 1px;
+  height: 14px;
+  background: repeating-linear-gradient(
+    var(--text-dim) 0 4px,
+    transparent 4px 8px
+  );
+}
+
+.usage-chart-legend .usage-capacity-suspect {
+  display: flex;
+  width: 14px;
+  height: 14px;
+  background: none;
+  color: var(--text-dim);
+}
+
+/* A period's two dates need more than the width shared by other selects. */
+.usage-capacity details .usage-history-filters label {
+  flex-wrap: wrap;
+}
+
+.usage-capacity details .usage-history-filters select {
+  width: auto;
+  max-width: 100%;
+}
+
+.usage-capacity caption {
+  padding: 4px 8px;
+  color: var(--text-dim);
+  text-align: left;
+}
+
+/* Read by screen readers only. */
+.usage-capacity-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

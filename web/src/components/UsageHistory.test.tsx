@@ -24,6 +24,9 @@ vi.mock("./UsageChart", () => ({
   ),
 }));
 
+// Fetches on its own; UsageCapacityChart.test.tsx covers it.
+vi.mock("./UsageCapacityChart", () => ({ UsageCapacityChart: () => null }));
+
 const roots = ownedRoots();
 const account = "shared-account";
 

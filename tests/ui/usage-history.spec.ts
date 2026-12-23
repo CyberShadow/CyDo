@@ -72,6 +72,21 @@ test("opens usage history and restores focus on Escape", async ({
     }
   }
 
+  const capacityTitle = "Work per 1% of plan used";
+  const capacity = dialog.locator("section").filter({
+    has: page.getByRole("heading", { name: capacityTitle, exact: true }),
+  });
+  await expect(
+    capacity.getByRole("combobox", { name: "Plan limit", exact: true }),
+  ).toBeVisible();
+  const capacityCanvas = capacity
+    .getByRole("img", { name: capacityTitle, exact: true })
+    .locator("canvas");
+  const notEnough = capacity.getByText("Not enough data for a level yet", {
+    exact: true,
+  });
+  await expect(capacityCanvas.or(notEnough).first()).toBeVisible({ timeout });
+
   const planChart = dialog
     .getByRole("img", { name: "Plan utilization", exact: true })
     .locator("canvas");

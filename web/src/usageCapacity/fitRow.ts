@@ -3,7 +3,10 @@
  * carry evidence, with tokens in MTok per model and token kind, and the
  * weighted normal equations of each day.
  */
-import type { UsageCapacityDay } from "../generated/protocol";
+import type {
+  UsageCapacityDay,
+  UsageCapacityTokens,
+} from "../generated/protocol";
 import { zeros, type Matrix } from "./linalg";
 
 export const KINDS = ["input", "cacheRead", "cacheWrite", "output"] as const;
@@ -27,6 +30,21 @@ export function dayTokenCount(day: UsageCapacityDay): number {
     for (const tokens of block.tokens)
       for (const kind of KINDS) sum += tokens[kind];
   return sum;
+}
+
+/** A day of the response with its rise and tokens summed. */
+export function summarize(day: UsageCapacityDay) {
+  let rise = 0;
+  const byModel = new Map<string, UsageCapacityTokens>();
+  for (const block of day.blocks) {
+    rise += block.rise;
+    for (const tokens of block.tokens) {
+      const total = byModel.get(tokens.model);
+      if (total) for (const kind of KINDS) total[kind] += tokens[kind];
+      else byModel.set(tokens.model, { ...tokens });
+    }
+  }
+  return { rise, tokens: [...byModel.values()] };
 }
 
 /** Suspect days and days without tokens are no evidence. */
