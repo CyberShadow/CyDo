@@ -3,10 +3,11 @@ module cydo.server.session_steering;
 import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
 
 import cydo.domain.tasks.model : TaskTable;
-import std.array : join;
+import std.algorithm : filter;
+import std.array : array, join, split;
 import std.exception : enforce;
 import std.logger : errorf;
-import std.string : representation;
+import std.string : representation, stripRight;
 import std.typecons : Nullable;
 
 import ae.net.asockets : onNextTick, socketManager;
@@ -28,7 +29,7 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind, systemMes
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher;
 import cydo.server.task_resume : resumeBrowserTask;
 import cydo.protocol : CydoMeta, CompactOperation, CompactionMechanism, ContentBlock, DeniedCall, ErrorMessage, ErrorOperation,
-	KillScope, RetryCommandInput, TaskDiagnosticSeverity, TaskResourceKind, TaskStatus, TranslatedEvent,
+	extractContentText, KillScope, RetryCommandInput, TaskDiagnosticSeverity, TaskResourceKind, TaskStatus, TranslatedEvent,
 	UserMessageConsumedEvent, WsMessage, WsRequestType;
 import cydo.runtime.config : CydoConfig;
 import cydo.server.runtime_state : RuntimeState;
@@ -160,8 +161,6 @@ struct SessionSteeringHost
 	const(TaskTypeDef)[] delegate(string projectPath) taskTypesForProject;
 	CydoMeta delegate(KnownSystemMessageKind kind) buildKnownSystemMessageMeta;
 	void delegate(Client ws, Data payload) sendTo;
-	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, string body) sendWaitCancellation;
-	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim,
 		KnownSystemMessageKind kind, string body, MessageSource source) sendKnownSystemMessage;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim,
@@ -184,41 +183,48 @@ final class SessionSteering
 {
 	private SessionSteeringHost host;
 
-	void cancelWaitOnAcceptance(int tid, AgentSession target, TaskData* task)
-	{
-		auto notice = task.dropPendingWait();
-		if (notice is null)
-			return;
-		queueWaitEndedNotice(tid, target, notice);
-	}
-
-	void queueWaitEndedNotice(int tid, AgentSession target, string notice)
-	{
-		auto runner = host.taskSessionRunner();
-		auto claim = runner.claimTurn(tid, TurnPurpose.aside);
-		void settleNotice(SubmissionOutcome outcome)
-		{
-			if (outcome.rejection !is null)
-				host.appendTaskDiagnostic(tid, "Wait ended, but the notice could not be delivered", notice);
-			runner.settleClaim(tid, claim, outcome);
-		}
-		onNextTick(socketManager, {
-			if (!runner.canWrite(tid, target))
-			{
-				settleNotice(SubmissionOutcome(new SessionSubmissionCancelled("Session closed before the wait notice could be written")));
-				return;
-			}
-			host.sendWaitCancellation(tid, target, claim, notice)
-				.then(&settleNotice).except(host.failFast).ignoreResult();
-		});
-	}
-
 	this(SessionSteeringHost host)
 	{
 		this.host = host;
 	}
 
 	private ref const(CydoConfig) config() => host.runtimeState.config;
+
+	/// Adds the notice that this message ends the task's wait. A harness message
+	/// gets it as a leading bundle part; the user's own text is wrapped in it.
+	void frameCancelledWait(int tid, string description,
+		ref const(ContentBlock)[] content, ref const(CydoMeta)[] cydoMeta)
+	{
+		const harness = cydoMeta.length > 0;
+		const kind = harness ? KnownSystemMessageKind.waitEndedByMessage
+			: KnownSystemMessageKind.waitEndedByUser;
+		const message = harness ? null : extractContentText(content);
+		auto notice = host.taskPrompts.readPromptFile("prompts/wait_until_message.md",
+			host.getTask(tid).projectPath, ["description": description.split.join(" "), "message": message]);
+		if (harness)
+			notice = notice.stripRight;
+		auto block = ContentBlock("text", wrapKnownSystemMessage(config.system_keyword, kind, notice));
+		auto meta = host.buildKnownSystemMessageMeta(kind);
+		if (!harness)
+		{
+			meta.vars = ["message": message];
+			meta.bodyVar = "message";
+			content = block ~ content.filter!(b => b.type == "image").array;
+			cydoMeta = [meta];
+			return;
+		}
+		meta.text = block.text;
+		const(CydoMeta)[] metas = [meta];
+		foreach (i, ref part; cydoMeta)
+		{
+			// Only the copy's text is written; its other fields stay shared.
+			auto framed = cast(CydoMeta) part;
+			framed.text = content[i].text;
+			metas ~= framed;
+		}
+		content = block ~ content;
+		cydoMeta = metas;
+	}
 
 	void resumeTask(Client ws, WsMessage json)
 	{

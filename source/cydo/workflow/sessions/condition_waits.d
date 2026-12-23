@@ -12,7 +12,6 @@ import std.typecons : Nullable;
 import ae.sys.timing : TimerTask, setTimeout;
 import ae.utils.promise : Promise, resolve;
 
-import cydo.agent.session : AgentSession;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.tasks.model : ConditionWaitSpec, ConditionWaitState, PendingContinuation,
@@ -47,7 +46,6 @@ struct ConditionWaitsHost
 	string delegate() mcpSocketPath;
 	void delegate(int, string) wakeFromConditionWait;
 	string delegate(int, string[string]) renderWakeMessage;
-	void delegate(int, AgentSession, string) queueWaitEndedNotice;
 	void delegate(int, string) conditionWakeFailed;
 	void delegate(int) parkMailbox;
 	bool delegate(int) pump;
@@ -83,6 +81,9 @@ final class ConditionWaits
 {
 	private ConditionWaitsHost host;
 	private WakeAttempt[int] wakes_;
+	// Description of the wait a message woke the task from, until a message is
+	// accepted. Outlives the wake, which agent activity can commit first.
+	private string[int] owedNotices_;
 	private TimerTask[int] timers;
 	private final class ProbeSlot
 	{
@@ -242,6 +243,7 @@ final class ConditionWaits
 		assert(task.pendingContinuation.kind == PendingContinuation.Kind.waitUntil);
 		auto spec = task.pendingContinuation.wait;
 		task.pendingContinuation = null;
+		owedNotices_.remove(tid);
 		auto started = now();
 		host.persistence.insertConditionWait(tid, spec.description, spec.command,
 			spec.intervalSeconds, spec.timeoutSeconds, started, spec.blocking);
@@ -360,6 +362,7 @@ final class ConditionWaits
 	void forget(int tid)
 	{
 		wakes_.remove(tid);
+		owedNotices_.remove(tid);
 		suspend(tid);
 		host.getTask(tid).conditionWait = Nullable!ConditionWaitState.init;
 	}
@@ -458,41 +461,55 @@ final class ConditionWaits
 		return (tid in wakes_) !is null;
 	}
 
-	Nullable!string messageWakeNotice(int tid)
+	/// Description of the wait that the next message cancels or has already woken
+	/// the task from, or null if it owes no notice.
+	string cancelledWait(int tid)
 	{
-		return waking(tid) ? Nullable!string.init : Nullable!string(
-			renderNotice(tid, host.getTask(tid).conditionWait.get, "cancelled_by_message"));
+		auto task = host.getTask(tid);
+		if (task.hasPendingWait)
+			return task.pendingContinuation.wait.description;
+		return owedNotices_.get(tid, null);
 	}
 
-	string armedCancelNotice(int tid, const ref ConditionWaitSpec spec)
+	/// An accepted message ends the wait, armed or woken.
+	void messageAccepted(int tid)
 	{
-		auto state = ConditionWaitState(spec, now());
-		return renderNotice(tid, state, "cancelled_by_message");
+		host.getTask(tid).dropPendingWait();
+		dropOwedNotice(tid);
 	}
 
-	void beginWake(int tid, WakeOrigin origin, string text)
+	void dropOwedNotice(int tid)
+	{
+		owedNotices_.remove(tid);
+	}
+
+	/// `text` is the wake message of a condition wake.
+	void beginWake(int tid, WakeOrigin origin, string text = null)
 	{
 		assert(host.getTask(tid).status == TaskStatus.sleeping && !waking(tid));
+		if (origin == WakeOrigin.message)
+			owedNotices_[tid] = host.getTask(tid).conditionWait.get.spec.description;
 		suspend(tid);
 		wakes_[tid] = WakeAttempt(origin, text);
 		host.catalogChanged(tid);
 	}
 
-	void commitWake(int tid, AgentSession target)
+	void commitWake(int tid)
 	{
-		auto attempt = wakes_[tid];
+		assert(waking(tid));
+		const owed = owedNotices_.get(tid, null);
+		// Ending the sleep forgets the wait, including the notice it still owes.
 		host.applyTransition(tid, [TaskStatus.sleeping], TaskStatus.active, TaskNotificationChange.preserve);
+		if (owed !is null)
+			owedNotices_[tid] = owed;
 		host.catalogChanged(tid);
-		if (attempt.origin == WakeOrigin.message)
-		{
-			host.queueWaitEndedNotice(tid, target, attempt.text);
-		}
 	}
 
 	void abandonWake(int tid)
 	{
 		auto attempt = wakes_[tid];
 		wakes_.remove(tid);
+		owedNotices_.remove(tid);
 		if (host.shuttingDown())
 			return;
 		if (attempt.origin == WakeOrigin.condition)
@@ -562,7 +579,6 @@ version (unittest) private final class ConditionWaitFixture
 	int launches;
 	bool pumped;
 	string woke;
-	string[] notices;
 	long jitterLimit;
 	void delegate() publish;
 	void delegate() onAcquire;
@@ -600,10 +616,7 @@ version (unittest) private final class ConditionWaitFixture
 				woke = body;
 			},
 			renderWakeMessage: (id, vars) => vars["reason"] ~ " " ~ vars["description"] ~ " " ~ vars["output"],
-			queueWaitEndedNotice: (int id, AgentSession target, string text) {
-				assert(id == tid);
-				notices ~= text;
-			},
+			parkMailbox: (int id) {},
 			pump: (int id) { pumped = true; return false; },
 			shuttingDown: () => false,
 		), (long limit) { jitterLimit = limit; return limit; });
@@ -638,10 +651,10 @@ unittest
 	};
 	f.enter("test -e marker");
 	assert(f.pumped && f.task.pendingContinuation is null);
-	f.waits.beginWake(f.tid, WakeOrigin.message, "notice");
+	f.waits.beginWake(f.tid, WakeOrigin.message);
 	assert(published == 2 && f.waits.waking(f.tid));
-	f.waits.commitWake(f.tid, null);
-	assert(published == 3 && f.notices == ["notice"]);
+	f.waits.commitWake(f.tid);
+	assert(published == 3);
 }
 
 @("Restored condition waits use bounded startup jitter and respect their deadline")
@@ -719,7 +732,7 @@ unittest
 	write(marker, "");
 	check();
 	assert(f.woke == "met marker ready");
-	f.waits.commitWake(f.tid, null);
+	f.waits.commitWake(f.tid);
 	assert(f.task.status == TaskStatus.active && f.persistence.loadConditionWaits().length == 0);
 }
 
@@ -794,7 +807,7 @@ unittest
 	};
 	socketManager.loop();
 	assert(timeout.woke == "timeout marker ");
-	timeout.waits.commitWake(timeout.tid, null);
+	timeout.waits.commitWake(timeout.tid);
 
 }
 
@@ -817,7 +830,7 @@ unittest
 			assert(f.waits.checkNow(f.tid) is null);
 		socketManager.loop();
 		assert(f.woke == "timeout marker previous result" && f.launches == 0);
-		f.waits.commitWake(f.tid, null);
+		f.waits.commitWake(f.tid);
 	}
 }
 
@@ -850,7 +863,7 @@ unittest
 				if (shutdown)
 					f.waits.shutdown();
 				else
-					f.waits.beginWake(f.tid, WakeOrigin.message, "notice");
+					f.waits.beginWake(f.tid, WakeOrigin.message);
 				cancelled = true;
 			}
 			if (cancelled && probe.reaped)
@@ -863,7 +876,7 @@ unittest
 		assert(cancelled && probe.reaped && f.waits.probes.length == 0 && f.waits.timers.length == 0);
 		assert(f.woke is null);
 		if (!shutdown)
-			f.waits.commitWake(f.tid, null);
+			f.waits.commitWake(f.tid);
 	}
 }
 
@@ -873,7 +886,7 @@ unittest
 	auto f = new ConditionWaitFixture;
 	f.enter("exit 1", 90);
 	auto before = f.persistence.loadConditionWaits()[0];
-	f.waits.beginWake(f.tid, WakeOrigin.message, "notice");
+	f.waits.beginWake(f.tid, WakeOrigin.message);
 	assert(f.waits.waking(f.tid) && f.task.status == TaskStatus.sleeping);
 	assert(f.persistence.loadTasks()[0].status == "sleeping");
 	assert(f.persistence.loadConditionWaits()[0] == before);
@@ -1004,7 +1017,7 @@ unittest
 	socketManager.loop();
 	assert(f.woke == "timeout marker " && slot.probe is null && !exists(temp));
 	assert(f.persistence.loadConditionWaits()[0].checkCount == 0);
-	f.waits.commitWake(f.tid, null);
+	f.waits.commitWake(f.tid);
 	assert(f.task.status == TaskStatus.active && f.persistence.loadConditionWaits().length == 0);
 }
 
@@ -1306,4 +1319,71 @@ unittest
 	});
 	waitForStopped(loggedPids(log)[0]);
 	assert(f.persistence.loadConditionWaits()[0] == before);
+}
+
+@("An armed wait owes its notice until it is entered as a new wait")
+unittest
+{
+	auto f = new ConditionWaitFixture;
+	scope (exit) f.waits.shutdown();
+	assert(f.waits.cancelledWait(f.tid) is null);
+	f.task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.waitUntil,
+		null, null, null, f.waits.clampSpec("armed marker", "exit 1", 60, 0, false));
+	assert(f.waits.cancelledWait(f.tid) == "armed marker");
+	f.waits.enter(f.tid);
+	assert(f.waits.cancelledWait(f.tid) is null);
+}
+
+@("A message wake owes its notice past the commit until a message is accepted")
+unittest
+{
+	auto f = new ConditionWaitFixture;
+	scope (exit) f.waits.shutdown();
+	f.enter("exit 1");
+	f.waits.beginWake(f.tid, WakeOrigin.message);
+	assert(f.waits.cancelledWait(f.tid) == "marker");
+	f.waits.commitWake(f.tid);
+	assert(f.task.status == TaskStatus.active && f.waits.cancelledWait(f.tid) == "marker");
+	f.waits.messageAccepted(f.tid);
+	assert(f.waits.cancelledWait(f.tid) is null);
+}
+
+@("Abandoning, forgetting or replacing a wait drops the owed notice")
+unittest
+{
+	foreach (end; ["abandon", "forget", "enter"])
+	{
+		auto f = new ConditionWaitFixture;
+		scope (exit) f.waits.shutdown();
+		f.enter("exit 1");
+		f.waits.beginWake(f.tid, WakeOrigin.message);
+		switch (end)
+		{
+			case "abandon":
+				f.waits.abandonWake(f.tid);
+				break;
+			case "forget":
+				f.waits.forget(f.tid);
+				break;
+			case "enter":
+				f.waits.commitWake(f.tid);
+				f.enter("exit 1");
+				break;
+			default:
+				assert(false);
+		}
+		assert(f.waits.cancelledWait(f.tid) is null, end);
+	}
+}
+
+@("A condition wake owes no cancellation notice")
+unittest
+{
+	auto f = new ConditionWaitFixture;
+	scope (exit) f.waits.shutdown();
+	f.enter("exit 1");
+	f.waits.beginWake(f.tid, WakeOrigin.condition, "wake body");
+	assert(f.waits.cancelledWait(f.tid) is null);
+	f.waits.commitWake(f.tid);
+	assert(f.waits.cancelledWait(f.tid) is null);
 }

@@ -208,7 +208,7 @@ class App : CatalogObserver
 	package(cydo.server) HistoryEventPipeline historyPipeline;
 	package(cydo.server) TaskSessionRunner taskSessionRunner;
 	package(cydo.server) ProjectRepoRegistry projectRepos;
-	private ConditionWaits conditionWaits;
+	package(cydo.server) ConditionWaits conditionWaits;
 	private TaskWaits taskWaits;
 	package(cydo.server) DerivedTextJobs derivedTextJobs;
 	package(cydo.server) TaskMutationService taskMutationService;
@@ -311,7 +311,6 @@ class App : CatalogObserver
 			acquireOperationLaunch: tid => taskSessionRunner.acquireOperationLaunch(tid), mcpSocketPath: () => transport.mcpSocketPath,
 			wakeFromConditionWait: (tid, body) => taskSessionRunner.wakeFromConditionWait(tid, body),
 			renderWakeMessage: (tid, vars) => taskPrompts.readPromptFile("prompts/wait_until_wake.md", tasks[tid].projectPath, vars),
-			queueWaitEndedNotice: (tid, target, notice) => sessionSteering.queueWaitEndedNotice(tid, target, notice),
 			conditionWakeFailed: (tid, body) { taskSessionRunner.settleRecoveryWakeFailure(tid);
 				historyPipeline.appendTaskDiagnostic(tid, "Wait ended, but the agent could not be resumed", body); },
 			parkMailbox: tid => workflowTools.parkMailbox(tid),
@@ -448,9 +447,6 @@ class App : CatalogObserver
 			taskTypesForProject: path => taskTypeCatalog.getTaskTypesForProject(path),
 			buildKnownSystemMessageMeta: kind => systemMessageNormalizer.buildKnownSystemMessageMeta(kind),
 			sendTo: &clientHub.sendTo,
-			appendTaskDiagnostic: (tid, subject, body) => historyPipeline.appendTaskDiagnostic(tid, subject, body),
-			sendWaitCancellation: (tid, target, claim, body) =>
-				sendKnownSystemMessage(tid, target, claim, KnownSystemMessageKind.waitEnded, body, cancelsPendingWait: false),
 			sendKnownSystemMessage: (tid, target, claim, kind, body, source) =>
 				sendKnownSystemMessage(tid, target, claim, kind, body, source),
 			sendPreparedTaskMessage: (tid, target, claim, content, meta, nonce, compactAgent, dispatch, accepted, source) =>
@@ -936,7 +932,7 @@ class App : CatalogObserver
 			},
 			liveModelReady: &liveModelSync.reconcileReported,
 			taskLaunchFailed: &outbox.launchFailed,
-			taskStopRequested: &outbox.stopRequested,
+			taskStopRequested: &outbox.stopRequested, dropOwedWaitNotice: &conditionWaits.dropOwedNotice,
 			sessionEnded: &outbox.sessionEnded,
 			onTaskTurnCompletedAlive: &workflowTools.onTaskTurnCompletedAlive,
 			sendBackgroundWorkReminder: &workflowTools.sendBackgroundWorkReminder,
@@ -2133,7 +2129,6 @@ class App : CatalogObserver
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
 		MessageSource source = MessageSource.harness, bool browserOriginated = false,
 		Agent compactAgent = null, PreparedMessageDispatch dispatch = PreparedMessageDispatch.message,
-		bool cancelsPendingWait = true,
 		void delegate() releaseSessionStart = null)
 	{
 		import std.uuid : randomUUID;
@@ -2180,6 +2175,9 @@ class App : CatalogObserver
 					return resolve(SubmissionOutcome(new SubmissionHistoryCancelled(
 						"Submission was cancelled because task history changed")));
 			}
+			if (dispatch == PreparedMessageDispatch.message)
+				if (auto description = conditionWaits.cancelledWait(tid))
+					sessionSteering.frameCancelledWait(tid, description, content, cydoMeta);
 			if (auto refusal = refuseUnacceptedImages(content, target))
 				return resolve(SubmissionOutcome(refusal));
 			submissionGeneration = td.history.generation;
@@ -2243,8 +2241,8 @@ class App : CatalogObserver
 				acceptedSubmissionMutation(accepted);
 			accepted.acceptSubmission(claim);
 			sessionSteering.submissionAccepted(tid);
-			if (cancelsPendingWait)
-				sessionSteering.cancelWaitOnAcceptance(tid, target, accepted);
+			if (dispatch == PreparedMessageDispatch.message)
+				conditionWaits.messageAccepted(tid);
 			if (!accepted.firstSubmissionAccepted)
 				outbox.recordFirstSubmission(accepted, accepted.description);
 			historyPipeline.appendUnconfirmedUserMessage(tid, content,
@@ -2931,12 +2929,12 @@ class App : CatalogObserver
 	}
 
 	package(cydo.server) Promise!SubmissionOutcome sendKnownSystemMessage(int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind,
-		string body, MessageSource source = MessageSource.harness, bool cancelsPendingWait = true)
+		string body, MessageSource source = MessageSource.harness)
 	{
 		auto msg = wrapKnownSystemMessage(config.system_keyword, kind, body);
 		auto meta = systemMessageNormalizer.buildKnownSystemMessageMeta(kind);
 		return sendPreparedKnownSystemMessage(tid, target, claim, [ContentBlock("text", msg)],
-			[meta], null, source, cancelsPendingWait: cancelsPendingWait);
+			[meta], null, source);
 	}
 
 	package(cydo.server) bool activateRunningTurn(int tid, bool resumeWait)
@@ -2952,7 +2950,7 @@ class App : CatalogObserver
 
 	package(cydo.server) Promise!SubmissionOutcome sendPreparedKnownSystemMessage(int tid, AgentSession target, TurnClaim claim,
 		const(ContentBlock)[] blocks, const(CydoMeta)[] cydoMeta, string nonce,
-		MessageSource source = MessageSource.harness, void delegate(TaskData*) commit = null, bool cancelsPendingWait = true)
+		MessageSource source = MessageSource.harness, void delegate(TaskData*) commit = null)
 	{
 		if (source == MessageSource.harness && !tasks[tid].firstSubmissionAccepted)
 			return resolve(SubmissionOutcome(new SessionSubmissionCancelled("Task has not accepted its first message")));
@@ -2960,7 +2958,7 @@ class App : CatalogObserver
 			activateRunningTurn(tid, true);
 			if (commit !is null)
 				commit(accepted);
-		}, source, cancelsPendingWait: cancelsPendingWait);
+		}, source);
 	}
 
 	private int[] snapshotTaskIdsForResume()

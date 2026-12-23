@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,8 +10,6 @@ import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { waitForUserHistoryAnchor } from "../harness/history-actions";
 import { writeTestConfig } from "../lib/config";
 import { harnessTest } from "../lib/harness";
-import { queryLiveBackendDb } from "../lib/history";
-import { endTask } from "../lib/session-lifecycle";
 import {
   assertWake,
   hasAgentReply,
@@ -142,97 +139,45 @@ harnessTest(
 );
 
 harnessTest(
-  "A user message cancels the wait and is followed by a notice to the agent",
-  {
-    cydoConfig: (agent) => {
-      const config = waitUntilOptions.cydoConfig(agent);
-      if (agent !== "codex") return config;
-      const relay = "/tmp/cydo-backend/codex-steer-relay.mjs";
-      mkdirSync("/tmp/cydo-backend", { recursive: true });
-      const realCodex = execFileSync("sh", ["-lc", "command -v codex"], {
-        encoding: "utf8",
-      }).trim();
-      writeFileSync(
-        relay,
-        `#!${process.execPath}\n${readFileSync("codex-steer-relay.mjs", "utf8")}`,
-        { mode: 0o755 },
-      );
-      return `${config}
-agents:
-  codex:
-    sandbox:
-      env:
-        CYDO_CODEX_BIN: ${relay}
-        CYDO_REAL_CODEX_BIN: ${realCodex}
-        CYDO_DELAYED_START_PREFIX: '[SYSTEM: Wait ended]'
-`;
-    },
-  },
-  async ({ client, agentType, backend }) => {
-    const tid = await client.createTask(agentType, waitPrompt("exit 1"));
-    await waitForSleep(client, tid);
-    const after = client.frames.length;
-    // The relay releases this Codex turn when it receives the Wait ended submission.
-    const prompt =
-      agentType === "codex"
-        ? "hold turn for rejected steer"
-        : 'reply with "incoming-message-received"';
-    client.sendMessage(tid, prompt);
+  "An Ask wakes a sleeping task with the notice and the question in one message",
+  waitUntilOptions,
+  async ({ client, agentType }) => {
+    const target = await client.createTask(agentType, waitPrompt("exit 1"));
+    await waitForSleep(client, target);
+    const asker = await client.createTask(
+      agentType,
+      `call ask ${target} non-direct question`,
+    );
 
-    const delivered = await client.waitFor(
-      "agent confirms the incoming message",
-      () =>
-        client.tasks
-          .get(tid)
-          ?.messages.find(
-            (message) =>
-              message.type === "user" &&
-              !message.pending &&
-              canonicalUserTextFromDisplayMessage(message) === prompt,
+    await client.waitFor("asker receives the answer", () =>
+      client
+        .toolBlocks(asker, "cydo:Ask")
+        .some((block) =>
+          (extractResultText(block.result?.content) ?? "").includes(
+            "non-direct-answer",
           ),
-    );
-    await assertWake(
-      client,
-      tid,
-      "Your wait was cancelled because an incoming message arrived before the condition was met: Test marker is ready",
-    );
-    const messages = client.tasks.get(tid)!.messages;
-    const incoming = messages.indexOf(delivered);
-    assert.equal(
-      messages.filter(
-        (message) =>
-          message.type === "user" &&
-          !message.pending &&
-          canonicalUserTextFromDisplayMessage(message) === prompt,
-      ).length,
-      1,
-    );
-    const assertNoticeDelivery = () => {
-      assert.ok(
-        !client.frames.slice(after).some(
-          (frame) =>
-            "event" in frame &&
-            frame.tid === tid &&
-            frame.event.type === "cydo/task_diagnostic",
         ),
+    );
+    await client.waitForTurnIdle(target);
+    assert.equal(
+      taskSnapshots(client, target).at(-1)?.condition_wait ?? null,
+      null,
+    );
+    const assertOneBundledRow = () => {
+      const rows = client.systemMessages(target, "Wait ended");
+      assert.equal(rows.length, 1);
+      const [notice, question, ...rest] = rows[0]!.cydoMetas!;
+      assert.deepEqual(rest, []);
+      assert.equal(notice?.label, "Wait ended");
+      assert.match(
+        notice.text ?? "",
+        /You were waiting for: Test marker is ready/,
       );
-      const notices = client.systemMessages(tid, "Wait ended");
-      assert.equal(notices.length, 1);
-      return notices[0]!;
+      assert.match(question?.text ?? "", /non-direct question/);
     };
-    const deliveredNotice = assertNoticeDelivery();
-    const notice = messages.indexOf(deliveredNotice);
-    assert.ok(incoming >= 0 && incoming < notice);
-    if (agentType === "codex") {
-      await client.waitForTurnIdle(tid);
-      await endTask(client, tid);
-      assertNoticeDelivery();
-      const [task] = queryLiveBackendDb<{ result_text: string }>(
-        join(backend.workDir, "data/cydo/cydo.db"),
-        `SELECT result_text FROM tasks WHERE tid = ${tid}`,
-      );
-      assert.equal(task?.result_text, "original steer turn completed");
-    }
+    assertOneBundledRow();
+    await client.reloadHistory(target);
+    assertOneBundledRow();
   },
 );
 

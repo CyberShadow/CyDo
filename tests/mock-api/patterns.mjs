@@ -331,6 +331,14 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
       };
   }
 
+  // A user message that ended a wait is answered like the message itself.
+  {
+    const m = userText.match(
+      /\[SYSTEM: Wait ended: user message\]\n\n[^\n]*\n[^\n]*\n\n([\s\S]*?)\n+\[\/SYSTEM\]/,
+    );
+    if (m) return matchPattern(m[1], messageBlocks);
+  }
+
   // Echo the first line so tests can verify which wake reason reached the agent.
   {
     const m = userText.match(/\[SYSTEM: Wait ended\]\s*([^\n]+)/);

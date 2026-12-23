@@ -23,7 +23,8 @@ import cydo.protocol : DraftImage, DraftUpdatedMessage, ErrorMessage, KillScope,
 	TranslatedEvent, UserMessageConsumedEvent, WsMessage, WsRequestType;
 import cydo.runtime.launch.types : NativeHistoryProfile;
 import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionSession, TestCodexPromptAgent,
-	TestPublicationProbe, testOutboxReturns;
+	TestPublicationProbe, testOutboxReturns,
+	testWaitEndedUserMessage;
 import cydo.workflow.sessions.task_runner : TaskSessionRunner;
 import cydo.workflow.tools.backend : makeTestWorkflowToolsBackend, WorkflowToolsHost;
 import cydo.server.draft_images : DraftImageService;
@@ -2072,6 +2073,7 @@ unittest
 		sleeper.runner.host_.broadcastHistoryOperations = (int id) { f.app.outbox.schedule(id); };
 		f.app.persistence = sleeper.database;
 		f.app.taskLifecycle.onSleepEnded = &sleeper.waits.onSleepEnded;
+		f.app.conditionWaits = sleeper.waits;
 		f.app.taskSessionRunner = sleeper.runner;
 		f.app.taskTypeCatalog = sleeper.runner.host_.taskTypeCatalog;
 		sleeper.waits.schedule(f.tid);
@@ -2085,7 +2087,7 @@ unittest
 			if (outcome == "recall during startup")
 				target.starting = true;
 			target.submit = (const(ContentBlock)[] content, string uuid) {
-				assert(content.length == 1 && content[0].text == "sealed wake");
+				assert(content.length == 1 && content[0].text == testWaitEndedUserMessage("marker", "sealed wake"));
 				++writes;
 				submittedUuid = uuid;
 				return receipt;
@@ -2121,7 +2123,7 @@ unittest
 			target.exit(0);
 			drainNextTicks();
 			sleeper.assertIntact();
-			assert(sleeper.runner.sessionForTask(f.tid) is null && sleeper.notices.length == 0);
+			assert(sleeper.runner.sessionForTask(f.tid) is null && sleeper.waits.cancelledWait(f.tid) is null);
 			continue;
 		}
 
@@ -2136,7 +2138,7 @@ unittest
 			target.exit(0);
 			drainNextTicks();
 			sleeper.assertIntact();
-			assert(sleeper.runner.sessionForTask(f.tid) is null && sleeper.notices.length == 0);
+			assert(sleeper.runner.sessionForTask(f.tid) is null && sleeper.waits.cancelledWait(f.tid) is null);
 			continue;
 		}
 
@@ -2144,12 +2146,12 @@ unittest
 		drainNextTicks();
 		assert(td.outbox.length == 0 && td.sending.isNull);
 		sleeper.assertIntact(false);
-		assert(!td.processQueue.deadPending && sleeper.notices.length == 0);
+		assert(!td.processQueue.deadPending && sleeper.waits.cancelledWait(f.tid) is null);
 
 		f.app.planHistoryBroadcast(f.tid, f.session.nativeUserEcho("sealed wake", null, submittedUuid));
 		drainNextTicks();
 		assert(td.status == TaskStatus.active && sleeper.database.loadConditionWaits().length == 0);
-		assert(sleeper.notices == ["cancelled_by_message marker previous output"]);
+		assert(writes == 1);
 	}
 }
 

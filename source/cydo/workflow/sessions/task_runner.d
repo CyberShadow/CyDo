@@ -1006,6 +1006,8 @@ struct TaskSessionRunnerHost
 	void delegate(int tid, bool held) historyLeaseChanged;
 	void delegate(int tid, Exception failure) taskLaunchFailed;
 	void delegate(int tid) taskStopRequested;
+	/// Every user End and Kill drops the wait notice the task still owes.
+	void delegate(int tid) dropOwedWaitNotice;
 	void delegate(int tid, AgentSession session, ReturnCause cause) sessionEnded;
 	void delegate(int tid) pauseAvailabilityChanged;
 	void delegate(int tid) publishPauseChange;
@@ -1463,8 +1465,11 @@ class TaskSessionRunner
 				host_.breakWaitCycles = (int, AgentSession) => false;
 			if (host_.nativeTitleObserved is null)
 				host_.nativeTitleObserved = (int, string) {};
+			if (host_.dropOwedWaitNotice is null)
+				host_.dropOwedWaitNotice = (int) {};
 		}
 		assert(host_.nativeTitleObserved !is null, "Task session runner requires nativeTitleObserved");
+		assert(host_.dropOwedWaitNotice !is null, "Task session runner requires dropOwedWaitNotice");
 	}
 
 	private void completeIdleSubtask(TaskData* task)
@@ -3568,6 +3573,7 @@ public:
 	void requestTaskEnd(int tid)
 	{
 		auto task = requireTask(tid, "End requires a live task");
+		host_.dropOwedWaitNotice(tid);
 		if (task.status == TaskStatus.sleeping)
 		{
 			auto session = sessionForTask(tid);
@@ -3886,6 +3892,7 @@ public:
 		foreach (tid; members)
 		{
 			auto task = requireTask(tid, "Task tree member must exist");
+			host_.dropOwedWaitNotice(tid);
 			auto session = sessionForTask(tid);
 			auto plan = killPlan(task, session, stopSupported(tid), subtree: true);
 			if (plan.any)
@@ -3902,6 +3909,7 @@ public:
 	string killTask(int tid, bool stopSupported)
 	{
 		auto task = requireTask(tid, "Task must exist to kill");
+		host_.dropOwedWaitNotice(tid);
 		auto session = sessionForTask(tid);
 		return executeKill(task, session, killPlan(task, session, stopSupported));
 	}
@@ -5621,17 +5629,12 @@ public:
 
 			const provisional = requireTask(tid, "Task must exist before spawning session").status == TaskStatus.sleeping;
 			StartedTaskSession started;
-			Nullable!string notice;
 			try
-			{
-				if (provisional)
-					notice = host_.conditionWaits().messageWakeNotice(tid);
 				started = startTaskSession(tid, &probes.grant);
-			}
 			catch (Exception e)
 				return failStart(tid, e);
-			if (!notice.isNull)
-				host_.conditionWaits().beginWake(tid, WakeOrigin.message, notice.get);
+			if (provisional && !host_.conditionWaits().waking(tid))
+				host_.conditionWaits().beginWake(tid, WakeOrigin.message);
 			installTaskSession(tid, started, provisional);
 			return resolve(ProcessState.Alive);
 		}
@@ -5819,7 +5822,7 @@ public:
 			|| host_.getTask(tid).status != TaskStatus.sleeping)
 			return;
 		binding.provisionalWake = false;
-		host_.conditionWaits().commitWake(tid, target);
+		host_.conditionWaits().commitWake(tid);
 	}
 
 	void noteAgentActivity(int tid)
@@ -15917,6 +15920,8 @@ version (unittest) package(cydo) final class SleepingExitFixture
 	import std.datetime : Clock;
 	import cydo.protocol : ConditionCheck, ConditionCheckOutcome;
 	import cydo.workflow.sessions.condition_waits : ConditionWaitsHost;
+	import cydo.foundation.testing : repositoryTestPath;
+	import std.file : copy;
 
 	MemoryExitFixture session;
 	ConditionWaits waits;
@@ -15925,8 +15930,6 @@ version (unittest) package(cydo) final class SleepingExitFixture
 	CydoConfig config;
 	long started;
 	string previousCheck;
-	string[] notices;
-	void delegate(int, AgentSession, string) forwardNotice;
 	int parked;
 	void delegate(int) parkMailbox;
 	bool renderFails;
@@ -15941,6 +15944,8 @@ version (unittest) package(cydo) final class SleepingExitFixture
 		this.command = command;
 		this.timeout = timeout;
 		session = new MemoryExitFixture(root, TaskStatus.sleeping, "saved-session", false, onYield, sharedTasks);
+		copy(repositoryTestPath("defs/prompts/wait_until_message.md"),
+			buildPath(root, "defs", "prompts", "wait_until_message.md"));
 		database = Persistence(":memory:", Durability.fast);
 		assert(database.createTask() == 1);
 		started = stdTimeToUnixMillis(Clock.currStdTime) - age;
@@ -15960,11 +15965,6 @@ version (unittest) package(cydo) final class SleepingExitFixture
 				if (renderFails)
 					throw new Exception("undefined wake variable");
 				return vars["reason"] ~ " " ~ vars["description"] ~ " " ~ vars["output"];
-			},
-			queueWaitEndedNotice: (id, target, notice) {
-				notices ~= notice;
-				if (forwardNotice !is null)
-					forwardNotice(id, target, notice);
 			},
 			conditionWakeFailed: (id, body) {
 				runner.settleRecoveryWakeFailure(id);
@@ -16160,23 +16160,18 @@ unittest
 @("A synchronous submission refusal keeps the original sleeping wait")
 unittest
 {
-	foreach (renderFails; [false, true])
-	{
-		auto scratch = TestDir("waituntil-launch-refusal");
-		auto f = new SleepingExitFixture(scratch.path);
-		f.waits.schedule(1);
-		f.renderFails = renderFails;
-		f.agent.createFailure = "Agent launcher is unavailable";
-		f.message(delegate SubmissionOutcome(AgentSession target, TurnClaim claim) {
-			assert(false, "Launch refusal wrote to the agent");
-		});
-		drainNextTicks();
-		f.assertIntact();
-		assert(f.agent.createCalls == (renderFails ? 0 : 1) && f.terminalResults.length == 0);
-		assert(f.diagnostics.length == 1
-			&& f.diagnostics[0].canFind(renderFails ? "undefined wake variable" : f.agent.createFailure));
-		f.waits.suspend(1);
-	}
+	auto scratch = TestDir("waituntil-launch-refusal");
+	auto f = new SleepingExitFixture(scratch.path);
+	f.waits.schedule(1);
+	f.agent.createFailure = "Agent launcher is unavailable";
+	f.message(delegate SubmissionOutcome(AgentSession target, TurnClaim claim) {
+		assert(false, "Launch refusal wrote to the agent");
+	});
+	drainNextTicks();
+	f.assertIntact();
+	assert(f.agent.createCalls == 1 && f.terminalResults.length == 0);
+	assert(f.diagnostics.length == 1 && f.diagnostics[0].canFind(f.agent.createFailure));
+	f.waits.suspend(1);
 }
 
 @("A provisional native wake commits only at the matching echo")
@@ -16228,7 +16223,7 @@ unittest
 			{
 				f.task.observeNativeStdout("wake-uuid", f.task.history.generation);
 				assert(f.task.status == TaskStatus.active && f.database.loadConditionWaits().length == 0);
-				assert(f.notices == (condition ? [] : ["cancelled_by_message marker previous output"]));
+				assert(f.waits.cancelledWait(1) == (condition ? null : "marker"));
 			}
 			auto target = f.agent.sessions[0];
 			target.failureAtExit = "Launcher could not execute";
@@ -16381,7 +16376,7 @@ unittest
 			return SubmissionOutcome();
 		});
 		drainNextTicks();
-		assert(f.notices == ["cancelled_by_message marker previous output"]);
+		assert(f.waits.cancelledWait(1) == "marker");
 		assert(f.diagnostics.length == 0);
 	}
 }
@@ -16476,7 +16471,7 @@ unittest
 	receipt.fulfill(SubmissionOutcome());
 	drainNextTicks();
 	assert(conditionTarget !is null && f.agent.createCalls == 1);
-	assert(f.task.status == TaskStatus.active && f.diagnostics.length == 0 && f.notices.length == 0);
+	assert(f.task.status == TaskStatus.active && f.diagnostics.length == 0 && f.waits.cancelledWait(1) is null);
 }
 
 @("End and Kill fence real queued wakes before launching")
@@ -16573,7 +16568,7 @@ unittest
 	import cydo.workflow.workspace.archive_manager : archiveTaskSnapshot;
 
 	auto gitEnv = testGitEnvironment();
-	foreach (scenario; ["end", "renderFails", "createFails"])
+	foreach (scenario; ["end", "createFails"])
 	{
 		withGitMetadataLaunchFixture(gitEnv, "waituntil-held-probe-" ~ scenario, (GitMetadataLaunchFixture git) {
 			auto f = new SleepingExitFixture(git.root);
@@ -16592,7 +16587,6 @@ unittest
 			};
 			f.waits.schedule(1);
 			assert(archiveTaskSnapshot(*f.task, false).running);
-			f.renderFails = scenario == "renderFails";
 			if (scenario == "createFails")
 				f.agent.createFailure = "Agent launcher is unavailable";
 
@@ -16620,9 +16614,8 @@ unittest
 			else
 			{
 				f.assertIntact();
-				assert(f.agent.createCalls == (scenario == "renderFails" ? 0 : 1));
-				assert(f.diagnostics.length == 1
-					&& f.diagnostics[0].canFind(scenario == "renderFails" ? "undefined wake variable" : f.agent.createFailure));
+				assert(f.agent.createCalls == 1);
+				assert(f.diagnostics.length == 1 && f.diagnostics[0].canFind(f.agent.createFailure));
 				f.waits.suspend(1);
 			}
 		});

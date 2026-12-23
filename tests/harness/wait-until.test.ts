@@ -8,6 +8,7 @@ import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { harnessTest } from "../lib/harness";
 import {
   assertWake,
+  hasAgentReply,
   markerCommand,
   taskSnapshots,
   waitForCheck,
@@ -94,5 +95,58 @@ harnessTest(
     assert.ok(
       taskSnapshots(client, tid).every((task) => task.status !== "sleeping"),
     );
+  },
+);
+
+harnessTest(
+  "A user message that ends a wait carries the notice in its own transcript row",
+  waitUntilOptions,
+  async ({ client, agentType }) => {
+    const tid = await client.createTask(agentType, waitPrompt("exit 1"));
+    await waitForSleep(client, tid);
+    const after = client.frames.length;
+    const prompt = 'reply with "incoming-message-received"';
+    client.sendMessage(tid, prompt);
+
+    await client.waitFor("agent answers the message", () =>
+      hasAgentReply(client, tid, "incoming-message-received"),
+    );
+    await client.waitForTurnIdle(
+      tid,
+      (task) => task.status === "alive" && task.alive,
+    );
+    const assertOneRow = () => {
+      const rows = client.systemMessages(tid, "Wait ended");
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0]!.pending ?? false, false);
+      assert.equal(canonicalUserTextFromDisplayMessage(rows[0]!), prompt);
+      assert.equal(
+        client.tasks
+          .get(tid)!
+          .messages.filter(
+            (message) =>
+              message.type === "user" &&
+              canonicalUserTextFromDisplayMessage(message) === prompt,
+          ).length,
+        1,
+      );
+    };
+    assertOneRow();
+    assert.equal(
+      taskSnapshots(client, tid).at(-1)?.condition_wait ?? null,
+      null,
+    );
+    assert.ok(
+      !client.frames
+        .slice(after)
+        .some(
+          (frame) =>
+            "event" in frame &&
+            frame.tid === tid &&
+            frame.event.type === "cydo/task_diagnostic",
+        ),
+    );
+    await client.reloadHistory(tid);
+    assertOneRow();
   },
 );

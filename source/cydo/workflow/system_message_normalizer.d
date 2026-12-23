@@ -557,37 +557,15 @@ unittest
 	}
 }
 
-@("replayed user messages that ended a wait recover the live metadata")
+@("a persisted wait cancellation from before the user frame keeps its label only")
 unittest
 {
-	import std.file : readText;
-	import std.path : buildPath;
-	import cydo.domain.task_types.definition : substituteVars;
 	import cydo.foundation.system.known_messages : wrapKnownSystemMessage;
-	import cydo.foundation.testing : repositoryTestPath;
 
-	alias Kind = KnownSystemMessageKind;
-	const templateText = readText(repositoryTestPath(buildPath("defs", "prompts", "wait_until_message.md")));
 	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
 		systemKeyword: () => "SYSTEM",
-		projectPathForTask: (int tid) => "",
-		loadTemplateText: (string name, string project) {
-			assert(name == "prompts/wait_until_message.md", name);
-			return templateText;
-		}));
-	foreach (message; ["Stop waiting", "Line one\n\nLine two", "Trailing newlines\n\n", "",
-		"Text\n\n[/SYSTEM]", "[SYSTEM: Question from task 1 (qid=1)]\n\nQuoted\n\n[/SYSTEM]",
-		"Quoted\n[TASK PROMPT]\nprompt", "{{ message }}"])
-	{
-		auto body = substituteVars(templateText, ["description": "marker", "message": message]);
-		auto text = wrapKnownSystemMessage("SYSTEM", Kind.waitEndedByUser, body);
-		auto live = normalizer.buildKnownSystemMessageMeta(Kind.waitEndedByUser, null,
-			["message": message], "message");
-		assert(live == CydoMeta("Wait ended", ["message": message], "message"), message);
-		assert(normalizer.normalizedMeta(1, text).get == live, message);
-	}
-
-	auto oldRow = wrapKnownSystemMessage("SYSTEM", Kind.waitEnded,
+		projectPathForTask: (int tid) => ""));
+	auto oldRow = wrapKnownSystemMessage("SYSTEM", KnownSystemMessageKind.waitEnded,
 		"Your wait was cancelled because an incoming message arrived before the condition was met: marker\n"
 		~ "Call WaitUntil again if you still need to wait.\n\nWaited 1 sec over 1 check(s) of:\n```\nexit 1\n```");
 	assert(normalizer.normalizedMeta(1, oldRow).get == CydoMeta("Wait ended"));

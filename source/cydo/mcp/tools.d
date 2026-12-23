@@ -93,7 +93,7 @@ enum string waitUntilToolDescription =
 	"other tools or generate further output. Your session ends and CyDo keeps checking. Later " ~
 	"failed checks are shown to the user and retried.\n\n" ~
 	"When the condition is met or timeout passes, your session resumes with the last check's " ~
-	"output. An incoming message cancels the wait and CyDo sends a follow-up system notice. " ~
+	"output. An incoming message cancels the wait and tells you so. " ~
 	"Call WaitUntil again if you still need to wait. Checks are time-limited and output is " ~
 	"truncated, so print only what changed. Files you write persist between checks.\n\n" ~
 	"Set blocking when the command itself waits until the condition is true. It then has no " ~

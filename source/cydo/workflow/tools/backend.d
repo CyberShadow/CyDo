@@ -1186,11 +1186,6 @@ public:
 					message ~= format(", giving up after %s seconds", spec.timeoutSeconds.get);
 				message ~= ". Yield your turn IMMEDIATELY: do not call any more tools or generate output. " ~
 					"Your session will end and resume when the condition is met, the wait times out, or a message arrives.";
-				string notice;
-				try
-					notice = waits.armedCancelNotice(tid, spec);
-				catch (Exception e)
-					return McpResult("WaitUntil could not prepare its wake message: " ~ e.msg, true);
 				if (cancellation.cancelled || current.sessionIncarnation != incarnation
 					|| current.sessionEndPending || current.status == TaskStatus.completed || current.status == TaskStatus.failed)
 					return McpResult("WaitUntil was not armed because its tool call ended.", true);
@@ -1198,7 +1193,7 @@ public:
 					? McpResult(message)
 					: McpResult.structured(`{"status":"armed","message":` ~ toJson(message) ~ `}`);
 				current.pendingContinuation = new PendingContinuation(
-					PendingContinuation.Kind.waitUntil, null, null, message, spec, notice, result.structuredContent);
+					PendingContinuation.Kind.waitUntil, null, null, message, spec, result.structuredContent);
 				return result;
 			}
 		});
@@ -18468,16 +18463,10 @@ unittest
 	task.taskType = "waiter";
 	auto type = TaskTypeDef(name: task.taskType);
 	auto config = CydoConfig.init;
-	bool renderFails;
 	auto waits = new ConditionWaits(ConditionWaitsHost(
 		currentConfig: () => &config,
 		mcpSocketPath: () => "/test/mcp.sock",
 		acquireOperationLaunch: (int id) { return resolve(testLaunch()); },
-		renderWakeMessage: (id, vars) {
-			if (renderFails)
-				throw new Exception("undefined wake variable");
-			return vars["description"];
-		},
 	));
 	auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		getTask: id => withTestProcessQueue(&task),
@@ -18529,12 +18518,6 @@ unittest
 	assert(!submitting.get.structuredContent);
 	assert(task.pendingContinuation is null);
 	task.releaseTurn(claim);
-
-	renderFails = true;
-	auto renderFailure = probe("marker", "exit 1");
-	assert(renderFailure.isError && renderFailure.text.canFind("undefined wake variable"));
-	assert(task.pendingContinuation is null);
-	renderFails = false;
 
 	auto cancellation = new ToolCallCancellation;
 	Nullable!McpResult cancelledAfterProbe;
@@ -18797,7 +18780,7 @@ unittest
 		new ToolCallCancellation).ignoreResult();
 	drainNextTicks();
 	assert(f.task.status == TaskStatus.waiting && f.database.loadConditionWaits().length == 0);
-	assert(f.notices == ["cancelled_by_message marker previous output"]);
+	assert(f.waits.cancelledWait(1) == "marker");
 	assert(backend.mailbox(2).events.length == 1);
 }
 

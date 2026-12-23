@@ -457,6 +457,7 @@ version (unittest) package(cydo.server) final class AdmissionRecordingClaudeSess
 	import cydo.agent.session : McpStatusReply;
 
 	string[] calls;
+	const(ContentBlock)[][] sent;
 	bool readsHeld;
 	bool acceptSubmission;
 	private bool closed_;
@@ -500,7 +501,15 @@ version (unittest) package(cydo.server) final class AdmissionRecordingClaudeSess
 		string nativeSubmissionUuid = null, MessageSource source = MessageSource.harness)
 	{
 		calls ~= "send";
+		sent ~= content;
 		return acceptSubmission ? resolve(AgentSubmissionReceipt.appServerAccepted) : new Promise!AgentSubmissionReceipt;
+	}
+
+	override Promise!AgentSubmissionReceipt sendCompactCommand(const(ContentBlock)[] content,
+		string nativeSubmissionUuid)
+	{
+		calls ~= "compact";
+		return resolve(AgentSubmissionReceipt.localEnqueued);
 	}
 
 	override Promise!bool withdrawQueuedMessage(string uuid)
@@ -1035,6 +1044,42 @@ version (unittest) package(cydo.server) WsMessage testSealDraft(App app, int tid
 {
 	return WsMessage(type: WsRequestType.seal_draft, tid: tid, base_rev: Nullable!long(app.tasks[tid].draftRev),
 		item_id: itemId, text: text, image_ids: imageIds, correlation_id: itemId);
+}
+
+/// The submission for a user message that ends a wait, under the shipped template.
+version (unittest) package(cydo.server) string testWaitEndedUserMessage(string description, string message)
+{
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
+
+	return wrapKnownSystemMessage("SYSTEM", KnownSystemMessageKind.waitEndedByUser,
+		"Your wait ended because this message arrived. You were waiting for: " ~ description
+		~ "\nCall WaitUntil again if you still need it.\n\n" ~ message ~ "\n");
+}
+
+/// The metadata on a published message is what replaying the text that the
+/// agent received yields.
+version (unittest) package(cydo.server) auto assertLiveMetaReplays(App app, int tid,
+	string submissionFrame, const(ContentBlock)[] received)
+{
+	import cydo.protocol : CydoMeta, UnconfirmedUserEventEnvelope;
+	import cydo.protocol.user_event : UserEventInput;
+	import cydo.workflow.system_message_normalizer : SystemMessageNormalizer, SystemMessageNormalizerHost;
+
+	// The hosts that production gives the parts replay uses.
+	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+		systemKeyword: () => app.config.system_keyword,
+		projectPathForTask: (int id) => app.tasks[id].projectPath,
+		parentTid: (int id) => app.tasks[id].parentTid,
+		loadTemplateText: &app.taskPrompts.loadTemplateText,
+	));
+	@JSONPartial static struct Echo { CydoMeta[] meta; }
+	auto live = jsonParse!Echo(
+		jsonParse!UnconfirmedUserEventEnvelope(submissionFrame).unconfirmedUserEvent.json).meta;
+	auto event = UserEventInput(type: "item/started", item_type: "user_message",
+		content: JSONFragment(toJson(received)));
+	const replayed = normalizer.replayMetaJson(event, tid);
+	assert(live.length && toJson(live) == replayed, "live " ~ toJson(live) ~ " replayed " ~ replayed);
+	return live;
 }
 
 version (unittest) package(cydo.server) DraftUpdatedMessage[] testOutboxReturns(string[] frames)

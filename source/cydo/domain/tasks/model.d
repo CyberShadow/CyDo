@@ -2406,7 +2406,6 @@ struct PendingContinuation
 	string resultText;
 	/// Validated and clamped WaitUntil request; only set for Kind.waitUntil.
 	ConditionWaitSpec wait;
-	string waitCancelNotice;
 	OwnedJSONFragment resultStructuredContent;
 	/// Native UUID of the structurally linked Claude interruption record removed
 	/// by the persisted repair, set only after the JSONL rewrite succeeds.
@@ -3776,13 +3775,10 @@ struct TaskData
 		return pendingContinuation !is null && pendingContinuation.kind == PendingContinuation.Kind.waitUntil;
 	}
 
-	string dropPendingWait()
+	void dropPendingWait()
 	{
-		if (!hasPendingWait)
-			return null;
-		auto notice = pendingContinuation.waitCancelNotice;
-		pendingContinuation = null;
-		return notice;
+		if (hasPendingWait)
+			pendingContinuation = null;
 	}
 	bool titleGenDone; // automatic titling settled (generated, adopted, or overridden)
 	bool nativeTitlePending; // awaiting native title from a NativeTitleAgent session
