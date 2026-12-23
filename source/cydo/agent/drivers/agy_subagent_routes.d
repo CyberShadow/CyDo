@@ -368,7 +368,7 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 
 	void handleSessionUpdate(const ref AcpSessionUpdate update, string raw)
 	{
-		auto admission = hub.owner.admitAgyUpdate(update, translator);
+		auto admission = hub.owner.admitAgyUpdate(update);
 		if (admission == AgyAdmission.ignore)
 			return;
 		auto toolName = translator.toolName(update);
@@ -386,7 +386,7 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 		case AgyAdmission.unsolicited:
 			hub.owner.protocolFailure("Antigravity produced subagent output without a CyDo prompt (" ~ update.sessionUpdate ~ ")", raw);
 			return;
-		case AgyAdmission.metadata, AgyAdmission.turnOutput, AgyAdmission.lateToolCompletion:
+		case AgyAdmission.metadata, AgyAdmission.turnOutput, AgyAdmission.idleOutput:
 			break;
 		case AgyAdmission.replay, AgyAdmission.ignore, AgyAdmission.consult, AgyAdmission.cancel:
 			assert(false, "Unexpected admission for a loaded Antigravity subagent");

@@ -16,14 +16,13 @@ struct AgyPromptOutcome
 	bool settled; // The logical prompt op has settled.
 }
 
-enum AgyAdmission { metadata, replay, turnOutput, lateToolCompletion, consult, cancel, unsolicited, ignore }
+enum AgyAdmission { metadata, replay, turnOutput, idleOutput, consult, cancel, unsolicited, ignore }
 
 struct AgyFrame
 {
 	enum Kind { update, permissionRequest }
 	Kind kind;
 	string updateKind;
-	bool knownToolCompletion;
 }
 
 bool isAgyMetadata(string kind)
@@ -182,7 +181,6 @@ struct AgyWorkerLifecycle
 
 	void awaitTurnConfirmation()
 	{
-		assert(op_ == AgyOp.prompt);
 		turnConfirmed_ = false;
 	}
 
@@ -291,10 +289,11 @@ struct AgyWorkerLifecycle
 		final switch (frame.kind)
 		{
 		case AgyFrame.Kind.permissionRequest:
-			if (!prompt)
-				return AgyAdmission.unsolicited;
-			return interrupted_ || (endRequested && end_.get.mode != EndMode.finishTurn)
-				? AgyAdmission.cancel : AgyAdmission.consult;
+			// finishTurn lets only an outstanding prompt finish its turn.
+			if (interrupted_ || (endRequested && (end_.get.mode != EndMode.finishTurn || !prompt))
+				|| phase_ >= AgyPhase.closing)
+				return AgyAdmission.cancel;
+			return phase_ == AgyPhase.ready ? AgyAdmission.consult : AgyAdmission.unsolicited;
 		case AgyFrame.Kind.update:
 			if (isAgyMetadata(frame.updateKind))
 				return AgyAdmission.metadata;
@@ -302,14 +301,11 @@ struct AgyWorkerLifecycle
 				return AgyAdmission.turnOutput;
 			if (!op_.isNull && op_.get == AgyOp.resumeLoad)
 				return AgyAdmission.replay;
-			if (frame.knownToolCompletion)
-			{
-				if (phase_ == AgyPhase.ready)
-					return AgyAdmission.lateToolCompletion;
-				if (phase_ >= AgyPhase.closing)
-					return AgyAdmission.ignore;
-			}
-			return AgyAdmission.unsolicited;
+			// agy starts turns by itself, for example when a daemon command
+			// finishes, and does not report when they end.
+			if (phase_ == AgyPhase.ready)
+				return AgyAdmission.idleOutput;
+			return phase_ >= AgyPhase.closing ? AgyAdmission.ignore : AgyAdmission.unsolicited;
 		}
 	}
 }
@@ -357,24 +353,15 @@ unittest
 		worker.opened();
 		assert(worker.next(true, true, true) == dispatchPrompt);
 		assert(worker.next(true, true, false) == wait);
-		// Idle open-tool completion is admitted without starting a turn; other idle updates stay unsolicited.
-		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", true))
-			== AgyAdmission.lateToolCompletion);
-		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update"))
-			== AgyAdmission.unsolicited);
-		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk"))
-			== AgyAdmission.unsolicited);
+		foreach (kind; ["tool_call", "tool_call_update", "agent_message_chunk", "user_message_chunk"])
+			assert(worker.admit(AgyFrame(AgyFrame.Kind.update, kind)) == AgyAdmission.idleOutput);
 		worker.begin(AgyOp.liveConfig);
 		assert(worker.next(true, true, true) == wait);
-		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", true))
-			== AgyAdmission.lateToolCompletion);
-		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.unsolicited);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.idleOutput);
 		worker.settle(AgyOp.liveConfig);
 		worker.beginPrompt(2);
 		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.turnOutput);
-		foreach (known; [false, true])
-			assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", known))
-				== AgyAdmission.turnOutput);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update")) == AgyAdmission.turnOutput);
 		assert(worker.requestEnd(EndMode.finishTurn));
 		assert(worker.requestEnd(EndMode.terminate));
 		assert(!worker.requestEnd(EndMode.finishTurn));
@@ -386,24 +373,24 @@ unittest
 		assert(worker.next(true, true, false) == sendClose);
 		assert(worker.next(true, false, false) == closeInput);
 		worker.begin(AgyOp.close);
-		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", true)) == AgyAdmission.ignore);
-		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.unsolicited);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update")) == AgyAdmission.ignore);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.ignore);
 		assert(worker.next(true, true, false) == wait);
 		worker.settle(AgyOp.close);
 		assert(worker.next(true, true, false) == closeInput);
 		worker.processRetiring();
 		// Buffered completion after close reply while draining (and after exit) stays ignored.
-		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", true)) == AgyAdmission.ignore);
-		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.unsolicited);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update")) == AgyAdmission.ignore);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.ignore);
 		assert(worker.next(true, false, false) == wait);
 		worker.exited();
-		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", true)) == AgyAdmission.ignore);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update")) == AgyAdmission.ignore);
 		worker.reaped();
 		assert(worker.next(true, false, true) == wait);
 	}
 }
 
-@("Antigravity admits permission requests only in an outstanding prompt")
+@("Antigravity admits permission requests while ready")
 unittest
 {
 	auto permission = AgyFrame(AgyFrame.Kind.permissionRequest);
@@ -421,9 +408,14 @@ unittest
 		worker.settle(op);
 	}
 	worker.opened();
-	assert(worker.admit(permission) == AgyAdmission.unsolicited);
+	assert(worker.admit(permission) == AgyAdmission.consult);
 	worker.begin(AgyOp.liveConfig);
-	assert(worker.admit(permission) == AgyAdmission.unsolicited);
+	assert(worker.admit(permission) == AgyAdmission.consult);
+	auto ending = worker;
+	ending.requestEnd(EndMode.finishTurn);
+	assert(ending.admit(permission) == AgyAdmission.cancel);
+	ending.settle(AgyOp.liveConfig);
+	assert(ending.admit(permission) == AgyAdmission.cancel);
 	worker.settle(AgyOp.liveConfig);
 	worker.beginPrompt(2);
 	assert(worker.admit(permission) == AgyAdmission.consult);
@@ -434,7 +426,7 @@ unittest
 	assert(worker.admit(update) == AgyAdmission.turnOutput);
 	worker.promptReplied(2, AgyPromptReply.result);
 	worker.begin(AgyOp.close);
-	assert(worker.admit(permission) == AgyAdmission.unsolicited);
+	assert(worker.admit(permission) == AgyAdmission.cancel);
 	assert(worker.fail() && worker.failed && !worker.fail());
 	assert(worker.admit(permission) == AgyAdmission.ignore);
 	assert(worker.admit(update) == AgyAdmission.ignore);
@@ -503,7 +495,7 @@ unittest
 		worker.interruptPrompt();
 		assert(worker.admit(permission) == AgyAdmission.cancel);
 		worker.promptReplied(2, AgyPromptReply.result);
-		assert(worker.admit(permission) == AgyAdmission.unsolicited);
+		assert(worker.admit(permission) == AgyAdmission.consult);
 	}
 }
 

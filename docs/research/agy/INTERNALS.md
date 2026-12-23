@@ -106,13 +106,67 @@ follow-up output, once the command had finished. A daemon command
 after the text, about 3.5 s before the command finished. A daemon cron job
 (`schedule` with `IsDaemon: true`) does not hold it either: `end_turn` arrived
 while the job was still open (task 71971). When a daemon finishes while agy is
-idle, agy writes output outside any prompt.
+idle, agy [starts a turn by itself](#turns-agy-starts-by-itself).
 
 agy 1.5.31 supplied worker-generated `step-N` assistant
 message IDs. Initialize advertised `turnUsage`, and sampled usage updates
 reported it at `update._meta.antigravity.turnUsage`. The updated mock routed
 MCP calls through `call_mcp_tool` with kind `execute`. The old flat tool name
 `mcp_probe_block` failed tool validation on 1.5.31.
+
+## Turns agy starts by itself
+
+**Observed** on 1.5.31 over ACP (tasks 71971 and 72002). agy runs a full model
+turn without a `session/prompt`, with several passes, tool calls and permission
+requests, after:
+
+- a daemon `run_command` finishes while agy is idle;
+- a `schedule` cron job with `IsDaemon: true` fires while agy is idle;
+- a daemon inside a subagent finishes while the root is idle. No root tool
+  completion precedes this turn.
+
+A daemon that finishes during a prompt that is running a tool is absorbed into
+that turn. A one-shot `schedule` timer and a subagent running an ordinary
+command start no such turn, because agy holds the prompt open.
+
+The turn has no prompt response, stop reason or other end marker.
+`usage_update` cannot stand in for one. It also follows intermediate passes,
+before their tool calls, it can precede the text, and it was missing after a
+cron turn, after the second of two back-to-back turns and after a provider
+error. ACP v2 defines `state_update` to report agent-initiated work, and agy
+1.5.31 does not send it. agy does add an `executor_metadata` row per finished
+turn to `conversations/<id>.db`. CyDo deliberately does not read that private
+database (owner ruling).
+
+Requests sent during the turn:
+
+| Request | Observed |
+|:--|:--|
+| `session/prompt` while text streams | Answered after the turn's own text, with one reply |
+| `session/prompt` while a tool runs or a permission is open | Joins the running turn, with one reply |
+| `session/cancel` | Stops the turn without an acknowledgement |
+| `session/close` | Stops the turn |
+| `session/fork` | Succeeds |
+| `model` and `thought_level` changes | Accepted, and the turn finishes |
+
+A prompt sent right after `session/cancel` can be cancelled too. agy then
+replies `stopReason: cancelled` and echoes the message late:
+
+| Prompt sent | Lost |
+|:--|--:|
+| Right after cancel, permission open | 3 of 46 |
+| 50 ms after cancel, permission open | 0 of 44 |
+| After agy's failed tool update | 0 of 92 |
+| Permission answered `cancelled`, no `session/cancel` | 0 of 46 |
+| Right after cancel, text streaming | 1 of 46 |
+| 10, 50 or 200 ms after cancel, text streaming | 0 of 111 |
+
+Through CyDo, with a message already waiting on a permission, 2 of 3 runs lost
+it.
+
+The end of the turn's own text can confirm the first of two quick prompts, so
+CyDo may send the second early. 625 raw trials, about half pinned to one CPU,
+showed no reordering. A positive control reproduced the task 71835 race.
 
 ## Handoff timing
 

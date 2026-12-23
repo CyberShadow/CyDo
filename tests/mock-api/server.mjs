@@ -3030,7 +3030,16 @@ function handleGeminiGenerateContent(req, res) {
     }
 
     if (!prompt) {
-      send([{ text: idleNotice ? "subagent idle" : "Done." }]);
+      // Tell a daemon's completion turn apart from the turn that started it.
+      const daemonFinished =
+        events.at(-1).kind === "background_notice" &&
+        events.some(
+          (event) =>
+            event.kind === "user_prompt" &&
+            /run daemon command /i.test(event.text),
+        );
+      const text = daemonFinished ? "Daemon finished." : "Done.";
+      send([{ text: idleNotice ? "subagent idle" : text }]);
       return;
     }
 

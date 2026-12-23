@@ -232,15 +232,6 @@ package(cydo.agent) final class AgyUpdateTranslator
 		return open !is null && holdsTurn(*open);
 	}
 
-	bool acceptsTerminalToolUpdate(const ref AcpSessionUpdate upd) const
-	{
-		if (upd.sessionUpdate != "tool_call_update" || (upd.status != "completed" && upd.status != "failed"))
-			return false;
-		auto open = upd.toolCallId in openTools_;
-		return open !is null && (open.state == OpenToolState.running
-			|| (upd.status == "failed" && !isBareToolUpdate(upd)));
-	}
-
 	private string nextItemId(string prefix)
 	{
 		return replayMode_
@@ -1544,11 +1535,17 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		return receipt;
 	}
 
+	/// A queued prompt waits for every unanswered root permission.
+	private @property bool promptWritable() const
+	{
+		return pendingPrompts_.length > 0 && !pendingPermissions_.length;
+	}
+
 	private AgyStep advance()
 	{
 		scope (exit) notifyInputState();
 		auto step = lifecycle_.next(server_ !is null && server_.boundSessionId.length > 0,
-			server_ !is null && !server_.inputClosed, pendingPrompts_.length > 0 && !pendingPermissions_.length);
+			server_ !is null && !server_.inputClosed, promptWritable);
 		final switch (step)
 		{
 		case AgyStep.wait:
@@ -1581,7 +1578,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			// tick. An update from that read cannot enter a newly queued turn.
 			onNextTick(socketManager, {
 				if (lifecycle_.next(server_.boundSessionId.length > 0,
-					!server_.inputClosed, pendingPrompts_.length > 0) != AgyStep.dispatchPrompt)
+					!server_.inputClosed, promptWritable) != AgyStep.dispatchPrompt)
 					return;
 				auto next = pendingPrompts_.front;
 				pendingPrompts_.popFront();
@@ -1669,6 +1666,15 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	private void dispatchPrompt(QueuedPrompt prompt)
 	{
+		// A turn that agy started by itself has no end marker and can leave its
+		// row open.
+		foreach (ev; translator_.flushOpenItems())
+		{
+			ev.turnActivity = TranslatedEvent.TurnActivity.notification;
+			output_.publish(ev);
+		}
+		if (resumeSessionId_.length == 0)
+			appendReplayAfterHeld(replayTranslator_.flushOpenItems());
 		translator_.beginTurn();
 		owner_ = writePrompt(prompt);
 		lifecycle_.beginPrompt(owner_.sent.id);
@@ -1738,13 +1744,17 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	}
 
 	/// Publish a live user message that no CyDo submission accounts for.
-	private void publishUnmatchedUserMessage(const ref AcpSessionUpdate upd, string raw)
+	private void publishUnmatchedUserMessage(const ref AcpSessionUpdate upd, string raw,
+		TranslatedEvent.TurnActivity activity = TranslatedEvent.TurnActivity.inferred)
 	{
 		if (resumeSessionId_.length == 0)
 			appendReplayAfterHeld(replayTranslator_.closeOpenRow()
 				~ replayTranslator_.userMessage(upd, raw, true));
 		foreach (ev; translator_.closeOpenRow() ~ translator_.userMessage(upd, raw, true))
+		{
+			ev.turnActivity = activity;
 			output_.publish(ev);
+		}
 		scopeContentChanged_ = true;
 		notifyInputState();
 	}
@@ -1904,7 +1914,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	void interrupt()
 	{
 		auto deferred = lifecycle_.interruptPrompt();
-		scope (exit) notifyInputState();
+		scope (exit) advance();
 		withdrawPendingPermissions();
 		if (onToolCallsAbandoned_)
 			onToolCallsAbandoned_();
@@ -2094,10 +2104,9 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		return admitsSubagentRoute && lifecycle_.phase == AgyPhase.ready && server_.attachLoadIdle;
 	}
 
-	package AgyAdmission admitAgyUpdate(const ref AcpSessionUpdate update, AgyUpdateTranslator translator)
+	package AgyAdmission admitAgyUpdate(const ref AcpSessionUpdate update)
 	{
-		return lifecycle_.admit(AgyFrame(AgyFrame.Kind.update, update.sessionUpdate,
-			translator.acceptsTerminalToolUpdate(update)));
+		return lifecycle_.admit(AgyFrame(AgyFrame.Kind.update, update.sessionUpdate));
 	}
 
 	AgentSession attachResource(ResourceDiscovery identity)
@@ -2369,7 +2378,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	void handleSessionUpdate(const ref AcpSessionUpdate upd, string raw)
 	{
-		auto admission = admitAgyUpdate(upd, translator_);
+		auto admission = admitAgyUpdate(upd);
 		auto compound = agyCompoundToolSeparator(upd);
 		if (compound >= 0)
 		{
@@ -2411,7 +2420,12 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			if (lifecycle_.phase != AgyPhase.ready)
 				return;
 			goto case AgyAdmission.turnOutput;
-		case AgyAdmission.lateToolCompletion:
+		case AgyAdmission.idleOutput:
+			if (upd.sessionUpdate == "user_message_chunk")
+			{
+				publishUnmatchedUserMessage(upd, raw, TranslatedEvent.TurnActivity.notification);
+				return;
+			}
 			if (resumeSessionId_.length == 0)
 				appendReplayAfterHeld(replayTranslator_.translate(upd, raw));
 			foreach (ev; translator_.translate(upd, raw))
@@ -2462,7 +2476,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		case AgyAdmission.cancel, AgyAdmission.ignore:
 			return false;
 		case AgyAdmission.metadata, AgyAdmission.replay, AgyAdmission.turnOutput,
-			AgyAdmission.lateToolCompletion:
+			AgyAdmission.idleOutput:
 			assert(false, "Update admission for an ACP permission request");
 		case AgyAdmission.consult:
 			return true;
@@ -2543,6 +2557,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				output_.publish(TranslatedEvent(
 					toJson(ItemPermissionEvent("item/permission", toolUseId, ItemPermissionStage.accepted)),
 					rawRequest, AbsTime.init, 0));
+				advance(); // A prompt can wait for an answer given outside a CyDo turn.
 			});
 	}
 
@@ -5698,7 +5713,7 @@ unittest
 			"user before:step-3", "root stop through:step-6", "user before:step-6", "root stop through:step-8"]);
 }
 
-@("Antigravity fails on a user message outside a turn")
+@("Antigravity shows a user message outside a turn")
 unittest
 {
 	foreach (text; ["unknown", "owner"])
@@ -5710,13 +5725,20 @@ unittest
 		sendAgy(f, "owner").ignoreResult();
 		socketManager.loop();
 		f.replyTo(2, agyEndTurn);
+		const beforeIdle = f.events.length;
+		f.update("X");
+		const beforeEcho = f.events.length;
 		auto frame = agyEchoFrame(text);
 		f.conn.feed(frame);
 		socketManager.loop();
-		auto diagnostics = f.published("cydo/task_diagnostic");
-		assert(diagnostics.length == 1 && diagnostics[0].raw == frame);
-		assert(agyUserRows(f.events).length == 1);
-		assert(f.endings == [EndingCause.lost]);
+		assert(f.published("cydo/task_diagnostic").length == 0);
+		// The echo closes the open row and adds its own.
+		assert(f.events[beforeEcho .. $].length > 1);
+		foreach (event; f.events[beforeIdle .. $])
+			assert(event.turnActivity == TranslatedEvent.TurnActivity.notification);
+		auto rows = agyUserRows(f.events);
+		assert(rows.length == 2 && rows[1].raw == frame);
+		f.session.end(EndMode.finishTurn);
 		f.finish();
 	}
 }
@@ -6954,7 +6976,7 @@ unittest
 					return true;
 			return false;
 		}
-		assert(startedTool() == beforeReply);
+		assert(startedTool());
 		auto diagnostics = f.published("cydo/task_diagnostic");
 		if (beforeReply)
 		{
@@ -6966,10 +6988,14 @@ unittest
 		}
 		else
 		{
-			assert(f.events[$ - 1].raw == tool && diagnostics.length == 1);
-			assert(f.methods == ["session/new", "session/prompt", "session/cancel", "session/cancel", "session/close"]);
+			// The tool belongs to a turn that agy started, not to the queued prompt.
+			auto shown = f.published("item/started")[$ - 1];
+			assert(shown.raw == tool && shown.turnActivity == TranslatedEvent.TurnActivity.notification);
+			assert(diagnostics.length == 0 && f.methods.length == 3);
 			socketManager.loop();
-			assert(accepted == 0 && rejected == 1);
+			assert(f.methods[$ - 1] == "session/prompt" && accepted == 1 && rejected == 0);
+			f.reply(`{"stopReason":"end_turn"}`);
+			f.session.end(EndMode.finishTurn);
 		}
 		f.finish();
 	}
@@ -6992,25 +7018,15 @@ unittest
 		enum reply = `{"jsonrpc":"2.0","id":1,"result":{"sessionId":"R"}}`;
 		enum chunk = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"R","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"wire replay"}}}}`;
 		f.conn.feed(beforeReply ? chunk ~ "\n" ~ reply : reply ~ "\n" ~ chunk);
-		if (beforeReply)
-			assert(f.methods == ["session/load"] && f.published("cydo/task_diagnostic").length == 0);
-		else
-		{
-			auto diagnostics = f.published("cydo/task_diagnostic");
-			assert(diagnostics.length == 1 && diagnostics[0].raw == chunk);
-			assert(f.methods == ["session/load", "session/cancel", "session/close"]);
-		}
+		assert(f.methods == ["session/load"] && f.published("cydo/task_diagnostic").length == 0);
 		DriverHistory replay;
 		f.read(() => f.session).then((DriverHistory history) { replay = history; },
 			(Exception error) { assert(false, error.msg); }).ignoreResult();
 		socketManager.loop();
 		assert((replay.events.length > 0) == beforeReply);
-		assert(accepted == (beforeReply ? 1 : 0) && rejected == (beforeReply ? 0 : 1));
-		if (beforeReply)
-		{
-			f.reply(`{"stopReason":"end_turn"}`);
-			f.session.end(EndMode.finishTurn);
-		}
+		assert(accepted == 1 && rejected == 0);
+		f.reply(`{"stopReason":"end_turn"}`);
+		f.session.end(EndMode.finishTurn);
 		f.finish();
 	}
 }
@@ -7034,13 +7050,12 @@ version (unittest) package(cydo) AcpPermissionResult agyPermissionReply(FakeAcpC
 	assert(false, "Missing permission reply");
 }
 
-@("Antigravity rejects idle and opening permissions without consulting policy")
+@("Antigravity rejects opening permissions without consulting policy")
 unittest
 {
 	foreach (policy; ["allow", "ask"])
-		foreach (opening; [false, true])
 		{
-			auto dir = TestDir("agy-idle-permission");
+			auto dir = TestDir("agy-opening-permission");
 			auto f = new AgyLifecycleFixture(dir.path);
 			scope (exit) f.assertWritesComplete();
 			f.start(policy: policy);
@@ -7056,13 +7071,7 @@ unittest
 			};
 			socketManager.loop();
 			auto request = agyPermissionRequest(9);
-			if (opening)
-				f.conn.feed(request ~ "\n" ~ `{"jsonrpc":"2.0","id":1,"result":{"sessionId":"X"}}`);
-			else
-			{
-				f.reply(`{"sessionId":"X"}`);
-				f.conn.feed(request);
-			}
+			f.conn.feed(request ~ "\n" ~ `{"jsonrpc":"2.0","id":1,"result":{"sessionId":"X"}}`);
 			auto diagnostics = f.published("cydo/task_diagnostic");
 			assert(diagnostics.length == 1 && diagnostics[0].raw == request);
 			assert(policyCalls == 0 && promptCalls == 0);
@@ -7101,6 +7110,154 @@ unittest
 	assert(agyPermissionReply(f.conn, 10).outcome.outcome == "cancelled");
 	f.reply(`{"stopReason":"cancelled"}`);
 	f.finish();
+}
+
+@("Antigravity answers an idle permission before a queued prompt")
+unittest
+{
+	foreach (stop; [false, true])
+	{
+		auto dir = TestDir("agy-idle-permission");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		f.start(policy: "ask");
+		auto permissions = cast(PermissionPromptSession) f.session;
+		auto decision = new Promise!string;
+		permissions.onPreToolUse = (ToolPermissionRequest) => ToolCallRuling(ToolCallDecision.ask);
+		permissions.onToolPermissionRequest = (PermissionPrompt, PermissionEscalation) => decision;
+		permissions.onToolPermissionRequestWithdrawn = (string) { decision.fulfill(`{"behavior":"deny"}`); };
+		socketManager.loop();
+		f.reply(`{"sessionId":"X"}`);
+		const beforeIdle = f.events.length;
+		auto text = f.update("X");
+		assert(f.published("item/delta")[$ - 1].raw == text);
+		feedAgyRouteUpdate(f, "X",
+			`{"sessionUpdate":"tool_call","toolCallId":"wire-call","name":"read_file","status":"pending"}`);
+		assert(f.events.length > beforeIdle);
+		foreach (event; f.events[beforeIdle .. $])
+			assert(event.turnActivity == TranslatedEvent.TurnActivity.notification);
+		f.conn.feed(agyPermissionRequest(9));
+		f.session.sendMessage([ContentBlock("text", "queued")]).ignoreResult();
+		socketManager.loop();
+		assert(f.methods == ["session/new"] && f.session.inputState == InputState.busy);
+		const beforePrompt = f.events.length;
+		if (stop)
+			f.session.interrupt();
+		else
+			decision.fulfill(`{"behavior":"allow"}`);
+		socketManager.loop();
+		assert(agyPermissionReply(f.conn, 9).outcome.outcome == (stop ? "cancelled" : "selected"));
+		assert(f.methods == (stop ? ["session/new", "session/cancel", "session/prompt"]
+			: ["session/new", "session/prompt"]));
+		// The row of the self-started turn closes before the prompt's row.
+		size_t[] stops, userRows;
+		foreach (i, event; f.events)
+		{
+			const type = translatedEventHead(event.translated).type;
+			if (type == "turn/stop")
+			{
+				stops ~= i;
+				assert(event.turnActivity == TranslatedEvent.TurnActivity.notification);
+			}
+			else if (type == "item/started"
+				&& translatedEventAs!ItemStartedEvent(event.translated).item_type == "user_message")
+				userRows ~= i;
+		}
+		assert(stops.length == 1 && userRows.length == 1);
+		assert(beforePrompt <= stops[0] && stops[0] < userRows[0]);
+		assert(f.published("cydo/task_diagnostic").length == 0);
+		f.reply(`{"stopReason":"end_turn"}`);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+	}
+}
+
+@("Antigravity holds a queued prompt for a permission read with a config reply")
+unittest
+{
+	auto dir = TestDir("agy-permission-config-read");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	f.start(policy: "ask");
+	auto permissions = cast(PermissionPromptSession) f.session;
+	auto decision = new Promise!string;
+	permissions.onPreToolUse = (ToolPermissionRequest) => ToolCallRuling(ToolCallDecision.ask);
+	permissions.onToolPermissionRequest = (PermissionPrompt, PermissionEscalation) => decision;
+	socketManager.loop();
+	f.reply(`{"sessionId":"X"}`);
+
+	ModelChange change;
+	change.model = "gemini-4-neon";
+	f.session.setModel(change).ignoreResult();
+	f.session.sendMessage([ContentBlock("text", "queued")]).ignoreResult();
+	socketManager.loop();
+	assert(f.methods == ["session/new", "session/set_config_option"]);
+	f.conn.feed(`{"jsonrpc":"2.0","id":2,"result":{"configOptions":[]}}` ~ "\n"
+		~ agyPermissionRequest(9));
+	socketManager.loop();
+	assert(f.methods == ["session/new", "session/set_config_option"]);
+	const beforeAnswer = f.conn.sent.length;
+	decision.fulfill(`{"behavior":"allow"}`);
+	socketManager.loop();
+	assert(agyPermissionReply(f.conn, 9).outcome.outcome == "selected");
+	// The permission response is on the wire before the prompt.
+	import std.algorithm : canFind;
+	auto written = f.conn.sent[beforeAnswer .. $];
+	assert(written.length == 2);
+	assert(written[0].canFind(`"outcome"`) && written[1].canFind(`"session/prompt"`));
+	f.reply(`{"stopReason":"end_turn"}`);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
+@("Antigravity closes the replayed row of its own turn before the next prompt")
+unittest
+{
+	auto dir = TestDir("agy-idle-replay-flush");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	bindAgy(f);
+	f.update("X");
+	f.session.sendMessage([ContentBlock("text", "queued")]).ignoreResult();
+	socketManager.loop();
+	DriverHistory replay;
+	f.read(() => f.session).then((DriverHistory history) { replay = history; },
+		(Exception error) { assert(false, error.msg); }).ignoreResult();
+	socketManager.loop();
+	string[] order;
+	foreach (event; replay.events)
+	{
+		const type = translatedEventHead(event.translated).type;
+		if (type == "turn/stop")
+			order ~= "stop";
+		else if (type == "item/started"
+			&& translatedEventAs!ItemStartedEvent(event.translated).item_type == "user_message")
+			order ~= "user";
+	}
+	assert(order == ["stop", "user"]);
+	f.reply(`{"stopReason":"end_turn"}`);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
+@("Antigravity drops output that arrives while closing")
+unittest
+{
+	auto dir = TestDir("agy-closing-output");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	bindAgy(f);
+	f.session.end(EndMode.finishTurn);
+	assert(f.methods == ["session/new", "session/cancel", "session/close"]);
+	const beforeOutput = f.events.length;
+	f.update("X");
+	feedAgyRouteUpdate(f, "X",
+		`{"sessionUpdate":"tool_call","toolCallId":"late-call","name":"read_file","status":"pending"}`);
+	assert(f.events.length == beforeOutput);
+	assert(f.published("cydo/task_diagnostic").length == 0);
+	f.finish();
+	assert(f.events.length == beforeOutput);
+	assert(f.exits.length == 1 && !f.server.protocolBroken);
 }
 
 @("Antigravity cancels an Allow reply when Stop arrives before it goes on the wire")
@@ -8170,31 +8327,24 @@ unittest
 		assertThrown!AssertError(lifecycle.settle(AgyOp.prompt));
 	}
 
-	// T18: terminal admission truth table matches translate non-throwing behaviour.
+	// T18: terminal updates for unknown or already closed tools throw.
 	{
 		auto t = new AgyUpdateTranslator;
 		auto emptyUpd = parseUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"","status":"failed"}`);
 		auto unknownUpd = parseUpdate(fullFailed("unknown"));
-		assert(!t.acceptsTerminalToolUpdate(emptyUpd));
 		assertThrown(t.translate(emptyUpd, ""));
-		assert(!t.acceptsTerminalToolUpdate(unknownUpd));
 		assertThrown(t.translate(unknownUpd, ""));
-
-		// Running tool: completed/failed true, in_progress false.
 
 		t.translate(JSONFragment(toolStart("R1")));
 		t.translate(JSONFragment(toolStart("R2")));
 		auto r1InProg = parseUpdate(inProgress("R1"));
 		auto r1Comp = parseUpdate(fullCompleted("R1"));
 		auto r2Fail = parseUpdate(fullFailed("R2"));
-		assert(!t.acceptsTerminalToolUpdate(r1InProg));
 		assert(t.translate(r1InProg, "").length == 0);
-		assert(t.acceptsTerminalToolUpdate(r1Comp));
 		assert(t.translate(r1Comp, "").length == 2);
-		assert(t.acceptsTerminalToolUpdate(r2Fail));
 		assert(t.translate(r2Fail, "").length == 2);
 
-		// cancelledBare tool: no longer open (hasOpenTool is false); full F true; bare F, C, in_progress false.
+		// cancelledBare tool: no longer open; only a full failure completes the pair.
 		t.translate(JSONFragment(toolStart("CB")));
 		assert(t.hasOpenTool("CB"));
 
@@ -8204,15 +8354,10 @@ unittest
 		auto cbBare = parseUpdate(bareFailed("CB"));
 		auto cbComp = parseUpdate(fullCompleted("CB"));
 		auto cbFull = parseUpdate(fullFailed("CB"));
-		assert(!t.acceptsTerminalToolUpdate(cbInProg));
 		assert(t.translate(cbInProg, "").length == 0);
-		assert(!t.acceptsTerminalToolUpdate(cbBare));
 		assertThrown(t.translate(cbBare, ""));
-		assert(!t.acceptsTerminalToolUpdate(cbComp));
 		assertThrown(t.translate(cbComp, ""));
-		assert(t.acceptsTerminalToolUpdate(cbFull));
 		assertFollowUpResult(t.translate(cbFull, ""), "CB");
-		assert(!t.acceptsTerminalToolUpdate(cbFull));
 		t.closeTurn(TurnResultEvent.init);
 	}
 }
@@ -8288,7 +8433,12 @@ unittest
 		assert(f.published("cydo/task_diagnostic").length == 1);
 		assert(f.endings == [EndingCause.lost]);
 		assert(f.methods[$ - 2 .. $] == ["session/cancel", "session/close"]);
-		f.finish();
+		// The frame broke the protocol, so the worker retires without waiting for the close reply.
+		assert(f.server.protocolBroken);
+		socketManager.loop();
+		assert(f.server.dead);
+		assert(f.exits.length == 1);
+		f.assertLeaseFree();
 	}
 
 	// S1: prompt; X; interrupt; bare F(X); reply cancelled; idle full F(X) without name;
@@ -8481,7 +8631,7 @@ unittest
 	}
 
 	// S7: prompt A with daemon X ends with end_turn; idle interrupt() writes session/cancel;
-	// bare F(X) is normal lateToolCompletion (notification); full F(X) enriches the result (previously retired the session).
+	// bare F(X) is ordinary idle output (notification); full F(X) enriches the result (previously retired the session).
 	{
 		TestDir dir;
 		auto f = startSession("agy-7bb-s7", dir);
@@ -8629,20 +8779,21 @@ unittest
 		f.finish();
 	}
 
-	// S12: Unknown id, in_progress, completed for cancelledBare id, agent_message_chunk after cancel,
-	// each trigger unsolicited protocolFailure without extra tool events.
+	// S12: Unknown id and completed for cancelledBare id after cancel each
+	// end the session without extra tool events. An in_progress update and text do not.
 	// A full failure after an uncancelled end_turn used to fail too. It now completes the pair.
 	struct RejectCase
 	{
 		bool cancelTurn;
+		bool retires;
 		string frame;
 	}
 	foreach (tc; [
-		RejectCase(true, fullFailed("unknown-id")),
-		RejectCase(true, sessionUpdateFrame(`{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress"}`)),
-		RejectCase(true, fullCompleted("call-1")),
-		RejectCase(true, sessionUpdateFrame(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"unexpected"}}`)),
-		RejectCase(false, fullFailed("call-1")),
+		RejectCase(true, true, fullFailed("unknown-id")),
+		RejectCase(true, false, sessionUpdateFrame(`{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress"}`)),
+		RejectCase(true, true, fullCompleted("call-1")),
+		RejectCase(true, false, sessionUpdateFrame(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"unexpected"}}`)),
+		RejectCase(false, false, fullFailed("call-1")),
 	])
 	{
 		TestDir dir;
@@ -8662,10 +8813,16 @@ unittest
 
 		f.conn.feed(tc.frame);
 		assert(countCompletedFor(f, "call-1") == 1);
-		if (tc.cancelTurn)
+		if (tc.retires)
 		{
 			assertRetired(f);
 			assert(resultsFor(f, "call-1").length == 1 && f.published("item/result").length == 1);
+		}
+		else if (tc.cancelTurn)
+		{
+			assert(f.session.alive && f.published("cydo/task_diagnostic").length == 0);
+			f.session.end(EndMode.finishTurn);
+			f.finish();
 		}
 		else
 		{
@@ -9456,11 +9613,7 @@ unittest
 			auto result = translatedEventAs!ItemResultEvent(childEvents[$ - 1].translated);
 			assert(result.item_id == "daemon" && result.content.json == `"daemon result"`);
 			assert(result.is_error == (end == End.cancelled));
-			f.update(depthChild);
-			auto diagnostics = f.published("cydo/task_diagnostic");
-			assert(diagnostics.length == 1);
-			auto failure = translatedEventAs!TaskDiagnosticEvent(diagnostics[0].translated);
-			assert(failure.body.startsWith("Antigravity produced subagent output without a CyDo prompt"));
+			f.session.end(EndMode.finishTurn);
 		}
 		f.finish();
 	}
@@ -9710,7 +9863,7 @@ unittest
 	assert(childExits == [1]);
 }
 
-@("Antigravity routes child output during a prompt and fails idle child output but accepts usage")
+@("Antigravity routes child output during a prompt and shows idle child output without starting a run")
 unittest
 {
 	import std.algorithm : canFind;
@@ -9743,11 +9896,14 @@ unittest
 	assert(!childEvents.canFind!(e => translatedEventHead(e.translated).type == "session/context_usage"));
 	assert(f.published("session/context_usage").length == 0);
 	assert(f.session.alive && f.published("cydo/task_diagnostic").length == 0);
-	f.update(depthChild);
-	auto diagnostics = f.published("cydo/task_diagnostic");
-	assert(diagnostics.length == 1);
-	assert(translatedEventAs!TaskDiagnosticEvent(diagnostics[0].translated).body ==
-		"Antigravity produced subagent output without a CyDo prompt (agent_message_chunk)");
+	childEvents = null;
+	auto idle = f.update(depthChild);
+	assert(childEvents.length && childEvents[$ - 1].raw == idle);
+	foreach (event; childEvents)
+		assert(event.turnActivity == TranslatedEvent.TurnActivity.notification);
+	assert(!owner.subagentRuns().running(depthChild));
+	assert(f.published("cydo/task_diagnostic").length == 0);
+	f.session.end(EndMode.finishTurn);
 	f.finish();
 }
 

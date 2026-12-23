@@ -50,7 +50,9 @@ Cases listed under "Must be handled" are real and in scope.
   (e.g. a rewind) is one CyDo asked for. An unsolicited one is an error.
   For Pi, extension commands the user types, and runs and custom messages
   that extensions start, are user-caused and supported. Session replacement
-  and tree navigation end the session.
+  and tree navigation end the session. Turns that Antigravity starts for its
+  own background work are expected, and supported within the limits in
+  [`AGY.md`](AGY.md#turns-antigravity-starts-by-itself).
 - **Exit is a barrier.** After the process exits and its stdout is drained, no
   more frames arrive; the session files are final.
 

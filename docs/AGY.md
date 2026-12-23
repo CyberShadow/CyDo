@@ -87,7 +87,7 @@ Antigravity agents.
 | Feature | Supported |
 | --- | :---: |
 | Live sessions with text prompts and images | ✔ |
-| Prompts sent during a response | ✔ Delivered into the running turn, one at a time. After one message is delivered, CyDo sends the next at once if a root tool from this turn is still running, otherwise after new output. A daemon command does not count as a running tool. If a root tool permission is awaiting your answer in CyDo, messages stay queued. CyDo waits for current-turn output after answering a root permission. A message that Antigravity refuses while opening a permission or waiting for an internal answer returns to the composer. |
+| Prompts sent during a response | ✔ Delivered into the running turn, one at a time. After one message is delivered, CyDo sends the next at once if a root tool from this turn is still running, otherwise after new output. A daemon command or daemon cron job does not count as a running tool. If a root tool permission is awaiting your answer in CyDo, messages stay queued. CyDo waits for current-turn output after answering a root permission. A message that Antigravity refuses while opening a permission or waiting for an internal answer returns to the composer. |
 | Interrupt, end and resume, including after a CyDo restart | ✔ |
 | Importing existing Antigravity sessions | ✔ |
 | Conversation titles and inline reply chips | ✔ Uses Antigravity's native conversation title by default (set `native_titles: false` to use CyDo's generated titles instead). |
@@ -144,6 +144,38 @@ a distinct `CYDO_TID`, `CYDO_SOCKET`, `CYDO_INCLUDE_TOOLS` and
 `CYDO_TOOL_PLACEHOLDERS` while all tasks share `~/.gemini`. Upstream ACP
 support for a per-server timeout would allow a clean driver fix.
 
+### Turns Antigravity starts by itself
+
+Antigravity starts a turn of its own when, while the task is idle, a daemon
+command finishes, a daemon cron job fires, or a subagent's daemon command
+finishes. CyDo shows the turn's output and asks for tool permissions as usual,
+and you can send messages during it. Antigravity does not report when such a
+turn ends, so the task shows no working state, no Interrupt button and no
+turn-finished notification. If you send a message during the turn, the rest of
+Antigravity's own text can appear below it.
+
+- **A CyDo tool call leaves the task "working".** After the turn calls a CyDo
+  tool, the task keeps showing as working. Neither Interrupt nor the first End
+  clears this, and CyDo holds back system messages such as sub-task results and
+  answers to `Ask`. Send a message: the state clears once it is answered. A
+  second End ends the task.
+- **The last row looks unfinished.** It keeps its streaming cursor and has no
+  Fork action until your next message. A subagent's row keeps the cursor until
+  that subagent next runs.
+- **Interrupt followed at once by a message can lose the message.** The
+  Interrupt button appears during such a turn only after it has called a CyDo
+  tool. Antigravity sometimes cancels the new message along with the turn. Send
+  it again.
+- **Fork can include more than you selected.** Forking at the reply just before
+  a turn Antigravity started also copies that turn's text so far. To leave it
+  out, fork before the preceding prompt instead. That gives a clean prefix,
+  without that prompt and its reply.
+
+CyDo does not restrict Antigravity's scheduled jobs. For Claude Code, CyDo
+offers the scheduling tools only in interactive sessions. An Antigravity daemon
+cron job can keep starting turns, and using quota, while the session is alive.
+Ending the task stops it.
+
 ### Other limitations
 
 - Antigravity does not propagate the ACP `toolCallId` into MCP `tools/call`
@@ -172,7 +204,10 @@ support for a per-server timeout would allow a clean driver fix.
 3. Re-run the OAuth restart-gate probe (spike 64547), as the comment in
    `flake.nix` says. Also verify the ACP MCP behavior: whether the 3 minute
    timeout still applies, whether `session/new` accepts a per-server timeout,
-   and whether `cydo` tools still arrive through `call_mcp_tool`.
+   and whether `cydo` tools still arrive through `call_mcp_tool`. Check
+   whether the new version reports the end of the
+   [turns it starts by itself](#turns-antigravity-starts-by-itself). If it
+   does, replace CyDo's handling of them with a normal working turn.
 4. Run `unittests` and every `e2e-*-agy-*` check, including the native fork
    and undo cases in `agy-fork-undo`. The cut uses undocumented vendor metadata.
 

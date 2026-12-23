@@ -1114,6 +1114,22 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
       },
     };
 
+  // "run daemon command <cmd>" — Antigravity's run_command with IsDaemon: the
+  // prompt turn ends while the command runs, and agy starts a turn of its own
+  // when the command exits.
+  match = userText.match(/run daemon command (.+)/i);
+  if (match)
+    return {
+      type: "tool_call",
+      name: "run_command",
+      input: {
+        CommandLine: match[1].trim(),
+        IsDaemon: true,
+        WaitMsBeforeAsync: 100,
+        toolSummary: "Running daemon",
+      },
+    };
+
   // "run monitor <cmd>" — Claude's Monitor: the tool returns at once, and the
   // CLI starts a turn of its own for each line the command prints and when it
   // exits.
