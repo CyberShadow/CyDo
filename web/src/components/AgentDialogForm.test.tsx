@@ -631,6 +631,27 @@ it("does not overwrite unreadable input with its own draft", () => {
   expect(alerts(root)).toEqual(["Enter a whole number"]);
 });
 
+it("asks every input what it cannot read when submitting", () => {
+  const { root, onResponse } = mountElicitation({
+    kind: "form",
+    fields: everyField,
+  });
+  // jsdom reports no partial text: as for a half-typed date in an empty field,
+  // no input event announces it.
+  const input = control(root, "int");
+  const validity = { badInput: true };
+  Object.defineProperty(input, "validity", { value: validity });
+  click(root, "Submit");
+  expect(alerts(root)).toEqual(["Enter a whole number"]);
+  expect(onResponse).not.toHaveBeenCalled();
+
+  validity.badInput = false;
+  void act(() => {
+    input.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true }));
+  });
+  expect(alerts(root)).toEqual([]);
+});
+
 it("drafts every edited field on top of the current draft", () => {
   const { root, render, onDraftEdit } = mountElicitation({
     kind: "form",

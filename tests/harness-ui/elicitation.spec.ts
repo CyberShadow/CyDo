@@ -243,6 +243,72 @@ function watchFrames(page: Page) {
   };
 }
 
+// Claude-only: only Claude's driver handles MCP elicitation requests so far.
+test(
+  "refuses half-typed dates, which empty fields do not announce",
+  { tag: "@claude-only" },
+  async ({ page }) => {
+    installServer();
+    await enterSession(page);
+    await sendMessage(
+      page,
+      `call permissiontool mcp__fx__elicit ${JSON.stringify({
+        params: {
+          mode: "form",
+          message: "When?",
+          requestedSchema: {
+            type: "object",
+            properties: {
+              day: { type: "string", title: "Day", format: "date" },
+              at: { type: "string", title: "Time", format: "date-time" },
+            },
+          },
+        },
+      })}`,
+    );
+    const form = page.locator(".agent-dialog-form");
+    const day = form.getByLabel("Day");
+    const at = form.getByLabel("Time");
+    const submit = form.getByRole("button", { name: "Submit" });
+    const alerts = form.getByRole("alert");
+
+    await day.focus();
+    await page.keyboard.type("1");
+    await at.focus();
+    await page.keyboard.type("1");
+    await submit.click();
+    await expect(alerts).toHaveText([
+      "Enter a complete date",
+      "Enter a complete date and time",
+    ]);
+
+    // Emptying a half-typed field clears its error.
+    await day.focus();
+    await page.keyboard.press("Delete");
+    await expect(alerts).toHaveText(["Enter a complete date and time"]);
+    await at.focus();
+    await page.keyboard.press("Delete");
+    await expect(alerts).toHaveCount(0);
+
+    // So does completing it.
+    await day.focus();
+    await page.keyboard.type("1");
+    await submit.click();
+    await expect(alerts).toHaveText(["Enter a complete date"]);
+    await day.fill("2026-01-02");
+    await expect(alerts).toHaveCount(0);
+
+    await submit.click();
+    await expect(form).toBeHidden();
+    await expect(
+      page.locator(".tool-call", { hasText: "elicit" }).last(),
+    ).toContainText('"action":"accept"');
+    expect(JSON.parse(readFileSync(replyLog, "utf8"))).toMatchObject({
+      reply: { action: "accept", content: { day: "2026-01-02" } },
+    });
+  },
+);
+
 test.describe("Form drafts", () => {
   test.use({
     cydoConfig: `default_agent: claude

@@ -155,6 +155,12 @@ function FormField({
             const element = event.currentTarget;
             onInput(element.validity.badInput ? null : element.value);
           }}
+          // Emptying a half-typed date fires no input event.
+          onKeyUp={(event) => {
+            const element = event.currentTarget;
+            if (input === null && !element.validity.badInput)
+              onInput(element.value);
+          }}
           disabled={disabled}
         />
       )}
@@ -236,14 +242,27 @@ export function AgentDialogForm({
         break;
       case "form": {
         setSubmitted(true);
-        const invalid = answers.findIndex(
-          (answer) => answer.error !== undefined,
+        const questions = form.querySelectorAll(".ask-user-form-question");
+        // Half-typing a date into an empty field fires no input event, so ask
+        // the controls themselves what they cannot read.
+        const read = { ...inputs };
+        fields.forEach((field, index) => {
+          const element =
+            questions[index]!.querySelector<HTMLInputElement>(
+              "input.text-input",
+            );
+          if (element?.validity.badInput) read[field.key] = null;
+          else if (element && read[field.key] === null)
+            read[field.key] = element.value;
+        });
+        setInputs(read);
+        const invalid = fields.findIndex(
+          (field) => readFormField(field, read[field.key]).error !== undefined,
         );
         if (invalid === -1) {
-          respond("submitted", { content: formContent(fields, inputs) });
+          respond("submitted", { content: formContent(fields, read) });
         } else {
           // A long form can leave the field's error outside the view.
-          const questions = form.querySelectorAll(".ask-user-form-question");
           questions[invalid]!.querySelector<HTMLElement>(
             "input, button",
           )!.focus();
