@@ -132,6 +132,7 @@ export const Markdown: FunctionComponent<Props> = memo(
     return (
       <div class={`markdown-wrap ${showRaw ? "markdown-raw" : ""}`}>
         <button
+          type="button"
           class="markdown-toggle-btn corner-button"
           onClick={() => {
             setShowRaw(!showRaw);

@@ -48,7 +48,7 @@ test("renders a multiline notice with line breaks and a copyable code block", ()
   );
 
   expect(html).toContain(
-    '<div class="notice-action">Stop CyDo first.<br/>Workspace local:<div class="markdown"><div class="code-pre-wrap"><button title="Copy to clipboard" class="btn-copy corner-button">',
+    '<div class="notice-action">Stop CyDo first.<br/>Workspace local:<div class="markdown"><div class="code-pre-wrap"><button type="button" title="Copy to clipboard" class="btn-copy corner-button">',
   );
   expect(html).toContain(
     "</button><pre><code>mkdir -p tasks &amp;&amp;\n  mv old new</code></pre></div></div></div>",

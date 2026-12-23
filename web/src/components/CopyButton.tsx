@@ -42,6 +42,7 @@ export function CopyButton({ text }: { text: string }) {
   const { copied, copyFailed, onClick } = useCopyFeedback(text);
   return (
     <button
+      type="button"
       class={`btn-copy corner-button${copied ? " copied" : ""}${copyFailed ? " failed" : ""}`}
       onClick={onClick}
       title={

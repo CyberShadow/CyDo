@@ -123,6 +123,7 @@ function EditableRawJson({
           />
           <div class="edit-actions">
             <button
+              type="button"
               class="btn"
               onClick={() => {
                 setEditing(false);
@@ -131,6 +132,7 @@ function EditableRawJson({
               Cancel
             </button>
             <button
+              type="button"
               class="btn"
               onClick={() => {
                 save(seq, editText);
@@ -227,6 +229,7 @@ function EventItem({
         <div class="source-event-body">
           <div class="tabs">
             <button
+              type="button"
               class={tab === "abstract" ? "active" : ""}
               onClick={() => {
                 setTab("abstract");
@@ -235,6 +238,7 @@ function EventItem({
               Abstract
             </button>
             <button
+              type="button"
               class={tab === "raw" ? "active" : ""}
               onClick={() => {
                 setTab("raw");
