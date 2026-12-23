@@ -339,6 +339,27 @@ it("reports the status when the configuration read fails without a body", async 
   expect(settings.root.querySelector(".edit-btn")).toBeNull();
 });
 
+it("offers no editing for a file that is not served as text", async () => {
+  const settings = openSettings({ target: "draft", highlight: false });
+  settings.fetchFile.mockResolvedValue(
+    new Response(new Uint8Array([0xff]), {
+      headers: {
+        "Content-Type": "application/octet-stream",
+        ETag: configTag,
+      },
+    }),
+  );
+  settings.render();
+
+  await actWaitFor("read error", () => {
+    expect(settings.root.textContent).toContain(
+      "The configuration file could not be opened as text.",
+    );
+  });
+  expect(settings.root.querySelector("pre")).toBeNull();
+  expect(settings.root.querySelector(".edit-btn")).toBeNull();
+});
+
 it.each([
   {
     status: 412,

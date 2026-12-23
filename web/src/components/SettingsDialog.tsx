@@ -495,7 +495,7 @@ async function readSettingsFile(
   if (!response.ok) return { error: await settingsHttpError(response) };
   const text = await response.text();
   const etag = response.headers.get("ETag");
-  if (!etag)
+  if (!etag || !response.headers.get("Content-Type")?.startsWith("text/plain"))
     return { error: "The configuration file could not be opened as text." };
   return { text, etag };
 }
