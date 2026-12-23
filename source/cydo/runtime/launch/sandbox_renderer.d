@@ -1660,7 +1660,7 @@ unittest // Scope wrapping preserves the sandbox command and survives launch clo
 
 	enum slice = "cydo_test.slice";
 	auto scopePart = [systemdRun, "--user", "--scope", "--quiet", "--collect",
-		"--expand-environment=no", "--slice=" ~ slice, "--property=OOMPolicy=continue",
+		"--description=CyDo agent", "--expand-environment=no", "--slice=" ~ slice, "--property=OOMPolicy=continue",
 		"--property=MemoryAccounting=yes",
 		"--property=BindsTo=cydo.service", "--property=StopPropagatedFrom=cydo.service",
 		"--property=Before=cydo.service", "--property=MemoryMax=8589934592", "--property=TasksMax=8192", "--"];

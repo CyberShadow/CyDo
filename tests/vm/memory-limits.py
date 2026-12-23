@@ -42,30 +42,22 @@ def checked_session_scope(group, memory_high="infinity"):
     return scope
 
 
-def systemd_quote(arg):
-    # Match quote_command_line(..., SHELL_ESCAPE_EMPTY) used by systemd-run.
-    if arg and not re.search(r"""[\x00-\x20\x7f"\\`$*?\['()<>|&;!]""", arg):
-        return arg
-    controls = dict(zip("\a\b\f\n\r\t\v", "abfnrtv"))
-
-    def escape(match):
-        char = match[0]
-        if char in '"\\`$':
-            return "\\" + char
-        return "\\" + controls.get(char, f"{ord(char):03o}")
-
-    return '"' + re.sub(r'[\x00-\x1f\x7f"\\`$]', escape, arg) + '"'
-
-
 def one_shot_launches(prompt, service_unit, after):
     launches = []
+    argv = None
     for entry in journal(service_unit, after):
-        spawn = re.search(r" \[trace\] process\.d:\d+:initialize Spawning agent process: (\[.*)$",
-                          str(entry.get("MESSAGE")))
+        message = str(entry.get("MESSAGE"))
+        spawn = re.search(r" \[trace\] process\.d:\d+:initialize Spawning agent process: (\[.*)$", message)
         if spawn:
             argv = json.loads(spawn[1])
-            if any(flag == "-p" and text.startswith(prompt) for flag, text in zip(argv, argv[1:])):
-                launches.append(argv)
+            if not any(flag == "-p" and text.startswith(prompt) for flag, text in zip(argv, argv[1:])):
+                argv = None
+            continue
+        # The backend is single-threaded, so this is the PID of that spawn.
+        spawned = re.search(r"agent process spawned: .* pid (\d+)$", message)
+        if spawned and argv is not None:
+            launches.append((argv, int(spawned[1])))
+            argv = None
     return launches
 
 
@@ -73,21 +65,23 @@ def one_shot_scope_for_prompt(prompt, service_unit, after, slice_name):
     retry(lambda _: bool(one_shot_launches(prompt, service_unit, after)), timeout_seconds=HANG_TIMEOUT)
     launches = one_shot_launches(prompt, service_unit, after)
     assert len(launches) == 1, (prompt, launches)
-    argv, = launches
+    (argv, pid), = launches
     assert argv[1] == "sandbox-init", argv
     scope_argv = argv[argv.index("--") + 1:]
     assert scope_argv[0].rsplit("/", 1)[-1] == "systemd-run", argv
     separator = scope_argv.index("--")
     slice_options = [arg for arg in scope_argv[:separator] if arg == "--slice" or arg.startswith("--slice=")]
     assert slice_options == [f"--slice={slice_name}"], argv
-    description = "Started [systemd-run] " + " ".join(map(systemd_quote, scope_argv[separator + 1:])) + "."
 
     def matching_starts():
-        return [entry for entry in journal(after, UNIT_STARTED) if entry.get("MESSAGE") == description]
+        # The outer sandbox-init execs systemd-run, which names the scope after its PID.
+        return [entry for entry in journal(after, UNIT_STARTED)
+                if entry.get("MESSAGE") == "Started CyDo agent."
+                and re.fullmatch(rf"run-p{pid}-i\d+\.scope", entry.get("USER_UNIT", ""))]
 
     retry(lambda _: bool(matching_starts()), timeout_seconds=HANG_TIMEOUT)
     starts = matching_starts()
-    assert len(starts) == 1, (prompt, description, starts)
+    assert len(starts) == 1, (prompt, pid, starts)
     observed = one_shot_launches(prompt, service_unit, after)
     assert observed == launches, (prompt, observed)
     return starts[0]["USER_UNIT"]

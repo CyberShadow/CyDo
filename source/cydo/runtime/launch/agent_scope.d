@@ -73,7 +73,9 @@ string[] agentScopePrefix(const ref ResolvedSandbox sandbox)
 	// systemd-run parses dependency values as words and removes one level of escaping.
 	auto boundUnit = host.boundUnit.replace(`\`, `\\`);
 	string[] args = [findSystemdRun(), "--user", "--scope", "--quiet", "--collect",
-		"--expand-environment=no", "--slice=" ~ host.slice, "--property=OOMPolicy=continue",
+		// Without it, systemd-run supplies the whole command line as the
+		// description, which the user manager logs.
+		"--description=CyDo agent", "--expand-environment=no", "--slice=" ~ host.slice, "--property=OOMPolicy=continue",
 		"--property=MemoryAccounting=yes",
 		"--property=BindsTo=" ~ boundUnit, "--property=StopPropagatedFrom=" ~ boundUnit,
 		"--property=Before=" ~ boundUnit];
@@ -495,6 +497,7 @@ unittest // Scopes without limits enable accounting and apply the default proces
 	assert(limits.max.isNull && limits.high.isNull && limits.swapMax.isNull);
 	assert(sandbox.agentScope.get.processesMax == defaultTaskProcessesMax);
 	auto args = agentScopePrefix(sandbox);
+	assert(args.canFind("--description=CyDo agent"));
 	assert(args.canFind("--slice=cydo_test.slice"));
 	assert(args.canFind("--property=BindsTo=cydo.service"));
 	assert(args.canFind("--property=StopPropagatedFrom=cydo.service"));
