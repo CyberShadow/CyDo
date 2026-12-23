@@ -318,6 +318,14 @@ struct CopilotHistoryCore
 		return [source];
 	}
 
+	// Copilot can deliver an event after the idle that ends its run.
+	private static TranslatedEvent[] outsideRun(SdkEvent event)
+	{
+		auto source = translatedSource(event);
+		source.translated = makeUnrecognizedEvent("copilot event outside a run: " ~ event.type);
+		return [source];
+	}
+
 	bool runOpen() const { return runOpening != RunOpening.closed; }
 	string runOpeningId() const { return openingId; }
 	string lastDurableId() const { return chain.tip.id; }
@@ -444,7 +452,8 @@ struct CopilotHistoryCore
 					}
 					agentTurnFinal = false;
 				}
-				assert(runOpen, "Copilot turn started without a root user message");
+				if (!runOpen)
+					return outsideRun(event);
 				subTurnStart = event.id;
 				aborted = false;
 				break;
@@ -456,7 +465,8 @@ struct CopilotHistoryCore
 			case "assistant.reasoning":
 				const message = jsonParse!Message(event.data.toJson());
 				const reasoning = event.type == "assistant.reasoning";
-				assert(runOpen, "Copilot assistant item outside a run");
+				if (!runOpen)
+					return outsideRun(event);
 				if (reasoning)
 					return completeReasoning(event, message, parent);
 				if (!parent.length && !firstMessage.length)
@@ -479,7 +489,8 @@ struct CopilotHistoryCore
 				}
 				return rows;
 			case "tool.execution_start":
-				assert(runOpen, "Copilot tool started outside a run");
+				if (!runOpen)
+					return outsideRun(event);
 				return startTool(source, event, parent);
 			case "tool.execution_complete":
 				return completeTool(source, event);
@@ -598,7 +609,8 @@ struct CopilotHistoryCore
 	{
 		if (!message.content.length)
 			return null;
-		enforce(runOpen, "Copilot reasoning item outside a run");
+		if (!runOpen)
+			return outsideRun(event);
 		enforce(message.reasoningId.length, "Copilot reasoning item has no reasoning ID");
 		return completeItem(translatedSource(event), "cp-think-" ~ message.reasoningId,
 			"thinking", parent, message.content);
@@ -726,7 +738,9 @@ struct CopilotHistoryCore
 
 	private TranslatedEvent[] stream(SdkEvent event, string id, string type, const CpDelta delta, string parent)
 	{
-		assert(event.ephemeral && runOpen);
+		assert(event.ephemeral);
+		if (!runOpen)
+			return outsideRun(event);
 		auto source = translatedSource(event);
 		auto item = findItem(id);
 		TranslatedEvent[] rows;

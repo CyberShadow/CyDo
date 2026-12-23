@@ -2691,6 +2691,8 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 					publish(rows);
 					break;
 				case "assistant.turn_start":
+					if (!core.runOpen)
+						goto default;
 					output_.publish(withEvent(translatedSource(event), TurnWorkingEvent()));
 					break;
 				case "session.compaction_start":
@@ -6495,11 +6497,32 @@ unittest
 @("Copilot rejects a root item before the root user message")
 unittest
 {
-	import core.exception : AssertError;
-	import std.exception : assertThrown;
-	auto core = CopilotHistoryCore(new CopilotAgentScopes);
-	assertThrown!AssertError(core.feed(historyTestEvent("tool.execution_start", "start",
-		`{"toolCallId":"call","toolName":"read","arguments":{}}`)));
+	foreach (agent; ["", "child"])
+		foreach (event; [
+			historyTestEvent("assistant.message", "message", `{"messageId":"m","content":"late"}`),
+			historyTestEvent("assistant.reasoning", "reasoning", `{"reasoningId":"r","content":"late"}`),
+			historyTestEvent("tool.execution_start", "tool",
+				`{"toolCallId":"call","toolName":"read","arguments":{}}`),
+			historyTestEvent("assistant.turn_start", "start"),
+		])
+		{
+			if (agent.length && event.type == "assistant.turn_start")
+				continue; // It opens a subagent's run.
+			event.agentId = agent;
+			auto core = CopilotHistoryCore(new CopilotAgentScopes, agent);
+			auto rows = core.feed(event);
+			assert(rows.length == 1 && rows[0].raw == toJson(event) && !core.runOpen);
+			assert(translatedEventHead(rows[0].translated).type == "agent/unrecognized");
+		}
+}
+
+@("Copilot served history loads an item outside a run")
+unittest
+{
+	auto event = historyTestEvent("assistant.message", "message", `{"messageId":"m","content":"late"}`);
+	auto rows = (new CopilotAgent).translatePersistedHistory([event], null).events;
+	assert(rows.length == 1 && rows[0].raw == toJson(event));
+	assert(translatedEventHead(rows[0].translated).type == "agent/unrecognized");
 }
 
 @("Copilot history translates a prompt with whitespace around the type separator")
