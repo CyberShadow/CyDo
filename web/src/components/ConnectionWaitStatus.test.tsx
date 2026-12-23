@@ -3,7 +3,10 @@ import { render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ConnectionWait } from "../connection";
-import { ConnectionWaitStatus } from "./ConnectionWaitStatus";
+import {
+  ConnectionWaitStatus,
+  ConnectionWaitTitle,
+} from "./ConnectionWaitStatus";
 
 let root: HTMLDivElement;
 
@@ -63,6 +66,38 @@ it("keeps counting when the wall clock steps back", () => {
   advance(1000);
   expect(stage()).toBe("Connecting… 4s");
 });
+
+it.each([
+  ["connecting", "Connecting…", "Connecting… 3s"],
+  [
+    "unreachable",
+    "Server not reachable, retrying…",
+    "Server not reachable, retrying… 3s",
+  ],
+  [
+    "opening",
+    "Server is up, opening the live connection…",
+    "Server is up, opening the live connection…Opening connection… 3s",
+  ],
+] as const)(
+  "shows the %s stage and time in the task bar, keeping the time out of its title",
+  (name, title, text) => {
+    void act(() => {
+      render(
+        <ConnectionWaitTitle
+          wait={{ stage: name, since: performance.now() }}
+        />,
+        root,
+      );
+    });
+    advance(3000);
+    const slot = root.querySelector(".task-bar-title")!;
+    // Both wordings are present; the stylesheet shows one.
+    expect(slot.textContent).toBe(text);
+    expect(slot.getAttribute("title")).toBe(title);
+    expect(root.querySelector("[role], [aria-live], [aria-label]")).toBeNull();
+  },
+);
 
 it("adds the delay notice without hiding the stage or announcing the time", () => {
   show({ stage: "delayed", since: performance.now() - 6000 });

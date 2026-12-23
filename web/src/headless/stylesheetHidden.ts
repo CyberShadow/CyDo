@@ -5,6 +5,7 @@ export const stylesheetHidden = {
     ".sidebar-backdrop",
     ".task-panel-mobile-action",
     ".task-bar-pool-marker-compact, .agent-picker-pool-status",
+    ".task-bar-wait-short",
     ".conversation-overview .close-btn",
     ".app.welcome-page-container > .sidebar",
     ".permission-prompt-tool-details:empty, .permission-prompt-input > .tool-input-formatted:empty",

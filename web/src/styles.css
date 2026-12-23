@@ -769,6 +769,25 @@ div.notice-action {
   font-weight: 600;
 }
 
+.task-bar-wait {
+  container: task-bar-wait / inline-size;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-bar-wait-short {
+  display: none;
+}
+
+@container task-bar-wait (width < 28em) {
+  .task-bar-wait-full {
+    display: none;
+  }
+
+  .task-bar-wait-short {
+    display: inline;
+  }
+}
+
 button.task-bar-title {
   padding: 0;
   border: 0;

@@ -12,7 +12,7 @@ import {
 } from "../taskBarSlots";
 import type { ComponentChildren } from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
-import type { ConnectionStatus } from "../connection";
+import type { ConnectionStatus, ConnectionWait } from "../connection";
 import type { CompactOperation } from "../protocol";
 import type { KillScope } from "../generated/protocol";
 import type { McpStatusSnapshot } from "../generated/protocol";
@@ -32,6 +32,7 @@ import chevronDownIcon from "../icons/chevron-down.svg?raw";
 import { TaskId, TaskPanel } from "./TaskPanel";
 import { KillControl } from "./KillMenu";
 import { ThemeToggle } from "./ThemeToggle";
+import { ConnectionWaitTitle } from "./ConnectionWaitStatus";
 import { ensureIconStyles } from "./TaskTypeIcon";
 
 function actionIcon(icon: string) {
@@ -87,6 +88,8 @@ interface Props {
   createdAt?: number;
   lastActive?: number;
   connectionStatus: ConnectionStatus;
+  /** Takes the title slot; set only while there is no task to name. */
+  connectionWait?: ConnectionWait | null;
   tasksLoading: boolean;
   bar?: { inputs: TaskBarInputs; pane: BarPane };
   killScope?: string;
@@ -152,6 +155,7 @@ export const SystemBanner = memo(function SystemBanner({
   createdAt,
   lastActive,
   connectionStatus,
+  connectionWait,
   tasksLoading,
   bar,
   killScope,
@@ -373,7 +377,9 @@ export const SystemBanner = memo(function SystemBanner({
           <TaskId tid={tid} />
         </span>
       )}
-      {onSetTitle && panel ? (
+      {connectionWait ? (
+        <ConnectionWaitTitle wait={connectionWait} />
+      ) : onSetTitle && panel ? (
         <button
           type="button"
           ref={titleButtonRef}

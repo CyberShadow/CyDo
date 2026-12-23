@@ -854,6 +854,10 @@ function AppContent() {
   const placeholderBar = (
     <SystemBanner
       connectionStatus={connectionStatus}
+      // Behind the signed-out and mismatch screens nothing is being waited for.
+      connectionWait={
+        signedOut || protocolMismatchNotice ? null : connectionWait
+      }
       tasksLoading={!tasksLoaded}
       theme={theme}
       onToggleTheme={toggleTheme}

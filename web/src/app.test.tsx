@@ -3947,6 +3947,47 @@ describe("missing numeric tasks", () => {
     expectPlaceholderFrame(renderToString(h(App, {})), "connecting");
   });
 
+  it("shows the wait in the task page's top bar, the same one as the overlay", () => {
+    state.activeTaskId = String(tid);
+    state.connected = false;
+    state.connectionStatus = "disconnected";
+    state.connectionWait = { stage: "unreachable", since: performance.now() };
+
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(h(App, {}));
+
+    expect(root.querySelector(".task-bar-title")?.textContent).toBe(
+      "Server not reachable, retrying…",
+    );
+    expect(root.querySelector(".connection-overlay")).toBeNull();
+  });
+
+  it.each(["signed out", "protocol mismatch"])(
+    "leaves the top bar as it was behind the %s screen",
+    (screen) => {
+      state.activeTaskId = String(tid);
+      state.connected = false;
+      state.connectionStatus = "disconnected";
+      state.connectionWait = { stage: "opening", since: performance.now() };
+      if (screen === "signed out") state.signedOut = true;
+      else
+        state.localNotices = {
+          protocol_mismatch: {
+            level: "alert",
+            description: "Reloading did not load a matching UI.",
+            impact: "Sending is paused and unsent messages are kept.",
+          },
+        };
+
+      const root = document.createElement("div");
+      root.innerHTML = renderToString(h(App, {}));
+
+      expect(root.querySelector(".task-bar-title")?.textContent).toBe(
+        "Disconnected",
+      );
+    },
+  );
+
   it.each([null, String(tid)])(
     "explains a delayed connection below the stage on route %s",
     (activeTaskId) => {
@@ -3956,14 +3997,18 @@ describe("missing numeric tasks", () => {
       state.tasksLoaded = false;
       state.connectionWait = { stage: "delayed", since: performance.now() };
 
-      const html = renderToString(h(App, {}));
+      const root = document.createElement("div");
+      root.innerHTML = renderToString(h(App, {}));
 
-      expect(html).toContain('class="connection-overlay"');
-      expect(html).toContain("Server is up, opening the live connection…");
-      expect(html).toContain(
+      const overlay = root.querySelector(".connection-overlay")!;
+      expect(overlay.querySelector(".connection-stage")?.textContent).toBe(
+        "Server is up, opening the live connection…",
+      );
+      const notice = overlay.querySelector(".notice-warning")?.textContent;
+      expect(notice).toContain(
         "CyDo is reachable, but the live connection is taking a long time to open.",
       );
-      expect(html).toContain("Closing other CyDo tabs can help.");
+      expect(notice).toContain("Closing other CyDo tabs can help.");
     },
   );
 
@@ -3985,15 +4030,18 @@ describe("missing numeric tasks", () => {
         },
       };
 
-      const html = renderToString(h(App, {}));
+      const root = document.createElement("div");
+      root.innerHTML = renderToString(h(App, {}));
 
-      expect(html).toContain('class="connection-overlay"');
-      expect(html).toContain("Reloading did not load a matching UI.");
-      expect(html).not.toContain("CyDo is reachable");
-      expect(html).not.toContain("connection-stage");
-      expect(html).toMatch(
-        /<button[^>]*notice-action-button[^>]*>Reload<\/button>/,
+      const overlay = root.querySelector(".connection-overlay")!;
+      expect(overlay.textContent).toContain(
+        "Reloading did not load a matching UI.",
       );
+      expect(overlay.querySelector(".notice-action-button")?.textContent).toBe(
+        "Reload",
+      );
+      expect(root.textContent).not.toContain("CyDo is reachable");
+      expect(root.querySelector(".connection-stage")).toBeNull();
     },
   );
 

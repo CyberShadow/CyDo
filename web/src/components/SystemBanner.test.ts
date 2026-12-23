@@ -5,10 +5,10 @@ import type { TaskBarInputs } from "../taskBarSlots";
 import { withTaskLinks } from "../test-support/taskLinks";
 
 import { Modal, OverlayProvider } from "../overlay";
-import { h, options } from "preact";
+import { h, options, type VNode } from "preact";
 import { useState } from "preact/hooks";
 import { act } from "preact/test-utils";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
 import { reduceMessage } from "../sessionReducer";
 import { makeTaskState } from "../types";
@@ -103,6 +103,39 @@ describe("task bar", () => {
       getComputedStyle(toggle.querySelector(".task-type-icon-question.asking")!)
         .maskImage,
     ).toContain("data:image/svg+xml");
+  });
+
+  it("re-renders only the wait slot as the elapsed time ticks", () => {
+    vi.useFakeTimers();
+    const rendered: string[] = [];
+    const hooks = options as { diffed?: (vnode: VNode) => void };
+    const diffed = hooks.diffed;
+    onTestFinished(() => {
+      hooks.diffed = diffed;
+      vi.useRealTimers();
+    });
+    const root = roots.create();
+    roots.render(
+      bar({
+        connectionStatus: "disconnected",
+        connectionWait: { stage: "unreachable", since: 0 },
+        onToggleSidebar: vi.fn(),
+      }),
+      root,
+    );
+    hooks.diffed = (vnode) => {
+      if (typeof vnode.type === "function") rendered.push(vnode.type.name);
+      diffed?.(vnode);
+    };
+
+    void act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+
+    expect(root.querySelector(".task-bar-title")?.textContent).toBe(
+      "Server not reachable, retrying… 4s",
+    );
+    expect(new Set(rendered)).toEqual(new Set(["ConnectionWaitTitle"]));
   });
 
   it.each([
