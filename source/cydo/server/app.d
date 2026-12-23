@@ -308,7 +308,7 @@ class App : CatalogObserver
 			applyTransition: (tid, from, to, notification) => taskLifecycle.applyTransition(tid, from, to, notification),
 			catalogChanged: &taskList.catalogChanged,
 			persistNeedsAttention: (tid, value) => persistence.setNeedsAttention(tid, value),
-			acquireOperationLaunch: tid => taskSessionRunner.acquireOperationLaunch(tid),
+			acquireOperationLaunch: tid => taskSessionRunner.acquireOperationLaunch(tid), mcpSocketPath: () => transport.mcpSocketPath,
 			wakeFromConditionWait: (tid, body) => taskSessionRunner.wakeFromConditionWait(tid, body),
 			renderWakeMessage: (tid, vars) => taskPrompts.readPromptFile("prompts/wait_until_wake.md", tasks[tid].projectPath, vars),
 			queueWaitEndedNotice: (tid, target, notice) => sessionSteering.queueWaitEndedNotice(tid, target, notice),

@@ -44,6 +44,7 @@ struct ConditionWaitsHost
 	void delegate(int) catalogChanged;
 	void delegate(int, bool) persistNeedsAttention;
 	Promise!LaunchLease delegate(int) acquireOperationLaunch;
+	string delegate() mcpSocketPath;
 	void delegate(int, string) wakeFromConditionWait;
 	string delegate(int, string[string]) renderWakeMessage;
 	void delegate(int, AgentSession, string) queueWaitEndedNotice;
@@ -170,7 +171,7 @@ final class ConditionWaits
 					if (expires.isNull || atDeadline < expires.get)
 						expires = atDeadline;
 				}
-				slot.probe = new ConditionProbe(launch.launch, command, scoped, expires,
+				slot.probe = new ConditionProbe(launch.launch, command, host.mcpSocketPath(), scoped, expires,
 					cast(size_t) host.currentConfig().wait_until.max_output_bytes, (ProbeResult result) {
 						probes.remove(tid);
 						done(result);
@@ -593,6 +594,7 @@ version (unittest) private final class ConditionWaitFixture
 					return pending;
 				return resolve(testLaunch());
 			},
+			mcpSocketPath: () => "/test/mcp.sock",
 			wakeFromConditionWait: (int id, string body) {
 				assert(id == tid && task.status == TaskStatus.sleeping && !task.conditionWait.isNull);
 				woke = body;

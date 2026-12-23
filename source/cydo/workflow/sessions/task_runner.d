@@ -15823,7 +15823,8 @@ version (unittest) package(cydo) final class SleepingExitFixture
 		waits = new ConditionWaits(ConditionWaitsHost(
 			getTask: id => task, snapshotTaskIds: () => [1], currentConfig: () => &config,
 			persistence: &database, applyTransition: &lifecycle.applyTransition,
-			catalogChanged: (int) {}, acquireOperationLaunch: (int id) { return resolve(testLaunch()); },
+			catalogChanged: (int) {}, mcpSocketPath: () => "/test/mcp.sock",
+			acquireOperationLaunch: (int id) { return resolve(testLaunch()); },
 			wakeFromConditionWait: &runner.wakeFromConditionWait,
 			renderWakeMessage: (id, vars) {
 				if (renderFails)

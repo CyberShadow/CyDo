@@ -14,6 +14,9 @@ import cydo.agent.terminal : TerminalProcess;
 import cydo.domain.tasks.model : stdTimeToUnixMillis;
 import cydo.runtime.launch.invocation : SpawnInvocation, TaskSpawnOptions;
 import cydo.runtime.launch.types : ProcessLaunch;
+import cydo.foundation.platform.process : EnvironmentEntry;
+import cydo.runtime.launch.sandbox_renderer : effectiveEnvValue;
+import cydo.runtime.launch.sandbox_resolver : cydoBinaryDir;
 import cydo.protocol : ConditionCheck, ConditionCheckOutcome;
 
 package(cydo):
@@ -82,12 +85,13 @@ final class ConditionProbe
 		void delegate(ProbeResult) done, void delegate() release = null)
 	{
 		assert(timeout > Duration.zero, "ConditionProbe timeout must be positive");
-		this(testLaunch(unscopedWrapper: prefix).launch, command, false,
+		this(testLaunch(unscopedWrapper: prefix).launch, command, null, false,
 			Nullable!MonoTime(MonoTime.currTime() + timeout), maxOutputBytes, done, release);
 	}
 
-	this(ProcessLaunch launch, string command, bool scoped, Nullable!MonoTime expires,
-		size_t maxOutputBytes, void delegate(ProbeResult) done, void delegate() release = null)
+	this(ProcessLaunch launch, string command, string mcpSocket, bool scoped,
+		Nullable!MonoTime expires, size_t maxOutputBytes, void delegate(ProbeResult) done,
+		void delegate() release = null)
 	{
 		this.done = done;
 		this.release = release;
@@ -101,10 +105,16 @@ final class ConditionProbe
 		}
 		try
 		{
-			auto invocation = SpawnInvocation.forTask(launch, ["/bin/sh", "-c", command],
-				TaskSpawnOptions(reportBwrapChild: false, scoped: scoped,
-					memoryScopeSlice: scoped && !launch.sandbox.agentScope.isNull
-						? launch.sandbox.agentScope.get.host.slice : null));
+			// The command can use `cydo wait-task`, run by this server's own binary.
+			auto path = effectiveEnvValue(launch.childEnvironment(), "PATH");
+			auto invocation = SpawnInvocation.forTask(launch, ["/bin/sh", "-c", command], TaskSpawnOptions(
+				reportBwrapChild: false, scoped: scoped,
+				memoryScopeSlice: scoped && !launch.sandbox.agentScope.isNull
+					? launch.sandbox.agentScope.get.host.slice : null,
+				driverEnv: [
+					EnvironmentEntry("CYDO_SOCKET", mcpSocket),
+					EnvironmentEntry("PATH", cydoBinaryDir() ~ ":" ~ path),
+				]));
 			proc = new TerminalProcess(invocation, maxOutputBytes,
 				ownProcessGroup: true, killGroupOnLeaderExit: true, keepOutputTail: true,
 				holdScope: scoped);
@@ -211,6 +221,7 @@ version (unittest)
 	import core.time : MonoTime, msecs, seconds;
 	import std.conv : to;
 	import std.file : dirEntries, exists, readText, SpanMode;
+	import std.algorithm : startsWith;
 	import std.path : baseName, buildPath;
 	import std.string : lastIndexOf, split, strip;
 	import std.utf : validate;
@@ -489,7 +500,7 @@ unittest
 	scope (exit) if (watchdog.isWaiting()) watchdog.cancel();
 
 	auto launch = testLaunch().launch;
-	auto probe = new ConditionProbe(launch, "sleep 0.1; exit 0", false, Nullable!MonoTime.init, 1024,
+	auto probe = new ConditionProbe(launch, "sleep 0.1; exit 0", null, false, Nullable!MonoTime.init, 1024,
 		(ProbeResult r) {
 			got = r;
 			watchdog.cancel();
@@ -498,6 +509,24 @@ unittest
 	socketManager.loop();
 
 	assert(got.check.outcome == ConditionCheckOutcome.met && !got.check.timed_out);
+}
+
+@("A condition check gets the CyDo socket and binary on its PATH")
+unittest
+{
+	ProbeResult got;
+	auto watchdog = setTimeout({ assert(false, "environment probe timed out"); }, hangTimeout);
+	scope (exit) if (watchdog.isWaiting()) watchdog.cancel();
+
+	auto launch = testLaunch().launch;
+	new ConditionProbe(launch, `printf '%s\n%s\n' "$CYDO_SOCKET" "$PATH"`, "/test/mcp.sock", false,
+		Nullable!MonoTime.init, 65_536, (ProbeResult r) {
+			got = r;
+			watchdog.cancel();
+		});
+	socketManager.loop();
+
+	assert(got.check.output.startsWith("/test/mcp.sock\n" ~ cydoBinaryDir() ~ ":"), got.check.output);
 }
 
 @("A check in a scope is an error unless its command was started")
@@ -516,7 +545,7 @@ unittest
 		auto launch = testLaunch(sandbox, wrapper: launcher).launch;
 		ProbeResult got;
 		auto watchdog = setTimeout({ assert(false, "gated probe timed out"); }, hangTimeout);
-		new ConditionProbe(launch, "touch '" ~ marker ~ "'; exit 1", true,
+		new ConditionProbe(launch, "touch '" ~ marker ~ "'; exit 1", null, true,
 			Nullable!MonoTime.init, 1024, (ProbeResult r) {
 				got = r;
 				watchdog.cancel();

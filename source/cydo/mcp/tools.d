@@ -98,7 +98,10 @@ enum string waitUntilToolDescription =
 	"truncated, so print only what changed. Files you write persist between checks.\n\n" ~
 	"Set blocking when the command itself waits until the condition is true. It then has no " ~
 	"per-check time limit. CyDo may kill and restart it at any time, so it must check the current " ~
-	"state before it starts waiting. It is restarted after interval seconds if it exits 1 or fails.";
+	"state before it starts waiting. It is restarted after interval seconds if it exits 1 or fails.\n\n" ~
+	"To wait for another task to end without messaging it, use blocking with " ~
+	"`cydo wait-task <tid>`. It prints `completed` or `failed`. A task that hands off ends there. " ~
+	"Interactive tasks stay open until the user ends them, so use Ask to hear from those.";
 
 enum string unsandboxedCommandToolDescription =
 	"Run a shell command on the host with the user's shell, outside the task sandbox, "

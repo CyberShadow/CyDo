@@ -319,7 +319,8 @@ task_types: {}
 ## allow_wait_until
 ## Purpose: Exposes the WaitUntil tool so a task can sleep while CyDo polls a
 ##   shell condition in its sandbox, or runs a command there that blocks until
-##   the condition holds.
+##   the condition holds. A blocking command can run `cydo wait-task <tid>`
+##   to wait until another task has ended.
 ## Type: Boolean.
 ## Default: True for interactive task types and task types used by a singleton;
 ##   false for autonomous sub-task types.

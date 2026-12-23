@@ -18493,6 +18493,7 @@ unittest
 	bool renderFails;
 	auto waits = new ConditionWaits(ConditionWaitsHost(
 		currentConfig: () => &config,
+		mcpSocketPath: () => "/test/mcp.sock",
 		acquireOperationLaunch: (int id) { return resolve(testLaunch()); },
 		renderWakeMessage: (id, vars) {
 			if (renderFails)
@@ -18608,6 +18609,7 @@ unittest
 	int launches;
 	auto waits = new ConditionWaits(ConditionWaitsHost(
 		currentConfig: () => &config,
+		mcpSocketPath: () => "/test/mcp.sock",
 		acquireOperationLaunch: (int id) {
 			++launches;
 			return resolve(testLaunch());
