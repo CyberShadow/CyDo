@@ -6525,6 +6525,84 @@ unittest
 	assert(translatedEventHead(rows[0].translated).type == "agent/unrecognized");
 }
 
+@("Copilot survives owner events delivered after the idle that ends their run")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotEchoOrder(false);
+	string[] types;
+	test.session.onOutput = (row) { types ~= translatedEventHead(row.translated).type; };
+	test.connection.respond(test.request, test.success());
+	drainNextTicksAndDueTimers();
+	void feed(string type, string id, string parent, string data = "{}", bool ephemeral = false)
+	{
+		test.session.handleEvent(historyTestEvent(type, id, data, ephemeral, parent));
+		drainNextTicksAndDueTimers();
+	}
+	test.echo("prompt");
+	feed("assistant.turn_start", "start", "prompt");
+	types = null;
+	feed("session.idle", "idle", "end", "{}", true);
+	assert(types == ["turn/result"] && !test.session.core.runOpen);
+	types = null;
+	feed("assistant.turn_start", "start2", "start");
+	feed("assistant.message_delta", "delta", "start2", `{"messageId":"m","deltaContent":"late"}`, true);
+	feed("assistant.message", "message", "start2", `{"messageId":"m","content":"late"}`);
+	feed("tool.execution_start", "tool", "message", `{"toolCallId":"call","toolName":"read","arguments":{}}`);
+	assert(types == ["agent/unrecognized", "agent/unrecognized", "agent/unrecognized", "agent/unrecognized"],
+		types.to!string);
+	types = null;
+	feed("tool.execution_complete", "done", "tool", `{"toolCallId":"call","success":true}`);
+	feed("abort", "abort", "done");
+	feed("assistant.turn_end", "end", "abort");
+	assert(types.length == 0 && !test.session.core.runOpen, types.to!string);
+	test.submit("prompt", "nonce");
+	test.connection.respond(test.connection.takeRequest("session.send"), test.success());
+	test.echo("prompt2");
+	drainNextTicksAndDueTimers();
+	feed("assistant.turn_start", "start3", "prompt2");
+	feed("assistant.message", "message2", "start3", `{"messageId":"m2","content":"reply"}`);
+	feed("assistant.turn_end", "end3", "message2");
+	assert(test.session.core.runOpen);
+	types = null;
+	feed("session.idle", "idle2", "end3", "{}", true);
+	assert(types == ["turn/result"] && !test.session.core.runOpen, types.to!string);
+}
+
+@("Copilot rejects idles from every earlier run")
+unittest
+{
+	auto core = CopilotHistoryCore(new CopilotAgentScopes);
+	core.systemKeyword = "SYSTEM";
+	string last = "startup";
+	string[] ends;
+	foreach (run; 0 .. 4)
+	{
+		const n = run.to!string;
+		core.feed(historyTestEvent("user.message", "prompt" ~ n, `{"content":"Prompt"}`, false, last));
+		foreach (end; ends ~ last)
+			assert(!core.ownsIdle(historyTestEvent("session.idle", "stale", "{}", true, end)), end);
+		core.feed(historyTestEvent("assistant.turn_start", "start" ~ n, "{}", false, "prompt" ~ n));
+		last = "end" ~ n;
+		core.feed(historyTestEvent("assistant.turn_end", last, "{}", false, "start" ~ n));
+		ends ~= last;
+		assert(core.endRun(historyTestEvent("session.idle", "idle" ~ n, "{}", true, last)).length == 1);
+	}
+}
+
+@("Copilot rejects an idle naming an undelivered event that the tip descends from")
+unittest
+{
+	auto core = CopilotHistoryCore(new CopilotAgentScopes);
+	core.systemKeyword = "SYSTEM";
+	core.feed(historyTestEvent("user.message", "prompt", `{"content":"Prompt"}`));
+	core.feed(historyTestEvent("assistant.turn_start", "start", "{}", false, "prompt"));
+	core.feed(historyTestEvent("assistant.turn_end", "end", "{}", false, "missing"));
+	assert(!core.ownsIdle(historyTestEvent("session.idle", "stale", "{}", true, "missing")));
+	assert(core.ownsIdle(historyTestEvent("session.idle", "idle", "{}", true, "end")));
+}
+
 @("Copilot history translates a prompt with whitespace around the type separator")
 unittest
 {
@@ -8193,6 +8271,7 @@ unittest
 			assert(scopeChanges == scopes && idleChanges == idles);
 		}
 
+		test.event("session.usage_checkpoint", "old");
 		verify(false, false, 0, 0);
 		test.connection.respond(test.request, test.success());
 		drainNextTicks();
@@ -9807,9 +9886,10 @@ unittest
 			executed = index + 1;
 			const id = eventId(index);
 			const i = step.send;
+			const matchingParent = model.latest.length ? model.latest : "startup";
 			void event(string type, string data = "{}", bool ephemeral = false, string parent = null)
 			{
-				session.handleEvent(historyTestEvent(type, id, data, ephemeral, parent));
+				session.handleEvent(historyTestEvent(type, id, data, ephemeral, parent.length ? parent : matchingParent));
 			}
 			void respond(JsonRpcRequest request, string result)
 			{
@@ -9827,7 +9907,6 @@ unittest
 						"message": "Scripted terminal"]), warning);
 			}
 
-			const matchingParent = model.latest.length ? model.latest : "startup";
 			const staleParent = model.previous.length ? model.previous : "startup";
 			const expected = model.advance(step, id);
 			final switch (step.event)
@@ -10165,6 +10244,7 @@ version (unittest) private void checkCopilotFirstPromptPersistence(string persis
 	receipt.result = jsonParse!(typeof(receipt.result))(`{"messageId":"submitted"}`);
 	test.connection.respond(test.request, receipt);
 	drainNextTicksAndDueTimers();
+	test.event("session.usage_checkpoint", "previous-turn");
 	test.echo("first-prompt");
 	drainNextTicksAndDueTimers();
 	assert(test.order == ["accepted", "user_message"]);

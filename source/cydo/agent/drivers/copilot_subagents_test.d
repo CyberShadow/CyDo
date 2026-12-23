@@ -712,3 +712,52 @@ unittest
 		"Expected one owner turn/result after session.idle " ~ idle.id
 		~ " (parent " ~ idle.parentId ~ "), got " ~ toJson(results));
 }
+
+// Copilot 1.0.123 pushed the root session.idle before the child's durable
+// subagent.completed that the idle names as its parent.
+private TurnResultEvent[] interruptedOwnerResults(bool idleFirst)
+{
+	auto events = copilotCapture!"background-interrupt-idle-first-live"();
+	auto idle = events[$ - 2];
+	auto completion = events[$ - 1];
+	assert(idle.type == "session.idle" && completion.type == "subagent.completed"
+		&& idle.parentId == completion.id);
+
+	auto test = new TestCopilotEchoOrder(false, "SYSTEM", false,
+		events[0].data["content"].deserializeTo!string);
+	TranslatedEvent[] rows;
+	test.session.onOutput = (row) { rows ~= row; };
+
+	foreach (event; events[0 .. $ - 2])
+		test.feedCopilotCapture(event);
+	drainNextTicksAndDueTimers();
+	assert(translated!ItemCompletedEvent(rows, "item/completed")
+		.canFind!(item => item.text == "spawn child done"));
+	assert(translated!TurnResultEvent(rows, "turn/result").empty);
+
+	foreach (event; idleFirst ? [idle, completion] : [completion, idle])
+		test.feedCopilotCapture(event);
+	drainNextTicksAndDueTimers();
+
+	auto terminals = translated!TaskNotificationEvent(rows, "task/notification").array;
+	assert(terminals.length == 1 && terminals[0].status == "killed"
+		&& terminals[0].tool_use_id == "call_mock_001", toJson(terminals));
+	return translated!TurnResultEvent(rows, "turn/result").array;
+}
+
+@("Copilot closes the owner turn when idle follows the child completion it names")
+unittest
+{
+	auto results = interruptedOwnerResults(false);
+	assert(results.length == 1,
+		"Parent-first order: expected one owner turn/result, got " ~ toJson(results));
+}
+
+@("Copilot closes the owner turn when idle precedes the child completion it names")
+unittest
+{
+	auto results = interruptedOwnerResults(true);
+	assert(results.length == 1,
+		"Idle-first order: expected one owner turn/result after session.idle and "
+		~ "the subagent.completed it names as parent, got " ~ toJson(results));
+}

@@ -208,16 +208,17 @@ private struct CopilotDurableChain
 
 	SdkEvent tip;
 	private Link[string] links;
-	private bool[string] named;
+	private bool[string] awaited; // Named as a parent, but not delivered yet.
 
 	void advance(SdkEvent event, bool own)
 	{
 		links[event.id] = Link(event.parentId, own);
-		if (event.parentId.length)
-			named[event.parentId] = true;
-		// Only a named event can precede the tip. The lookup spares the
-		// ordinary event a walk over the whole run.
-		if (own && !(event.id in named && precedes(event.id, tip.id)))
+		// Only an awaited event can precede the tip. This spares the ordinary
+		// event a walk over the whole chain.
+		const late = awaited.remove(event.id);
+		if (event.parentId.length && event.parentId !in links)
+			awaited[event.parentId] = true;
+		if (own && !(late && precedes(event.id, tip.id)))
 			tip = event;
 	}
 
@@ -240,10 +241,15 @@ private struct CopilotDurableChain
 		return id;
 	}
 
-	void retire()
+	// Whether an idle naming `id` counts for the tip. Copilot can deliver an
+	// idle before the event it names, so an undelivered position also counts
+	// unless the walk up from the tip reaches it. Accepted limit: that walk
+	// stops at the first undelivered event, so a stale idle naming an older
+	// undelivered one beyond it is accepted.
+	bool current(string id) const
 	{
-		links = null;
-		named = null;
+		const position = ownPosition(id);
+		return position == tip.id || (position !in links && !precedes(position, tip.id));
 	}
 }
 
@@ -318,7 +324,7 @@ struct CopilotHistoryCore
 		return [source];
 	}
 
-	// Copilot can deliver an event after the idle that ends its run.
+	// An event can arrive with no run open, such as after the idle that ended it.
 	private static TranslatedEvent[] outsideRun(SdkEvent event)
 	{
 		auto source = translatedSource(event);
@@ -651,7 +657,7 @@ struct CopilotHistoryCore
 	bool ownsIdle(SdkEvent idle) const
 	{
 		assert(idle.ephemeral && idle.parentId.length, "Copilot idle has no durable parent");
-		return runOpen && chain.ownPosition(idle.parentId) == chain.tip.id;
+		return runOpen && chain.current(idle.parentId);
 	}
 
 	TranslatedEvent[] endRun(SdkEvent idle)
@@ -674,7 +680,6 @@ struct CopilotHistoryCore
 		if (!runOpen)
 			return null;
 		subTurnStart = null;
-		chain.retire();
 		// A crash can leave a sub-turn without a native end event. Close its
 		// rows, but leave them unanchored because there is no native cut point.
 		TranslatedEvent[] rows;
@@ -1106,7 +1111,7 @@ unittest // A completed child fold does not retain later owner events.
 		core.feed(event, true);
 		if (isCopilotRootEvent(event))
 			++ownerEvents;
-		assert(!core.chain.links.length && !core.chain.named.length, event.type);
+		assert(!core.chain.links.length && !core.chain.awaited.length, event.type);
 	}
 	assert(ownerEvents);
 }

@@ -36,3 +36,13 @@ snapshots are the `sessions.readPersistedEvents` results in
 `card-owner-recovery.log` at lines 824 and 793, respectively. The live
 captures are the corresponding owner pushes starting at `session.resume`.
 The background cancellation is present in the shutdown journal snapshot.
+
+`background-interrupt-idle-first-live.jsonl` comes from a failed run of the
+Copilot harness test that interrupts a background subagent (CyDo task 71931,
+`copilot-interrupt-fail.log` lines 86 to 182), using Copilot CLI 1.0.123 with
+the mock API. It keeps the owner session's complete durable chain from the user
+message, the child's cancelled `model.call_finished` and the root
+`session.idle`, in delivery order. The idle arrived before the
+`subagent.completed` it names as its parent. The `data` of `system.message`,
+`instruction.update` and `session.usage_checkpoint` is emptied. All other
+events are verbatim apart from the removed JSON-RPC envelope.
