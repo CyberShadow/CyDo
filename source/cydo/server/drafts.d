@@ -89,22 +89,28 @@ final class DraftSync
 	{
 		auto draft = parsePromptDraft!AskUserQuestionDraft(json.draft);
 		auto oldDraft = host.replaceAskUserDraft(json.tid, json.tool_use_id, draft);
-		if (!oldDraft.isNull)
-			host.sendToSubscribedExcept(json.tid, ws, Data(toJson(AskUserDraftUpdatedMessage(
-				"ask_user_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)).representation));
-		if (json.correlation_id.length)
-			host.finishTaskWrite(ws, json, oldDraft.isNull ? "Question is no longer active" : null);
+		finishPromptDraft(ws, json, oldDraft.isNull ? null : toJson(AskUserDraftUpdatedMessage(
+			"ask_user_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)),
+			"Question is no longer active");
 	}
 
 	void setPermissionDraft(Client ws, WsMessage json)
 	{
 		auto draft = parsePromptDraft!PermissionPromptDraft(json.draft);
 		auto oldDraft = host.replacePermissionDraft(json.tid, json.tool_use_id, draft);
-		if (!oldDraft.isNull)
-			host.sendToSubscribedExcept(json.tid, ws, Data(toJson(PermissionDraftUpdatedMessage(
-				"permission_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)).representation));
+		finishPromptDraft(ws, json, oldDraft.isNull ? null : toJson(PermissionDraftUpdatedMessage(
+			"permission_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)),
+			"Permission prompt is no longer active");
+	}
+
+	/// `update` tells the other subscribers of an applied draft; null when the
+	/// draft was stale.
+	private void finishPromptDraft(Client ws, WsMessage json, string update, string staleError)
+	{
+		if (update !is null)
+			host.sendToSubscribedExcept(json.tid, ws, Data(update.representation));
 		if (json.correlation_id.length)
-			host.finishTaskWrite(ws, json, oldDraft.isNull ? "Permission prompt is no longer active" : null);
+			host.finishTaskWrite(ws, json, update is null ? staleError : null);
 	}
 
 }

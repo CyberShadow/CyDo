@@ -39,7 +39,11 @@ import {
   interruptPromptEdits,
   recoverPromptEdits,
   settlePromptDraft,
+  promptFields,
+  livePrompt,
+  withPromptDraft,
   type InterruptedPromptEdits,
+  type PromptDraftChange,
   type PromptDraftWrite,
 } from "./promptControls";
 import {
@@ -1900,15 +1904,20 @@ export function useTaskManager(
   );
   const sendPromptDraft = useCallback(
     (tid: number, write: PromptDraftWrite) => {
-      const { field, toolUseId, draft, correlation } = write;
+      const { promptId, correlation } = write;
       writeOwnersRef.current.set(correlation, { kind: "prompt-draft", tid });
       const sent =
-        field === "pendingAskUser"
-          ? connRef.current?.setAskUserDraft(tid, toolUseId, draft, correlation)
+        write.field === "pendingAskUser"
+          ? connRef.current?.setAskUserDraft(
+              tid,
+              promptId,
+              write.draft,
+              correlation,
+            )
           : connRef.current?.setPermissionDraft(
               tid,
-              toolUseId,
-              draft,
+              promptId,
+              write.draft,
               correlation,
             );
       if (!sent) writeOwnersRef.current.delete(correlation);
@@ -3563,7 +3572,7 @@ export function useTaskManager(
             commitObservedPromptEdits(
               tid,
               applyTaskControl(task, msg),
-              ["pendingAskUser", "pendingPermission"],
+              promptFields,
               "if-present",
             );
           executeDraftEffects(statusEffects);
@@ -5599,40 +5608,53 @@ export function useTaskManager(
     [catalogSync],
   );
 
-  const editAskUserDraft = useCallback(
-    (tid: number, toolUseId: string, draft: AskUserQuestionDraft) => {
+  const editPromptDraft = useCallback(
+    (tid: number, promptId: string, change: PromptDraftChange) => {
       const task = findByTid(tid);
-      if (task?.pendingAskUser?.toolUseId !== toolUseId)
-        throw new Error("Cannot edit a draft for a stale AskUserQuestion");
-      commitTask(task.uuid, {
-        ...task,
-        pendingAskUser: {
-          ...task.pendingAskUser,
-          draft,
+      if (!task || livePrompt(task, change.field)?.promptId !== promptId)
+        throw new Error(`Cannot edit a draft for a stale ${change.field}`);
+      commitTask(
+        task.uuid,
+        withPromptDraft(task, change.field, {
+          draft: change.draft,
           pendingDraftEdit: crypto.randomUUID(),
-        },
-      });
+        }),
+      );
     },
     [commitTask],
   );
 
-  const saveAskUserDraft = useCallback(
-    (tid: number, toolUseId: string, draft: AskUserQuestionDraft) => {
-      const prompt = findByTid(tid)?.pendingAskUser;
+  const savePromptDraft = useCallback(
+    (tid: number, promptId: string, change: PromptDraftChange) => {
+      const task = findByTid(tid);
+      const prompt = task && livePrompt(task, change.field);
       if (
-        prompt?.toolUseId !== toolUseId ||
-        prompt.draft !== draft ||
+        prompt?.promptId !== promptId ||
+        prompt.draft !== change.draft ||
         !prompt.pendingDraftEdit
       )
         return;
       sendPromptDraft(tid, {
-        field: "pendingAskUser",
-        toolUseId,
-        draft,
+        ...change,
+        promptId,
         correlation: prompt.pendingDraftEdit,
-      });
+      } as PromptDraftWrite);
     },
     [sendPromptDraft],
+  );
+
+  const editAskUserDraft = useCallback(
+    (tid: number, toolUseId: string, draft: AskUserQuestionDraft) => {
+      editPromptDraft(tid, toolUseId, { field: "pendingAskUser", draft });
+    },
+    [editPromptDraft],
+  );
+
+  const saveAskUserDraft = useCallback(
+    (tid: number, toolUseId: string, draft: AskUserQuestionDraft) => {
+      savePromptDraft(tid, toolUseId, { field: "pendingAskUser", draft });
+    },
+    [savePromptDraft],
   );
 
   const sendAgentDialogResponse = useCallback(
@@ -5675,38 +5697,16 @@ export function useTaskManager(
 
   const editPermissionDraft = useCallback(
     (tid: number, toolUseId: string, draft: PermissionPromptDraft) => {
-      const task = findByTid(tid);
-      if (task?.pendingPermission?.toolUseId !== toolUseId)
-        throw new Error("Cannot edit a draft for a stale permission prompt");
-      commitTask(task.uuid, {
-        ...task,
-        pendingPermission: {
-          ...task.pendingPermission,
-          draft,
-          pendingDraftEdit: crypto.randomUUID(),
-        },
-      });
+      editPromptDraft(tid, toolUseId, { field: "pendingPermission", draft });
     },
-    [commitTask],
+    [editPromptDraft],
   );
 
   const savePermissionDraft = useCallback(
     (tid: number, toolUseId: string, draft: PermissionPromptDraft) => {
-      const prompt = findByTid(tid)?.pendingPermission;
-      if (
-        prompt?.toolUseId !== toolUseId ||
-        prompt.draft !== draft ||
-        !prompt.pendingDraftEdit
-      )
-        return;
-      sendPromptDraft(tid, {
-        field: "pendingPermission",
-        toolUseId,
-        draft,
-        correlation: prompt.pendingDraftEdit,
-      });
+      savePromptDraft(tid, toolUseId, { field: "pendingPermission", draft });
     },
-    [sendPromptDraft],
+    [savePromptDraft],
   );
 
   const sendPermissionPromptCancelTimeout = useCallback(

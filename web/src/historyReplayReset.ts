@@ -5,6 +5,7 @@ import type {
   TaskReloadMessage,
 } from "./protocol";
 import { historyBoundaryOf } from "./historyBoundary";
+import { carriedPrompts } from "./promptControls";
 import type { DisplayMessage, PreReloadDraft, TaskState } from "./types";
 import { submissionIdentities, undoRecoverableText } from "./userText";
 
@@ -344,8 +345,7 @@ export function resetTaskForHistoryReplay(
     undoPending: task.undoPending,
     undoResult: task.undoResult,
     serverDraft: task.serverDraft,
-    pendingAskUser: task.pendingAskUser,
-    pendingPermission: task.pendingPermission,
+    ...carriedPrompts(task, "all"),
   };
 }
 
@@ -361,12 +361,7 @@ export function resetTaskForReload(
     // A rewritten history can assign an old sequence to a different event.
     messageIdEpoch: task.messageIdEpoch + 1,
     historyRowLineage: undefined,
-    pendingAskUser: task.pendingAskUser?.pendingDraftEdit
-      ? task.pendingAskUser
-      : undefined,
-    pendingPermission: task.pendingPermission?.pendingDraftEdit
-      ? task.pendingPermission
-      : undefined,
+    ...carriedPrompts(task, "unsaved"),
     preReloadDrafts,
     undoPending:
       task.undoPending?.kind === "applying" ? task.undoPending : undefined,

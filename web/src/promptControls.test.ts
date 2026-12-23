@@ -204,18 +204,18 @@ it("records the latest unsaved drafts for both prompt kinds", () => {
     },
   };
   const previous = {
-    pendingAskUser: { toolUseId: prompt.tool_use_id, draft: prompt.draft },
+    pendingAskUser: { promptId: prompt.tool_use_id, draft: prompt.draft },
     pendingPermission: {
-      toolUseId: permissionPrompt.tool_use_id,
+      promptId: permissionPrompt.tool_use_id,
       draft: permissionPrompt.draft,
     },
   };
 
   const interrupted = interruptPromptEdits(task, previous);
   expect(interrupted).toEqual({
-    pendingAskUser: { toolUseId: prompt.tool_use_id, draft: update.new_draft },
+    pendingAskUser: { promptId: prompt.tool_use_id, draft: update.new_draft },
     pendingPermission: {
-      toolUseId: permissionPrompt.tool_use_id,
+      promptId: permissionPrompt.tool_use_id,
       draft: permissionUpdate.new_draft,
     },
   });
@@ -249,7 +249,7 @@ describe.each([
   ({ field, otherField, serverTask, localTask, peerDraft }) => {
     const localPrompt = localTask[field]!;
     const localEdit = {
-      toolUseId: localPrompt.toolUseId,
+      promptId: localPrompt.toolUseId,
       draft: localPrompt.draft,
     };
     const interrupted = { [field]: localEdit };
