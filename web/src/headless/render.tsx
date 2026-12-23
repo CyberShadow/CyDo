@@ -497,6 +497,8 @@ export function conversationOverviewView(client: HarnessClient, tid: number) {
           client.tasks.get(tid)!.outlinePrefix,
           conversationOutline(client.tasks.get(tid)!),
         )}
+        mobile={false}
+        findEntryInView={() => undefined}
         onSelect={unexpectedInteraction}
         onClose={unexpectedInteraction}
       />,

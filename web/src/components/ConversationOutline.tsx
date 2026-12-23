@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useRef } from "preact/hooks";
 import type { ConversationOutlineEntry } from "../conversationOutline";
 import closeIcon from "../icons/close-14.svg?raw";
 import cydoIcon from "../icons/cydo-14.svg?raw";
@@ -10,29 +10,22 @@ export function ConversationOutline({
   entries,
   historyBusy = false,
   loading = false,
+  mobile,
+  findEntryInView,
   onSelect,
   onClose,
 }: {
   entries: readonly ConversationOutlineEntry[];
   historyBusy?: boolean;
   loading?: boolean;
+  mobile: boolean;
+  // The index of the entry to bring into view when the list is positioned.
+  findEntryInView: (
+    entries: readonly ConversationOutlineEntry[],
+  ) => number | undefined;
   onSelect: (entry: ConversationOutlineEntry) => void;
   onClose: () => void;
 }) {
-  const [mobile, setMobile] = useState(false);
-
-  useLayoutEffect(() => {
-    const media = matchMedia("(max-width: 768px)");
-    const update = () => {
-      setMobile(media.matches);
-    };
-    update();
-    media.addEventListener("change", update);
-    return () => {
-      media.removeEventListener("change", update);
-    };
-  }, []);
-
   const listRef = useRef<HTMLOListElement>(null);
   const expansionAnchor = useRef<{ key: string; top: number }>();
 
@@ -53,6 +46,23 @@ export function ConversationOutline({
     }
   }
 
+  const hasEntries = entries.length > 0;
+
+  // Start at the latest entry, or centred on the transcript's position if that
+  // entry is out of sight there. A breakpoint crossing replaces the list element.
+  useLayoutEffect(() => {
+    const list = listRef.current!;
+    list.scrollTop = list.scrollHeight;
+    const index = findEntryInView(entries);
+    if (index === undefined) return;
+    const row = list.children[index] as HTMLElement;
+    const offset =
+      row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    if (offset < 0)
+      list.scrollTop += offset - (list.clientHeight - row.offsetHeight) / 2;
+  }, [mobile, hasEntries]);
+
+  // Runs after the positioning above, so it captures the resulting position.
   useLayoutEffect(() => {
     const list = listRef.current!;
     if (historyBusy) {
@@ -65,7 +75,7 @@ export function ConversationOutline({
 
     const entry = list.querySelector(`[data-outline-origin="${anchor.key}"]`);
     if (entry) list.scrollTop += entry.getBoundingClientRect().top - anchor.top;
-  }, [historyBusy]);
+  }, [historyBusy, mobile, hasEntries]);
 
   const contents = (
     <>

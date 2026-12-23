@@ -1,22 +1,13 @@
 /** @vitest-environment jsdom */
 
 import { act } from "preact/test-utils";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConversationOutlineEntry } from "../conversationOutline";
 import { closeSnapshots, snapshot } from "../headless/snapshot";
 import { ownedRoots } from "../test-support/preactAct";
 import { ConversationOutline } from "./ConversationOutline";
 
-beforeEach(() => {
-  vi.stubGlobal("matchMedia", () => ({
-    matches: false,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-  }));
-});
-
 afterEach(async () => {
-  vi.unstubAllGlobals();
   await closeSnapshots();
 });
 
@@ -60,6 +51,8 @@ describe("ConversationOutline", () => {
         entries={entries}
         onSelect={vi.fn()}
         onClose={vi.fn()}
+        mobile={false}
+        findEntryInView={() => undefined}
       />,
       root,
     );
@@ -90,6 +83,8 @@ describe("ConversationOutline", () => {
           entries={[{ ...entries[0]!, badge: { label, class: label } }]}
           onSelect={vi.fn()}
           onClose={vi.fn()}
+          mobile={false}
+          findEntryInView={() => undefined}
         />,
         root,
       );
@@ -116,6 +111,8 @@ describe("ConversationOutline", () => {
         ]}
         onSelect={vi.fn()}
         onClose={vi.fn()}
+        mobile={false}
+        findEntryInView={() => undefined}
       />,
       root,
     );
@@ -143,6 +140,8 @@ describe("ConversationOutline", () => {
         ]}
         onSelect={vi.fn()}
         onClose={vi.fn()}
+        mobile={false}
+        findEntryInView={() => undefined}
       />,
       root,
     );
@@ -184,6 +183,8 @@ describe("ConversationOutline", () => {
           entries={[question, answer]}
           onSelect={onSelect}
           onClose={vi.fn()}
+          mobile={false}
+          findEntryInView={() => undefined}
         />,
         root,
       );
@@ -242,6 +243,8 @@ describe("ConversationOutline", () => {
         entries={[{ ...entries[0]!, badge: undefined, preview: "" }]}
         onSelect={vi.fn()}
         onClose={vi.fn()}
+        mobile={false}
+        findEntryInView={() => undefined}
       />,
       root,
     );
@@ -263,6 +266,8 @@ describe("ConversationOutline", () => {
           historyBusy={historyBusy}
           onSelect={onSelect}
           onClose={vi.fn()}
+          mobile={false}
+          findEntryInView={() => undefined}
         />,
         root,
       );

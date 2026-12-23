@@ -7,6 +7,7 @@ import {
   responseTimeout,
   sendMessage,
   test,
+  type Locator,
   type Page,
 } from "./fixtures";
 
@@ -33,6 +34,18 @@ const toggle = (page: Page) =>
   page.getByRole("button", { name: "Conversation overview", exact: true });
 const firstMessage = (page: Page) =>
   page.locator(".message-list .user-message", { hasText: firstPrompt });
+
+async function expectAtBottom(list: Locator) {
+  await expect
+    .poll(() =>
+      list.evaluate((element) => ({
+        overflows: element.scrollHeight > element.clientHeight,
+        atBottom:
+          element.scrollHeight - element.clientHeight - element.scrollTop < 1,
+      })),
+    )
+    .toEqual({ overflows: true, atBottom: true });
+}
 
 async function openWindow(
   page: Page,
@@ -69,17 +82,24 @@ test("persists the docked overview, jumps to loaded entries and loads earlier hi
   );
   const pane = overview(page);
   await expect(pane).toHaveCount(0);
+  // Short enough for the overview list to overflow.
+  await page.setViewportSize({ width: 1600, height: 260 });
   await toggle(page).click();
   await expect(pane).toBeVisible();
+  await expectAtBottom(pane.locator("ol"));
+  await page.setViewportSize({ width: 1600, height: 1000 });
   const messages = page.locator(".message-list:visible");
   const listBox = (await messages.boundingBox())!;
   const paneBox = (await pane.boundingBox())!;
   expect(listBox.x + listBox.width).toBeLessThanOrEqual(paneBox.x);
   expect(paneBox.y).toBe(listBox.y);
 
+  await page.setViewportSize({ width: 1600, height: 260 });
   await page.reload();
   await expect(toggle(page)).toHaveAttribute("aria-pressed", "true");
   await expect(pane).toBeVisible();
+  await expectAtBottom(pane.locator("ol"));
+  await page.setViewportSize({ width: 1600, height: 1000 });
 
   const loaded = assistantText(page, "outline-reply-5");
   await expect(loaded).toBeVisible({ timeout });
@@ -199,6 +219,83 @@ test("jumps to assistant replies in block and row source modes", async ({
   await expect(row).toBeInViewport();
 });
 
+test("opens the overview at the transcript's position", async ({
+  page,
+  agentType,
+}) => {
+  const timeout = responseTimeout(agentType);
+  await page.setViewportSize({ width: 1400, height: 720 });
+  await enterSession(page);
+  const idle = () =>
+    expect(page.locator(".banner-processing:visible")).toHaveCount(0, {
+      timeout,
+    });
+  const toolPrompt = "run command seq 300";
+  await sendMessage(page, toolPrompt);
+  const transcript = page.locator(".message-list:visible");
+  const toolCall = transcript.locator(".tool-call");
+  await expect(toolCall).toContainText("300", { timeout });
+  await idle();
+  for (let turn = 1; turn <= 6; turn++) {
+    await sendMessage(page, `Please reply with "outline-reply-${turn}"`);
+    await expect(assistantText(page, `outline-reply-${turn}`)).toBeVisible({
+      timeout,
+    });
+    await idle();
+  }
+
+  const middle = assistantText(page, "outline-reply-1");
+  for (const width of [1400, 390]) {
+    // Short enough for the overview list to overflow.
+    await page.setViewportSize({ width, height: 260 });
+    const pane =
+      width > 768
+        ? overview(page)
+        : page.getByRole("dialog", { name: "Conversation overview" });
+    const close = async () => {
+      if (width > 768) await toggle(page).click();
+      else
+        await pane
+          .getByRole("button", { name: "Close conversation overview" })
+          .click();
+      await expect(pane).toHaveCount(0);
+    };
+
+    // At the viewport's bottom edge, this is the last visible entry.
+    await middle.evaluate((element) => {
+      element.scrollIntoView({ block: "end" });
+    });
+    await expect(middle).toBeInViewport();
+    const position = () => transcript.evaluate((element) => element.scrollTop);
+    const before = await position();
+    await toggle(page).click();
+    await expect(middle).toBeInViewport();
+    await expect(
+      pane.getByRole("button", { name: "outline-reply-1", exact: true }),
+    ).toBeInViewport();
+    // The docked pane narrows the transcript; the mobile dialog covers it.
+    if (width <= 768) expect(await position()).toBe(before);
+    await close();
+    if (width <= 768) expect(await position()).toBe(before);
+
+    // Inside the tool call, no message with an overview entry is visible.
+    await toolCall.evaluate((element) => {
+      element.scrollIntoView({ block: "center" });
+    });
+    const promptMessage = transcript.locator(".user-message", {
+      hasText: toolPrompt,
+    });
+    await expect(promptMessage).not.toBeInViewport();
+    await toggle(page).click();
+    await expect(toolCall).toBeInViewport();
+    await expect(promptMessage).not.toBeInViewport();
+    await expect(
+      pane.locator("button", { hasText: toolPrompt }),
+    ).toBeInViewport();
+    await close();
+  }
+});
+
 test("covers the mobile viewport and closes on selection", async ({
   page,
   agentType,
@@ -271,7 +368,20 @@ test("covers the mobile viewport and closes on selection", async ({
   });
   await expect(target).not.toBeInViewport();
 
+  // Short enough for the overview list to overflow.
+  await page.setViewportSize({ width: viewport.width, height: 260 });
   await toggle(page).click();
+  await expectAtBottom(pane.locator("ol"));
+  // Crossing the breakpoint while open replaces the list element.
+  await page.setViewportSize({ width: 1400, height: 260 });
+  await expectAtBottom(overview(page).locator("ol"));
+  await overview(page)
+    .locator("ol")
+    .evaluate((element) => {
+      element.scrollTop = 0;
+    });
+  await page.setViewportSize({ width: viewport.width, height: 260 });
+  await expectAtBottom(pane.locator("ol"));
   await pane
     .getByRole("button", { name: "outline-reply-4", exact: true })
     .click();
@@ -309,6 +419,8 @@ test("shows loading instead of entries during replacement replay", async ({
   );
 
   await openWindow(page, responseTimeout(agentType));
+  // Short enough for the overview list to overflow.
+  await page.setViewportSize({ width: 1280, height: 260 });
   await toggle(page).click();
   await expect
     .poll(() => page.evaluate(() => localStorage.getItem("outlineOpen")))
@@ -326,4 +438,5 @@ test("shows loading instead of entries during replacement replay", async ({
   await expect(
     overview(page).getByRole("button", { name: /^outline-reply-5/ }),
   ).toBeVisible();
+  await expectAtBottom(overview(page).locator("ol"));
 });
