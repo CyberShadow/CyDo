@@ -58,6 +58,22 @@ export function scrollToShow(
   return Math.min(Math.max(target, 0), scrollHeight - clientHeight);
 }
 
+function enclosedSpan([first, last]: readonly [HTMLElement, HTMLElement]) {
+  return { top: first.offsetTop, bottom: last.offsetTop + last.offsetHeight };
+}
+
+function shownScrollTop(
+  list: HTMLElement,
+  rows: readonly [HTMLElement, HTMLElement],
+) {
+  return scrollToShow(
+    enclosedSpan(rows),
+    list.scrollTop,
+    list.clientHeight,
+    list.scrollHeight,
+  );
+}
+
 // The spans of the entries in the transcript, walking up from the last row that
 // starts above the view's bottom edge.
 function* entrySpans(
@@ -126,19 +142,23 @@ function firstRenderedEntry(
 
 /**
  * Keeps the bracket in the overview list around the entries the transcript
- * shows, and positions the list on it when opening.
+ * shows, and the list on the bracket. The list stays where it is while the
+ * pointer is over it, and after history loads or the list is scrolled off the
+ * bracket, until the transcript is scrolled to other entries.
  */
 export function useOverviewPosition({
   listRef,
   bracketRef,
   transcript,
   entries,
+  historyBusy,
   mobile,
 }: {
   listRef: RefObject<HTMLOListElement>;
   bracketRef: RefObject<HTMLLIElement>;
   transcript: RefObject<HTMLElement>;
   entries: readonly ConversationOutlineEntry[];
+  historyBusy: boolean;
   mobile: boolean;
 }) {
   const firstIndexByMessage = useMemo(() => {
@@ -149,9 +169,15 @@ export function useOverviewPosition({
     });
     return indices;
   }, [entries]);
-  const latest = useRef({ entries, firstIndexByMessage });
-  latest.current = { entries, firstIndexByMessage };
+  const latest = useRef({ entries, firstIndexByMessage, historyBusy });
+  latest.current = { entries, firstIndexByMessage, historyBusy };
   const schedule = useRef<() => void>();
+  // The list rows at the ends of the bracket.
+  const enclosed = useRef<readonly [HTMLElement, HTMLElement]>();
+  // The list under the pointer, which a breakpoint crossing may have replaced.
+  const hovered = useRef<EventTarget | null>(null);
+  // Whether the list stays put until the user next scrolls.
+  const held = useRef(false);
   const hasEntries = entries.length > 0;
 
   // A breakpoint crossing replaces the list element, and a history reload the
@@ -159,6 +185,8 @@ export function useOverviewPosition({
   useLayoutEffect(() => {
     const list = listRef.current!;
     const bracket = bracketRef.current!;
+    enclosed.current = undefined;
+    held.current = latest.current.historyBusy;
     // Start at the latest entry, or centred on the bracket if that hides it.
     list.scrollTop = list.scrollHeight;
     // Shown again only by drawing it around entries.
@@ -170,9 +198,10 @@ export function useOverviewPosition({
     // Set from scheduling until the update starts.
     let frame = 0;
     let task = 0;
+    let transcriptScrolled = false;
 
-    // Draws the bracket, returning its span in the list.
-    const draw = (): Span | undefined => {
+    // Draws the bracket, returning the rows it encloses.
+    const draw = () => {
       const { entries, firstIndexByMessage } = latest.current;
       const box = messages.getBoundingClientRect();
       // Absorbs fractional scroll positions, so that a jump to an entry doesn't
@@ -184,18 +213,31 @@ export function useOverviewPosition({
           view,
         ) ?? firstRenderedEntry(inner, firstIndexByMessage);
       bracket.hidden = !range;
-      if (!range) return undefined;
+      if (!range) {
+        enclosed.current = undefined;
+        return undefined;
+      }
       const first = list.children[range.first] as HTMLElement;
       const last = list.children[range.last] as HTMLElement;
-      const top = first.offsetTop;
-      const bottom = last.offsetTop + last.offsetHeight;
+      // New output alone must not resume following.
+      if (
+        transcriptScrolled &&
+        !latest.current.historyBusy &&
+        (first !== enclosed.current?.[0] || last !== enclosed.current[1])
+      )
+        held.current = false;
+      enclosed.current = [first, last];
+      const { top, bottom } = enclosedSpan(enclosed.current);
       bracket.style.top = `${top}px`;
       bracket.style.height = `${bottom - top}px`;
-      return { top, bottom };
+      return enclosed.current;
     };
     const update = () => {
       frame = 0;
       draw();
+      transcriptScrolled = false;
+      if (enclosed.current && !held.current && hovered.current !== list)
+        list.scrollTop = shownScrollTop(list, enclosed.current);
     };
     // The update waits until the frame has rendered: measuring before layout
     // forces an extra one of rows just coming into view, about 150 ms on far
@@ -206,26 +248,21 @@ export function useOverviewPosition({
       });
     };
 
-    const span = draw();
+    const opening = draw();
     if (
-      span &&
-      Math.abs(
-        scrollToShow(
-          span,
-          list.scrollTop,
-          list.clientHeight,
-          list.scrollHeight,
-        ) - list.scrollTop,
-      ) >= 1
-    )
-      list.scrollTop =
-        span.top - (list.clientHeight - span.bottom + span.top) / 2;
+      opening &&
+      Math.abs(shownScrollTop(list, opening) - list.scrollTop) >= 1
+    ) {
+      const { top, bottom } = enclosedSpan(opening);
+      list.scrollTop = top - (list.clientHeight - bottom + top) / 2;
+    }
 
     const onScroll = () => {
+      transcriptScrolled = true;
       schedule.current!();
     };
     messages.addEventListener("scroll", onScroll, { passive: true });
-    const resizes = new ResizeObserver(onScroll);
+    const resizes = new ResizeObserver(schedule.current);
     resizes.observe(inner);
     resizes.observe(messages);
     return () => {
@@ -240,4 +277,27 @@ export function useOverviewPosition({
   useLayoutEffect(() => {
     schedule.current?.();
   }, [entries]);
+
+  // Earlier history can widen the bracket, which must not move the list.
+  useLayoutEffect(() => {
+    if (historyBusy) held.current = true;
+  }, [historyBusy]);
+
+  return {
+    onPointerEnter: ({ currentTarget }: Event) => {
+      hovered.current = currentTarget;
+    },
+    onPointerLeave: () => {
+      hovered.current = null;
+    },
+    onScroll: () => {
+      const list = listRef.current!;
+      // Rows just removed say nothing about where the user moved the list.
+      if (!enclosed.current?.every((row) => row.isConnected)) return;
+      const away =
+        Math.abs(shownScrollTop(list, enclosed.current) - list.scrollTop) >= 1;
+      // While history loads, the expansion anchor moves the list.
+      if (away || !latest.current.historyBusy) held.current = away;
+    },
+  };
 }

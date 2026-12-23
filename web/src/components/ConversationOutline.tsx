@@ -47,7 +47,14 @@ export function ConversationOutline({
 
   const bracketRef = useRef<HTMLLIElement>(null);
   const hasEntries = entries.length > 0;
-  useOverviewPosition({ listRef, bracketRef, transcript, entries, mobile });
+  const position = useOverviewPosition({
+    listRef,
+    bracketRef,
+    transcript,
+    entries,
+    historyBusy,
+    mobile,
+  });
 
   // Runs after the positioning above, so it captures the resulting position.
   useLayoutEffect(() => {
@@ -90,7 +97,10 @@ export function ConversationOutline({
         ref={listRef}
         onScroll={(event) => {
           if (historyBusy) captureAnchor(event.currentTarget);
+          position.onScroll();
         }}
+        onPointerEnter={position.onPointerEnter}
+        onPointerLeave={position.onPointerLeave}
       >
         {entries.map((entry) => {
           const user = entry.kind === "user";

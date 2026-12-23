@@ -1,9 +1,19 @@
 /** @vitest-environment jsdom */
 
 import { act } from "preact/test-utils";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import type { ConversationOutlineEntry } from "../conversationOutline";
 import { closeSnapshots, snapshot } from "../headless/snapshot";
+import { OverlayProvider } from "../overlay";
 import { ownedRoots } from "../test-support/preactAct";
 import { ConversationOutline } from "./ConversationOutline";
 
@@ -321,5 +331,106 @@ describe("ConversationOutline", () => {
     transcript.current = null;
     render([]);
     expect(bracket().hidden).toBe(true);
+  });
+
+  describe("following the transcript", () => {
+    // jsdom lays nothing out: the last entry starts far below a 100px list.
+    const layout = {
+      offsetTop: (element: Element) =>
+        [...element.parentElement!.children].indexOf(element) * 200,
+      offsetHeight: () => 25,
+      clientHeight: () => 100,
+      scrollHeight: () => 1000,
+    };
+    beforeAll(() => {
+      for (const [name, get] of Object.entries(layout))
+        Object.defineProperty(HTMLElement.prototype, name, {
+          configurable: true,
+          get() {
+            return get(this as Element);
+          },
+        });
+    });
+    afterAll(() => {
+      for (const name of Object.keys(layout))
+        Reflect.deleteProperty(HTMLElement.prototype, name);
+    });
+
+    const messages = document.createElement("div");
+    messages.innerHTML = `<div class="message-list-inner"><div data-outline-key="reply"></div></div>`;
+    const mount = () => {
+      const root = roots.create();
+      const render = (
+        props: Partial<{
+          entries: ConversationOutlineEntry[];
+          historyBusy: boolean;
+          mobile: boolean;
+        }> = {},
+      ) => {
+        roots.render(
+          <OverlayProvider>
+            <ConversationOutline
+              entries={[...entries]}
+              onSelect={vi.fn()}
+              onClose={vi.fn()}
+              mobile={false}
+              transcript={{ current: messages }}
+              {...props}
+            />
+          </OverlayProvider>,
+          root,
+        );
+      };
+      const list = () => root.querySelector("ol")!;
+      return { render, list };
+    };
+    // An update runs in a task after the next frame.
+    const updated = () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => setTimeout(resolve)),
+      );
+
+    it("scrolls to the bracket after an update", async () => {
+      const { render, list } = mount();
+      render();
+      list().scrollTop = 0;
+      render();
+      await updated();
+      expect(list().scrollTop).toBeGreaterThan(0);
+    });
+
+    it("stays held when history loads across a breakpoint change", async () => {
+      // The shared stand-in requires an autofocus control, which only the
+      // browser does without.
+      const showModal = vi
+        .spyOn(HTMLDialogElement.prototype, "showModal")
+        .mockImplementation(function (this: HTMLDialogElement) {
+          this.open = true;
+        });
+      onTestFinished(() => {
+        showModal.mockRestore();
+      });
+      const { render, list } = mount();
+      render({ historyBusy: true });
+      render({ historyBusy: true, mobile: true });
+      list().scrollTop = 0;
+      render({ mobile: true });
+      await updated();
+      expect(list().scrollTop).toBe(0);
+    });
+
+    it("stays put under the pointer while the transcript is replaced", async () => {
+      const { render, list } = mount();
+      render();
+      await act(() => {
+        list().dispatchEvent(new Event("pointerenter"));
+      });
+      render({ entries: [] });
+      render();
+      list().scrollTop = 0;
+      render();
+      await updated();
+      expect(list().scrollTop).toBe(0);
+    });
   });
 });

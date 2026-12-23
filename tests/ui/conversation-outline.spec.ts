@@ -67,6 +67,21 @@ function bracketedRows(list: Locator) {
   });
 }
 
+// Whether the whole bracket is within the list's visible box.
+function bracketShown(list: Locator) {
+  return list.evaluate((element) => {
+    const view = element.getBoundingClientRect();
+    const bracket = element
+      .querySelector(".overview-position")!
+      .getBoundingClientRect();
+    return (
+      bracket.height > 0 &&
+      bracket.top >= view.top &&
+      bracket.bottom <= view.bottom
+    );
+  });
+}
+
 // Rows span the list between its gutters; the bracket takes no width from them.
 async function expectRowsBetweenGutters(list: Locator, gutter: number) {
   const rows = await list.evaluate((element) => {
@@ -347,6 +362,83 @@ test("opens the overview at the transcript's position", async ({
       .toEqual([`Session start: agentic: ${toolPrompt}`]);
     await close();
   }
+});
+
+test("follows the transcript with the bracket", async ({ page, agentType }) => {
+  const timeout = responseTimeout(agentType);
+  await page.setViewportSize({ width: 1400, height: 720 });
+  await enterSession(page);
+  const send = async (reply: string) => {
+    await sendMessage(page, `Please reply with "${reply}"`);
+    await expect(assistantText(page, reply)).toBeVisible({ timeout });
+    await expect(page.locator(".banner-processing:visible")).toHaveCount(0, {
+      timeout,
+    });
+  };
+  const replies = Array.from(
+    { length: 8 },
+    (_, turn) => `outline-reply-${turn + 1}`,
+  );
+  for (const reply of replies) await send(reply);
+
+  // Short enough for the overview list to overflow.
+  await page.setViewportSize({ width: 1400, height: 260 });
+  await toggle(page).click();
+  const list = overview(page).locator("ol");
+  await expectAtBottom(list);
+  const listTop = () => list.evaluate((element) => element.scrollTop);
+  const showInTranscript = (reply: string) =>
+    assistantText(page, reply).evaluate((element) => {
+      element.scrollIntoView({ block: "end" });
+    });
+  const bracket = async () => ({
+    rows: await bracketedRows(list),
+    shown: await bracketShown(list),
+  });
+  const expectBracketOn = (reply: string, shown: boolean) =>
+    expect
+      .poll(bracket)
+      .toEqual({ rows: expect.arrayContaining([reply]), shown });
+
+  for (const reply of [...replies].reverse()) {
+    await showInTranscript(reply);
+    await expectBracketOn(reply, true);
+  }
+
+  // The list stays still under the pointer.
+  await list.hover();
+  const hovered = await listTop();
+  await showInTranscript("outline-reply-8");
+  await expectBracketOn("outline-reply-8", false);
+  expect(await listTop()).toBe(hovered);
+
+  // Follow again, then move the list away by hand.
+  await page.mouse.move(0, 0);
+  await showInTranscript("outline-reply-7");
+  await expectBracketOn("outline-reply-7", true);
+  // The transcript's very end, where new output comes into view.
+  await page.locator(".message-list:visible").evaluate((element) => {
+    element.scrollTop = 0;
+  });
+  await expectBracketOn("outline-reply-8", true);
+  await list.hover();
+  await list.evaluate(
+    (element) =>
+      new Promise((resolve) => {
+        element.addEventListener("scroll", resolve, { once: true });
+        element.scrollTop = 0;
+      }),
+  );
+  await page.mouse.move(0, 0);
+
+  // New output leaves it there.
+  await send("outline-reply-9");
+  await expectBracketOn("outline-reply-9", false);
+  expect(await listTop()).toBe(0);
+
+  // Scrolling the transcript to other entries resumes following.
+  await showInTranscript("outline-reply-6");
+  await expectBracketOn("outline-reply-6", true);
 });
 
 test("covers the mobile viewport and closes on selection", async ({
