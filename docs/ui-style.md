@@ -4,6 +4,12 @@ Read this before changing anything visible in the web UI.
 
 ## Reuse, don't invent
 
+- Consistency comes first. Before adding or changing an element, find how the
+  app already presents the same kind of thing (a status, an action, an error,
+  a pending state) and present yours the same way, in the same place. Copying
+  a class is not enough if the element sits where nothing like it belongs.
+  For example, status text inside a user message reads as text the user
+  wrote.
 - Build new UI from the existing controls and patterns: `.btn` and
   `.text-input` (`web/src/controls.css`), `.checkbox`, the existing menus,
   banners, badges and close buttons. Find the closest existing element and
@@ -35,6 +41,8 @@ Read this before changing anything visible in the web UI.
   `web/src/theme-light.css`. Do not hard-code colors.
 - Interactive elements show an accent border on hover and are dimmed when
   disabled, as `.btn` does.
+- A disabled action shows why it is disabled, for example with an
+  in-progress label on the button.
 - Every change must look right in both the dark and the light theme.
 - Chips are sized for chat prose. A metadata or control line that embeds chips
   uses the standard size and shows hierarchy through colour or weight, not a
@@ -42,7 +50,10 @@ Read this before changing anything visible in the web UI.
 
 ## Checking visual changes
 
-Take screenshots of the real app in both themes, as described in
-`CONTRIBUTING.md`. Have the reviewer compare the change with the surrounding UI
-and with similar elements elsewhere, and look for any inconsistency, not
-only the property that was asked about.
+List every visible state the change adds or alters, including transient,
+pending and error states. Capture each in the real app in both themes, as
+described in `CONTRIBUTING.md`, holding the mock agent to freeze transient
+states, next to the closest existing equivalent elsewhere in the app. A
+reviewer who is not the author compares them and looks for any
+inconsistency, not only the property that was asked about. Checking
+legibility and glyphs alone is not a UI review.

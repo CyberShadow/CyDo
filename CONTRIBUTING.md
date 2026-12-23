@@ -130,6 +130,13 @@ Check the screenshots for missing glyphs.
 - A backend crash on external input is still a defect. Its fix is a clean,
   isolated rejection, not compatibility handling.
 
+**UI changes:**
+
+- Before presenting a visible change, have it reviewed as described in
+  "Checking visual changes" in `docs/ui-style.md`.
+- The handoff lists every visible state with its screenshots in both themes.
+  The owner reviews them before the work goes to the integrator.
+
 **Formatting:**
 ```bash
 cd web && npm run fmt   # Run prettier on frontend sources
