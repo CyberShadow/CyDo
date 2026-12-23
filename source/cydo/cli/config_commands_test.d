@@ -216,6 +216,8 @@ unittest
 		["server", "--no-such-option"],
 		["server", "--no-resume-tasks=garbage"],
 		["stop", "--force=garbage"],
+		["wait-task"],
+		["wait-task", "1", "2"],
 		["mcp-server", "extra"],
 		["sandbox-init"],
 		["sandbox-init", "--open-file-limit=garbage", "--", "true"],

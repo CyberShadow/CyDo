@@ -213,6 +213,14 @@ to send the second signal and have CyDo force-kill the remaining agents.
 
 When signalling CyDo directly, send SIGTERM to the backend PID only.
 
+## Waiting for a task in a shell
+
+On Linux, `cydo wait-task <tid>` waits until task `<tid>` has ended, then
+prints `completed` or `failed`. It reaches the running server through the
+socket named by `CYDO_SOCKET`, or else `mcp.sock` in the runtime directory
+that `cydo open` uses. It exits with status 0 once the task has ended, also
+when the task failed, and with status 2 for every error.
+
 ## HEIC attachments
 
 On Linux, CyDo discovers `heif-dec` with the libde265 decoder, `jpegtran`,

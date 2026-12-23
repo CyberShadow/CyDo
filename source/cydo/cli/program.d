@@ -147,6 +147,34 @@ private void checkUsage(scope void delegate() check)
 		throw new GetOptException(e.msg);
 }
 
+/// Print the status of task `tid` once it has ended and return 0, also if it
+/// failed. Every error returns 2, because WaitUntil takes 1 to mean "not yet".
+version (linux)
+package(cydo) int waitTaskCommand(string tid, string socket, string xdgRuntimeDir,
+	File output, File errors)
+{
+	import std.path : buildPath;
+	import cydo.mcp.wait_task : waitForTask;
+	import cydo.runtime.launch.sandbox_materialization : runtimeDir;
+
+	try
+	{
+		if (!socket.length)
+			socket = buildPath(runtimeDir(selectRuntimeDirBase(xdgRuntimeDir)), "mcp.sock");
+		auto outcome = waitForTask(tid, socket);
+		if (outcome.ended)
+		{
+			output.writeln(outcome.text);
+			output.flush();
+			return 0;
+		}
+		reportError(errors, outcome.text);
+	}
+	catch (Exception e)
+		reportError(errors, e.msg);
+	return 2;
+}
+
 package(cydo) int showTemplateCommand(string name, File output, File errors, string configDir = null)
 {
 	switch (name)
@@ -534,6 +562,21 @@ static:
 		{
 			stderr.writeln("No CyDo backend is running.");
 			exit(2);
+		}
+	}
+
+	version (linux)
+	{
+		@(`Wait until a task has ended and print its status.`)
+		void waitTask(Parameter!(string, "Task ID.") tid)
+		{
+			import core.stdc.stdlib : exit;
+			import std.stdio : stdout;
+
+			auto status = waitTaskCommand(tid, environment.get("CYDO_SOCKET"),
+				environment.get("XDG_RUNTIME_DIR", ""), stdout, stderr);
+			if (status != 0)
+				exit(status);
 		}
 	}
 
