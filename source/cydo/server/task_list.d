@@ -93,6 +93,7 @@ struct TaskListHost
 	TaskLaunchAvailability delegate(ref const TaskData td, bool logRefusals,
 		scope const(NativeSessionOwners)* owners) launchAvailability;
 	void delegate(string payload) broadcast;
+	void delegate(int tid) taskChanged;
 }
 
 final class TaskList
@@ -148,6 +149,7 @@ final class TaskList
 				return tids;
 			},
 			hub: hub,
+			taskChanged: host.taskChanged,
 		));
 		import cydo.foundation.server_epoch : serverEpoch;
 		version (unittest) seeded.tombstoneCapForTest = tombstoneCapForTest;

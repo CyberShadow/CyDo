@@ -32,6 +32,12 @@ struct McpContentItem
 	string text;
 }
 
+/// Body of `POST /mcp/wait-task`, answered with an `McpContentResult`.
+struct WaitTaskRequest
+{
+	int target;
+}
+
 struct McpContentResult
 {
 	import cydo.foundation.json : JSONOptional;

@@ -33,6 +33,8 @@ struct CatalogPublisherHost
 	long delegate() draftImagesSeq;
 	int[] delegate() visibleTids;
 	ClientHub hub;
+	/// Told of every status change and task removal; may be null.
+	void delegate(int tid) taskChanged;
 }
 
 final class CatalogPublisher : CatalogObserver
@@ -97,6 +99,8 @@ final class CatalogPublisher : CatalogObserver
 	{
 		assert(store !is null, "Seed the catalog before marking tasks");
 		assert(!flushing, "Task changed during catalog construction");
+		if (host.taskChanged)
+			host.taskChanged(tid);
 		if (markDirty(tid) && host.dependents)
 			foreach (dependent; host.dependents(tid))
 				markDirty(dependent);

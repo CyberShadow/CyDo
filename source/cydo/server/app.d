@@ -87,6 +87,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
 import cydo.workflow.sessions.condition_waits : ConditionWaits, ConditionWaitsHost;
+import cydo.workflow.tools.task_waits : TaskWaits;
 import cydo.workflow.sessions.task_runner : nativeUndoDeliveryBlock;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskAdmission, UserGate, importableTaskCommandRefusal, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, MemoryKillNotice, maxMemoryKillResumes, NativeHistorySourceOperation, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost;
@@ -208,6 +209,7 @@ class App : CatalogObserver
 	package(cydo.server) TaskSessionRunner taskSessionRunner;
 	package(cydo.server) ProjectRepoRegistry projectRepos;
 	private ConditionWaits conditionWaits;
+	private TaskWaits taskWaits;
 	package(cydo.server) DerivedTextJobs derivedTextJobs;
 	package(cydo.server) TaskMutationService taskMutationService;
 	package(cydo.server) SystemMessageNormalizer systemMessageNormalizer;
@@ -245,7 +247,9 @@ class App : CatalogObserver
 			applyReload: &applyConfigReload,
 			syncConfigEditor: () => syncConfigEditor(config, notices),
 		));
+		taskWaits = new TaskWaits(tid => tid in tasks);
 		taskList = new TaskList(TaskListHost(
+			taskChanged: tid => taskWaits.taskChanged(tid),
 			configuredWorkspaces: () => config.workspaces,
 			getTask: tid => tid in tasks,
 			forEachTask: &forEachTask,
@@ -274,9 +278,7 @@ class App : CatalogObserver
 			snapshotTasks: &snapshotArchiveTasks,
 			tryTaskDir: (tid, workspace, project) => taskPathResolver.tryResolveTaskDir(tid, workspace, project),
 			updateTaskState: &updateArchiveTaskState,
-			persistArchived: (int tid, bool archived) {
-				persistence.setArchived(tid, archived);
-			},
+			persistArchived: (int tid, bool archived) => persistence.setArchived(tid, archived),
 			runningWorkChanged: &schedulePauseAvailability,
 			sendError: (Client ws, int tid, string message) {
 				clientHub.reply(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
@@ -592,12 +594,9 @@ class App : CatalogObserver
 				dispatchTool: (tool, tid, itemId, args, cancellation) =>
 					workflowTools.dispatchTool(tool, tid, itemId, args, cancellation),
 				withholdToolResult: tid => workflowTools.withholdToolResult(tid),
-				onDeliveryFailed: (string callerTid, McpResult result) {
-					workflowTools.onMcpDeliveryFailed(callerTid, result);
-				},
-				onDelivered: (string callerTid, McpResult result) {
-					workflowTools.onToolCallDelivered(callerTid, result);
-				},
+				onDeliveryFailed: (string callerTid, McpResult result) => workflowTools.onMcpDeliveryFailed(callerTid, result),
+				onDelivered: (string callerTid, McpResult result) => workflowTools.onToolCallDelivered(callerTid, result),
+				waitTask: (int target, cancellation) => taskWaits.wait(target, cancellation),
 			),
 			auth,
 			ContentRoutes(serverEnv.contentHost, &unavailableShownTaskReason, &sandboxFiles.lookupContentFile),

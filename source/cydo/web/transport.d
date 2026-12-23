@@ -32,7 +32,7 @@ import cydo.foundation.platform.local_endpoint : listenLocalEndpoint, localEndpo
 version (unittest) import cydo.foundation.platform.local_endpoint : LocalEndpoint;
 import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.mcp : McpResult, ToolCallCancellation;
-import cydo.mcp.payloads : McpContentItem, McpContentResult;
+import cydo.mcp.payloads : McpContentItem, McpContentResult, WaitTaskRequest;
 import cydo.protocol : CatalogBase, TaskStatus, GitCommitSubjectsRequest;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.protocol : DraftImage, DraftImageUploadResponse, WebSocketAttemptStatus;
@@ -154,6 +154,7 @@ struct McpCallbacks
 	bool delegate(string tid) withholdToolResult;
 	void delegate(string tid, McpResult result) onDeliveryFailed;
 	void delegate(string tid, McpResult result) onDelivered;
+	Promise!McpResult delegate(int target, ToolCallCancellation cancellation) waitTask;
 }
 
 alias RawSourceReady = void delegate(RawSourceLookupResult);
@@ -335,6 +336,8 @@ class TransportAdapter
 			server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
 				if (request.resource == "/mcp/call" && request.method == "POST")
 					handleMcpCall(request, conn);
+				else if (request.resource == "/mcp/wait-task" && request.method == "POST")
+					handleWaitTask(request, conn);
 				else
 				{
 					auto response = new HttpResponseEx();
@@ -1152,12 +1155,8 @@ class TransportAdapter
 		}
 
 		auto tid = call.tid;
-		auto observed = cast(McpConnection) conn.timer.next;
 		auto cancellation = new ToolCallCancellation;
-		observed.onPendingCallDisconnect = () {
-			observed.onPendingCallDisconnect = null;
-			cancellation.cancel();
-		};
+		auto observed = cancelOnDisconnect(conn, cancellation);
 
 		void finishDelivery(McpResult result, bool delivered)
 		{
@@ -1169,17 +1168,6 @@ class TransportAdapter
 				else
 					mcpCallbacks_.onDeliveryFailed(tid, result);
 			});
-		}
-
-		void sendResult(McpResult result)
-		{
-			auto resultJson = toJson(McpContentResult(
-				[McpContentItem("text", result.text)],
-				result.isError,
-				JSONFragment(result.structuredContent.json),
-			));
-			observed.onPendingCallDisconnect = null;
-			conn.sendResponse(response.serveData(resultJson));
 		}
 
 		void discardResult(McpResult result)
@@ -1200,11 +1188,59 @@ class TransportAdapter
 				discardResult(result);
 				return;
 			}
-			sendResult(result);
+			sendMcpResult(conn, response, result);
 			finishDelivery(result, true);
 		}).except((Exception e) {
 			onNextTick(socketManager, () { throw e; });
 		}).ignoreResult();
+	}
+
+	private void handleWaitTask(HttpRequest request, HttpServerConnection conn)
+	{
+		auto response = new HttpResponseEx();
+		response.headers["Content-Type"] = "application/json";
+
+		WaitTaskRequest wait;
+		try
+			wait = jsonParse!WaitTaskRequest(cast(string) request.data[].joinData().toGC());
+		catch (Exception e)
+		{
+			warningf("Rejected malformed task wait request: %s", e.msg);
+			sendMcpResult(conn, response, McpResult("Invalid request", true));
+			return;
+		}
+
+		auto cancellation = new ToolCallCancellation;
+		auto observed = cancelOnDisconnect(conn, cancellation);
+		mcpCallbacks_.waitTask(wait.target, cancellation).then((McpResult result) {
+			// The client may have left between the task ending and this callback.
+			if (!conn.connected)
+				return;
+			observed.onPendingCallDisconnect = null;
+			sendMcpResult(conn, response, result);
+		}).except((Exception e) {
+			onNextTick(socketManager, () { throw e; });
+		}).ignoreResult();
+	}
+
+	private McpConnection cancelOnDisconnect(HttpServerConnection conn, ToolCallCancellation cancellation)
+	{
+		auto observed = cast(McpConnection) conn.timer.next;
+		observed.onPendingCallDisconnect = () {
+			observed.onPendingCallDisconnect = null;
+			cancellation.cancel();
+		};
+		return observed;
+	}
+
+	private void sendMcpResult(HttpServerConnection conn, HttpResponseEx response, McpResult result)
+	{
+		auto resultJson = toJson(McpContentResult(
+			[McpContentItem("text", result.text)],
+			result.isError,
+			JSONFragment(result.structuredContent.json),
+		));
+		conn.sendResponse(response.serveData(resultJson));
 	}
 }
 
@@ -1293,6 +1329,94 @@ version (unittest) private void abortTestConnection(IConnection connection)
 {
 	if (connection.state.disconnectable)
 		connection.disconnect("test checkpoint timed out", DisconnectType.error);
+}
+
+version (unittest) private void assertHeldTaskWait(bool clientLeaves)
+{
+	auto scratch = TestDir("w");
+
+	auto held = new Promise!McpResult;
+	ToolCallCancellation heldCancellation;
+	int heldTarget;
+	HttpServer server;
+	HttpClient client;
+	HttpResponse observedResponse;
+	HangGuard guard;
+	auto adapter = new TransportAdapter(
+		"",
+		WebSocketCallbacks.init,
+		null,
+		null,
+		McpCallbacks(waitTask: (int target, ToolCallCancellation cancellation) {
+			heldTarget = target;
+			heldCancellation = cancellation;
+			cancellation.onCancel({
+				guard.cancel();
+				server.close();
+			});
+			// Answer, or lose the client, once the request is held.
+			onNextTick(socketManager, {
+				if (clientLeaves)
+					client.disconnect("simulated client disconnect");
+				else
+					held.fulfill(McpResult("completed"));
+			});
+			return held;
+		}),
+		new AuthGate(false, null, Nullable!PasswordCredential.init),
+	);
+	auto endpoint = listenLocalEndpoint(scratch.path, "s", (Acceptor acceptor) {
+		auto mcp = new McpHttpServer(acceptor);
+		mcp.handleRequest = &adapter.handleWaitTask;
+		return mcp;
+	});
+	server = endpoint.server;
+	auto connector = localEndpointConnector(endpoint.address);
+	client = new HttpClient(Duration.zero, connector);
+	guard = HangGuard("held task wait", {
+		abortTestConnection(connector.getConnection());
+		server.close();
+	});
+	scope (exit) guard.cancel();
+	client.handleResponse = (HttpResponse response, string reason) {
+		observedResponse = response;
+		if (!clientLeaves)
+		{
+			guard.cancel();
+			server.close();
+		}
+	};
+	auto request = new HttpRequest();
+	request.resource = "/mcp/wait-task";
+	request.method = "POST";
+	request.headers["Host"] = "localhost";
+	request.data = DataVec(Data(`{"target":17}`.asBytes));
+	client.request(request);
+
+	socketManager.loop();
+	guard.assertNotFired();
+
+	assert(heldTarget == 17);
+	if (clientLeaves)
+		assert(heldCancellation.cancelled && observedResponse is null);
+	else
+	{
+		assert(!heldCancellation.cancelled);
+		auto result = (cast(string) observedResponse.getContent().toGC()).jsonParse!McpContentResult;
+		assert(!result.isError && result.content[0].text == "completed");
+	}
+}
+
+@("A held task wait request is answered later")
+unittest
+{
+	assertHeldTaskWait(false);
+}
+
+@("A client disconnect cancels a held task wait request")
+unittest
+{
+	assertHeldTaskWait(true);
 }
 
 version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool settleBeforeDisconnect)
