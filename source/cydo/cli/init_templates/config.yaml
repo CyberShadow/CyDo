@@ -752,6 +752,8 @@ workspaces: {}
 ## prompt_timeout
 ## Purpose: Denies a call if its permission prompt stays unanswered.
 ##   This also applies to CyDo’s UnsandboxedCommand prompt on every driver.
+##   It also cancels an unanswered question or link from an MCP server, on
+##   the Claude driver. The policy above never affects these.
 ## Type: Unsigned number of seconds.
 ## Default: 120, or the earlier layer’s value.
 ## Accepted values: 0 waits indefinitely.

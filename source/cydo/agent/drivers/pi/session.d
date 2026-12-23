@@ -123,6 +123,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, AgentDialogSess
 
 	@property void onDialogRequested(void delegate(AgentDialog) handler) { dialogRequested = handler; }
 	@property void onDialogSettled(void delegate(string) handler) { dialogSettled = handler; }
+	@property void onDialogRejected(void delegate(string, string)) {} // Pi takes every answer
 
 	void delegate() onIdleChanged;
 	private void delegate(string) nativeStarted, nativePersisted, stderrHandler;
@@ -1589,6 +1590,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, AgentDialogSess
 			break;
 		case AgentDialogResult.cancelled:
 			break;
+		case AgentDialogResult.submitted:
+			assert(false, "Pi has no form dialogs");
 		}
 		output.afterHeld(() => settleRelayedDialog(id, outcome.result == AgentDialogResult.cancelled
 			? DialogAction.cancel : DialogAction.answer, response));

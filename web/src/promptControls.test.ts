@@ -6,6 +6,7 @@ import {
   recoverPromptEdits,
   settlePromptDraft,
 } from "./promptControls";
+import type { AgentDialogMessage } from "./generated/protocol";
 import type {
   AskUserDraftUpdatedMessage,
   AskUserQuestionMessage,
@@ -364,3 +365,54 @@ describe.each([
     });
   },
 );
+
+describe("a dialog whose answer is being sent", () => {
+  const frame = (fields: Partial<AgentDialogMessage> = {}) => ({
+    type: "agent_dialog" as const,
+    tid: 1,
+    dialog_id: "a",
+    kind: "form" as const,
+    title: "",
+    ...fields,
+  });
+  const sendingAfter = (
+    before: Partial<AgentDialogMessage>,
+    after: Partial<AgentDialogMessage>,
+  ) => {
+    const task = applyPromptControl(makeTaskState(1), frame(before));
+    return applyPromptControl(
+      {
+        ...task,
+        pendingAgentDialog: {
+          ...task.pendingAgentDialog!,
+          sending: "submitted",
+        },
+      },
+      frame(after),
+    ).pendingAgentDialog?.sending;
+  };
+
+  it.each([
+    ["stops", { deadline_ms: 5 }, {}],
+    [
+      "stops after an earlier refusal",
+      { deadline_ms: 5, error: "x" },
+      { error: "x" },
+    ],
+  ])("stays sending when the countdown %s", (_name, before, after) => {
+    expect(sendingAfter(before, after)).toBe("submitted");
+  });
+
+  it.each([
+    ["a refusal", {}, { error: "x" }],
+    ["the same refusal again", { error: "x" }, { error: "x" }],
+    [
+      "a refusal during the countdown",
+      { deadline_ms: 5 },
+      { deadline_ms: 5, error: "x" },
+    ],
+    ["the next dialog", { deadline_ms: 5 }, { dialog_id: "b" }],
+  ])("is no longer sending after %s", (_name, before, after) => {
+    expect(sendingAfter(before, after)).toBeUndefined();
+  });
+});

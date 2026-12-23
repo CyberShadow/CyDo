@@ -551,6 +551,8 @@ private:
     static assert(isOwnedJson!(typeof(ask_[size_t.init])));
     UserConsumption[size_t] userConsumption_;
     ulong[size_t] deltaLength_;
+    /// dialog_id → sequence of the event that opened the dialog.
+    size_t[string] dialogSources_;
     ulong[][size_t] issued_;
 
     DataVec  pendingEvents_;
@@ -667,11 +669,14 @@ private:
             auto envelope = cast(const(char)[]) bytes;
             if (envelope.length && envelope[0] == '{')
             {
-                @JSONPartial static struct Delta { @JSONOptional string type; @JSONOptional JSONFragment content; }
+                @JSONPartial static struct Delta { @JSONOptional string type; @JSONOptional JSONFragment content; @JSONOptional string dialog_id; }
                 @JSONPartial static struct Envelope { Nullable!Delta event; }
                 auto event = jsonParse!Envelope(envelope).event;
                 if (!event.isNull && event.get.type == "item/delta")
                     deltaLength_[seq] = jsonParse!string(event.get.content.json).length;
+                // The closing event carries the same ID and comes later.
+                else if (!event.isNull && event.get.type == "agent/dialog_source")
+                    dialogSources_.require(event.get.dialog_id, seq);
             }
         });
         base_ ~= base.primary;
@@ -945,6 +950,13 @@ public:
         return Nullable!ulong.init;
     }
 
+    Nullable!int dialogSourceSeq(string id) const
+    {
+        if (auto seq = id in dialogSources_)
+            return Nullable!int(cast(int) *seq);
+        return Nullable!int.init;
+    }
+
     void issueCursor(size_t seq, ulong cursor)
     {
         import std.array : insertInPlace;
@@ -1158,6 +1170,7 @@ public:
         ask_ = null;
         userConsumption_ = null;
         deltaLength_ = null;
+        dialogSources_ = null;
         issued_ = null;
         pendingEvents_ = DataVec();
         pendingRaw_ = null;
@@ -4671,6 +4684,34 @@ unittest
     assert(cast(string) store[2].unsafeContents == "second live");
     assert(store.rawAt(0) == "persisted raw" && store.sourceLineAt(0) == 7);
     assert(store.rawAt(1) == "first raw" && store.rawAt(2) == "second raw");
+}
+
+@("A dialog's source event is found at its sequence in the current history")
+unittest
+{
+    auto event(bool open)
+    {
+        return Data(cast(void[]) (`{"event":{"type":"agent/dialog_source","dialog_id":"d","open":`
+            ~ (open ? "true" : "false") ~ `}}`).dup);
+    }
+
+    HistoryStore store;
+    store.reset(Watermark.atBytes(42));
+    store.appendLive(event(true), "request");
+    assert(store.dialogSourceSeq("d").isNull);
+    store.load((_) {
+        LoadedHistory loaded;
+        loaded.history ~= Data("persisted");
+        loaded.rawSource ~= "persisted raw";
+        loaded.sourceLine ~= 1;
+        return loaded;
+    });
+    assert(store.dialogSourceSeq("d").get == 1);
+    store.appendLive(event(false), "reply");
+    assert(store.dialogSourceSeq("d").get == 1);
+    assert(store.dialogSourceSeq("other").isNull);
+    store.reset(Watermark.none());
+    assert(store.dialogSourceSeq("d").isNull);
 }
 
 @("Resetting resource history clears context before notifying listeners")

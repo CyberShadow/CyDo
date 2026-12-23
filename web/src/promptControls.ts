@@ -165,8 +165,19 @@ export function applyPromptControl(
     }
   >,
 ): TaskState {
-  if (message.type === "agent_dialog")
-    return { ...task, pendingAgentDialog: message.dialog_id ? message : null };
+  if (message.type === "agent_dialog") {
+    const shown = task.pendingAgentDialog;
+    // A countdown starting or stopping re-sends the dialog, which leaves a
+    // sent answer pending.
+    const counting =
+      shown?.dialog_id === message.dialog_id &&
+      shown.deadline_ms !== message.deadline_ms;
+    const next =
+      counting && shown.sending
+        ? { ...message, sending: shown.sending }
+        : message;
+    return { ...task, pendingAgentDialog: message.dialog_id ? next : null };
+  }
 
   const { tool_use_id } = message;
   if (message.type === "permission_prompt_timeout_cancelled") {

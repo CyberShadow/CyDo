@@ -2646,6 +2646,10 @@ function reduceEvent(
     case "session/summary":
       return reduceSummary(b, s, msg, seq);
 
+    case "agent/dialog_source":
+      // The dialog names its source event by sequence.
+      return s;
+
     case "session/context_usage": {
       const current = s.contextUsage;
       const usedTokens = msg.used_tokens;

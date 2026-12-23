@@ -208,6 +208,7 @@ export const agnosticEventTypes = {
   "turn/result": true,
   "session/summary": true,
   "session/context_usage": true,
+  "agent/dialog_source": true,
   "session/cost": true,
   "session/rate_limit": true,
   "item/started": true,

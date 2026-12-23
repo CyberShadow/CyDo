@@ -32,6 +32,7 @@ import cydo.agent.drivers.claude_branches : ClaudeRewindMarker;
 import cydo.agent.contract : ActionState, ActionSupport, ResourceDiscovery, ResourceRunState, TaskResource;
 import cydo.agent.contract : HistoryAccess, ShutdownToolResultRepair;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair, PersistedHistoryBoundary, PersistedHistoryBoundaryKind, FileRewind, RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
+import cydo.agent.elicitation : checkedElicitationUrl, ElicitationUnsupported, mcpElicitResult, parseMcpForm;
 import cydo.protocol;
 import cydo.domain.usage.claude_usage : ClaudePushWindows, parseClaudeUsageReport, toPlanUsageReport;
 import cydo.domain.usage.token_usage : TokenCounts, TokenUsageObservation, TokenUsageProducer, TokenUsageSink, tokenCountForDisplay;
@@ -39,7 +40,7 @@ import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsag
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, SpawnInvocation, TaskSpawnOptions;
-import cydo.agent.session : ImageInputCapability, ResourceSessionCallbacks, AgentSession, McpStatusSession, McpStatusReply, EndingCause, SessionEnding, StartupEndingHold, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
+import cydo.agent.session : AgentDialog, AgentDialogOutcome, AgentDialogSession, ImageInputCapability, ResourceSessionCallbacks, AgentSession, McpStatusSession, McpStatusReply, EndingCause, SessionEnding, StartupEndingHold, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
 	PermissionPromptSession, SubmissionHistoryCancelled, ToolPermissionRequest, betweenTurnsRejection, InputState, LiveSwitchStateObserver, LiveSwitchSession, NativeModelRefusal, OpenedModelReport;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -2715,7 +2716,7 @@ enum SendNowOutcome : string
 }
 
 /// Claude Code session using stream-json protocol.
-class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSession, LiveSwitchSession
+class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSession, AgentDialogSession, LiveSwitchSession
 {
 	mixin OpenedModelReport;
 
@@ -2745,6 +2746,29 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	/// request_id → tool_use_id. The CLI echoes each answer it takes (we
 	/// run it with --replay-user-messages).
 	private string[string] answeredPermissionRequests_;
+	private struct PendingElicitation
+	{
+		string server;
+		/// Set for URL requests that name one.
+		string elicitationId;
+	}
+	/// MCP elicitations shown as dialogs that the CLI awaits an answer to, by
+	/// request_id.
+	private PendingElicitation[string] pendingElicitations_;
+	private enum AnsweredElicitation
+	{
+		neverShown,
+		/// Its dialog is open until the CLI takes the answer.
+		shown,
+		/// Its dialog was settled when End answered it.
+		settled,
+	}
+	/// Elicitations we have answered and the CLI has yet to echo, by request_id.
+	private AnsweredElicitation[string] answeredElicitations_;
+	/// Set once End asks to cancel dialogs: later requests are cancelled too.
+	private bool elicitationsEnding_;
+	private void delegate(AgentDialog) dialogRequested_;
+	private void delegate(string id) dialogSettled_;
 	/// User messages (by the UUID we sent them with) the CLI has started
 	/// processing and not yet finished, per its `command_lifecycle` reports.
 	/// A message replayed while another is in progress was absorbed into
@@ -3095,6 +3119,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		process.onExit = (int status) {
 			assert(ending_.begun);
 			withdrawPendingPermissionRequests();
+			withdrawElicitations();
 			rejectHeldMessages(new Exception("Claude exited before the message was sent"));
 			updateTurnState(() {
 				startedCommands_ = null;
@@ -3443,6 +3468,8 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			process.terminate();
 		else if (!inputClosed && (!ending_.begun || ending_.cause == EndingCause.startupFailed))
 		{
+			// The CLI sends no cancel frame for these once its stdin closes.
+			cancelElicitations();
 			if (mode == EndMode.cancelTurn && turnProcessing_)
 				interrupt();
 			foreach (work; liveBackgroundTasks_)
@@ -3660,9 +3687,9 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		return liveBackgroundTasks_;
 	}
 
-	/// A `control_request` the CLI sent to us. CyDo registers for nothing but
-	/// permission prompts and the permission policy hook, so any other
-	/// subtype is refused.
+	/// A `control_request` the CLI sent to us. CyDo handles permission prompts,
+	/// the permission policy hook and MCP elicitations; any other subtype is
+	/// refused.
 	private void handleCliControlRequest(string rawLine)
 	{
 		if (inputClosed)
@@ -3691,8 +3718,17 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 				sendControlResponse(ClaudeControlResponse.success(envelope.request_id,
 					JSONFragment(makePermissionDenyJson(reason))));
 			}
+			else if (envelope.request.subtype == "elicitation")
+				answerElicitation(envelope.request_id,
+					AgentDialogOutcome(AgentDialogResult.cancelled), AnsweredElicitation.neverShown);
 			else
 				sendControlResponse(ClaudeControlResponse.error(envelope.request_id, reason));
+			return;
+		}
+
+		if (envelope.request.subtype == "elicitation")
+		{
+			handleElicitation(envelope.request_id, rawLine);
 			return;
 		}
 
@@ -3749,6 +3785,167 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			pendingPermissionRequests_.remove(requestId);
 			answerPermissionRequest(requestId, answeredToolUseId, decision);
 		}).ignoreResult();
+	}
+
+	@property void onDialogRequested(void delegate(AgentDialog) handler) { dialogRequested_ = handler; }
+	@property void onDialogSettled(void delegate(string id) handler) { dialogSettled_ = handler; }
+	@property void onDialogRejected(void delegate(string id, string message) handler) {} // Claude takes every answer
+
+	void respondDialog(string id, AgentDialogOutcome outcome)
+	{
+		// Another client's answer can already be on its way.
+		if (id !in pendingElicitations_)
+			return;
+		// The answer cannot reach the CLI any more: its exit settles the dialog.
+		if (inputClosed)
+			return;
+		pendingElicitations_.remove(id);
+		answerElicitation(id, outcome, AnsweredElicitation.shown);
+	}
+
+	void expireDialog(string id)
+	{
+		respondDialog(id, AgentDialogOutcome(AgentDialogResult.cancelled));
+	}
+
+	void cancelDialogsForEnd()
+	{
+		elicitationsEnding_ = true;
+		cancelElicitations();
+	}
+
+	private void handleElicitation(string requestId, string rawLine)
+	{
+		@JSONPartial static struct Request
+		{
+			string mcp_server_name;
+			string message;
+			string mode;
+			@JSONOptional JSONFragment requested_schema;
+			@JSONOptional string[] property_order;
+			@JSONOptional string url;
+			@JSONOptional string elicitation_id;
+		}
+		@JSONPartial static struct Envelope { Request request; }
+		assert(requestId !in pendingElicitations_, "Claude repeated a pending elicitation request_id");
+		if (elicitationsEnding_ || dialogRequested_ is null)
+		{
+			answerElicitation(requestId, AgentDialogOutcome(AgentDialogResult.cancelled),
+				AnsweredElicitation.neverShown);
+			return;
+		}
+		auto request = jsonParse!Envelope(rawLine).request;
+		AgentDialog dialog;
+		dialog.id = requestId;
+		dialog.message = request.message;
+		dialog.server = request.mcp_server_name;
+		dialog.canDecline = true;
+		auto pending = PendingElicitation(request.mcp_server_name);
+		try
+		{
+			switch (request.mode)
+			{
+				case "form":
+					dialog.kind = AgentDialogKind.form;
+					dialog.fields = parseMcpForm(request.requested_schema, request.property_order);
+					break;
+				case "url":
+					dialog.kind = AgentDialogKind.url;
+					dialog.url = checkedElicitationUrl(request.url);
+					pending.elicitationId = request.elicitation_id;
+					break;
+				default:
+					throw new ElicitationUnsupported("Unknown elicitation mode: " ~ request.mode);
+			}
+		}
+		catch (ElicitationUnsupported e)
+		{
+			reportUnsupportedElicitation(request.mcp_server_name, e.msg, rawLine);
+			answerElicitation(requestId, AgentDialogOutcome(AgentDialogResult.cancelled),
+				AnsweredElicitation.neverShown);
+			return;
+		}
+		pendingElicitations_[requestId] = pending;
+		emitDialogSource(requestId, true, rawLine);
+		dialogRequested_(dialog);
+	}
+
+	private void reportUnsupportedElicitation(string server, string reason, string rawLine)
+	{
+		AgentNoticeEvent notice;
+		notice.severity = TaskDiagnosticSeverity.warning;
+		notice.subject = "Unsupported MCP request";
+		notice.body = "CyDo cancelled a request from the MCP server " ~ markdownLiteral(server)
+			~ ": " ~ markdownLiteral(reason);
+		auto event = TranslatedEvent(toJson(notice), rawLine);
+		event.retainAcrossReload = true;
+		emitEvent(event);
+	}
+
+	/// The source of a pending dialog, or of the CLI's word that it is over.
+	private void emitDialogSource(string requestId, bool open, string rawLine)
+	{
+		auto event = TranslatedEvent(toJson(AgentDialogSourceEvent(dialog_id: requestId, open: open)),
+			rawLine);
+		emitEvent(event);
+	}
+
+	/// Send our answer to an elicitation, and await the CLI's echo of it.
+	private void answerElicitation(string requestId, AgentDialogOutcome outcome,
+		AnsweredElicitation state)
+	{
+		if (sendControlResponse(ClaudeControlResponse.success(requestId,
+			JSONFragment(mcpElicitResult(outcome)))))
+			answeredElicitations_[requestId] = state;
+	}
+
+	/// Answer every open dialog with cancel and close it.
+	private void cancelElicitations()
+	{
+		auto pending = pendingElicitations_;
+		pendingElicitations_ = null;
+		foreach (requestId; pending.byKey)
+		{
+			answerElicitation(requestId, AgentDialogOutcome(AgentDialogResult.cancelled),
+				AnsweredElicitation.settled);
+			dialogSettled_(requestId);
+		}
+	}
+
+	/// Close every dialog the CLI can no longer take an answer to.
+	private void withdrawElicitations()
+	{
+		auto pending = pendingElicitations_;
+		auto answered = answeredElicitations_;
+		pendingElicitations_ = null;
+		answeredElicitations_ = null;
+		foreach (requestId; pending.byKey)
+			dialogSettled_(requestId);
+		foreach (requestId, state; answered)
+			if (state == AnsweredElicitation.shown)
+				dialogSettled_(requestId);
+	}
+
+	/// The CLI is done with a dialog CyDo showed.
+	private void closeElicitation(string requestId, AnsweredElicitation state, string rawLine)
+	{
+		emitDialogSource(requestId, false, rawLine);
+		if (state == AnsweredElicitation.shown)
+			dialogSettled_(requestId);
+	}
+
+	/// The MCP server says the user completed a link: continue for them.
+	private void acceptCompletedElicitation(string rawLine)
+	{
+		@JSONPartial static struct Complete { string mcp_server_name; string elicitation_id; }
+		auto complete = jsonParse!Complete(rawLine);
+		foreach (requestId, pending; pendingElicitations_)
+			if (pending.server == complete.mcp_server_name && pending.elicitationId.length
+				&& pending.elicitationId == complete.elicitation_id)
+			{
+				respondDialog(requestId, AgentDialogOutcome(AgentDialogResult.confirmed));
+				return;
+			}
 	}
 
 	/// Send our answer to a permission request about `toolUseId`, and await
@@ -3844,6 +4041,17 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	{
 		@JSONPartial static struct Cancel { string request_id; }
 		auto requestId = jsonParse!Cancel(rawLine).request_id;
+		auto state = requestId in pendingElicitations_
+			? AnsweredElicitation.shown : AnsweredElicitation.neverShown;
+		if (auto answered = requestId in answeredElicitations_)
+			state = *answered;
+		pendingElicitations_.remove(requestId);
+		answeredElicitations_.remove(requestId);
+		if (state != AnsweredElicitation.neverShown)
+		{
+			closeElicitation(requestId, state, rawLine);
+			return;
+		}
 		if (auto answered = requestId in answeredPermissionRequests_)
 		{
 			// The cancellation crossed our answer, which the CLI will not
@@ -4436,6 +4644,15 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			}
 		}
 		auto answer = jsonParse!Envelope(rawLine).response;
+		if (auto answered = answer.request_id in answeredElicitations_)
+		{
+			enforce(answer.subtype == "success", "Claude echoed a failed answer to its elicitation");
+			const state = *answered;
+			answeredElicitations_.remove(answer.request_id);
+			if (state != AnsweredElicitation.neverShown)
+				closeElicitation(answer.request_id, state, rawLine);
+			return true;
+		}
 		if (auto toolUseId = answer.request_id in answeredPermissionRequests_)
 		{
 			enforce(answer.subtype == "success",
@@ -4761,6 +4978,12 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		{
 			foreach (translated; translateSystemStatus(rawLine))
 				emitEvent(TranslatedEvent(translated, rawLine));
+			return;
+		}
+
+		if (probe.type == "system" && probe.subtype == "elicitation_complete")
+		{
+			acceptCompletedElicitation(rawLine);
 			return;
 		}
 
@@ -6568,6 +6791,202 @@ unittest
 	assert(withdrawn == ["toolu_1"]);
 	session.translateLiveLine(`{"type":"control_cancel_request","request_id":"req-1"}`);
 	assert(withdrawn == ["toolu_1"]);
+}
+
+version (unittest) private string elicitationFrame(string requestId, string request)
+{
+	return `{"type":"control_request","request_id":"` ~ requestId
+		~ `","request":{"subtype":"elicitation","mcp_server_name":"fx","message":"m",` ~ request ~ `}}`;
+}
+
+version (unittest) private enum emptyFormRequest =
+	`"mode":"form","requested_schema":{"type":"object","properties":{}},"property_order":[]`;
+
+version (unittest) private string elicitationAnswer(string requestId, string action)
+{
+	return toJson(ClaudeControlResponse.success(requestId,
+		JSONFragment(`{"action":"` ~ action ~ `"}`)));
+}
+
+@("Claude End cancels open elicitations before closing stdin, and later ones too")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto session = new ClaudeCodeSession("claude", null, ["sh", "-c",
+		"IFS= read -r initialize; exec cat >&2"]);
+	string[] shown, settled, stdinLines;
+	session.onDialogRequested = (AgentDialog dialog) { shown ~= dialog.id; };
+	session.onDialogSettled = (string id) { settled ~= id; };
+	session.onStderr = (string line) { stdinLines ~= line; };
+
+	session.translateLiveLine(elicitationFrame("open", emptyFormRequest));
+	session.cancelDialogsForEnd();
+	assert(shown == ["open"] && settled == ["open"]);
+	session.translateLiveLine(elicitationFrame("late", emptyFormRequest));
+	session.respondDialog("open", AgentDialogOutcome(AgentDialogResult.declined));
+	session.end(EndMode.finishTurn);
+	assert(session.inputClosed);
+	socketManager.loop();
+
+	assert(shown == ["open"] && settled == ["open"]);
+	assert(stdinLines == [elicitationAnswer("open", "cancel"), elicitationAnswer("late", "cancel")]);
+}
+
+@("Claude answers an elicitation before End closes its stdin")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto session = new ClaudeCodeSession("claude", null, ["sh", "-c",
+		"IFS= read -r initialize; exec cat >&2"]);
+	string[] settled, stdinLines;
+	session.onDialogRequested = (AgentDialog dialog) {};
+	session.onDialogSettled = (string id) { settled ~= id; };
+	session.onStderr = (string line) { stdinLines ~= line; };
+
+	session.translateLiveLine(elicitationFrame("open", emptyFormRequest));
+	session.end(EndMode.finishTurn);
+	assert(settled == ["open"]);
+	socketManager.loop();
+	assert(stdinLines == [elicitationAnswer("open", "cancel")]);
+}
+
+@("Claude exit withdraws open and unacknowledged elicitations")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto session = new ClaudeCodeSession("claude", null, ["sh", "-c",
+		"IFS= read -r initialize; exec cat >&2"]);
+	string[] settled;
+	session.onDialogRequested = (AgentDialog dialog) {};
+	session.onDialogSettled = (string id) { settled ~= id; };
+
+	session.translateLiveLine(elicitationFrame("open", emptyFormRequest));
+	session.translateLiveLine(elicitationFrame("answered", emptyFormRequest));
+	session.respondDialog("answered", AgentDialogOutcome(AgentDialogResult.declined));
+	assert(settled.length == 0);
+	session.kill();
+	socketManager.loop();
+
+	import std.algorithm : sort;
+	assert(settled.sort.release == ["answered", "open"]);
+}
+
+@("Claude settles once, at exit, a dialog it can no longer answer")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.algorithm : sort;
+
+	auto session = new ClaudeCodeSession("claude", null, ["sh", "-c",
+		"IFS= read -r initialize; exec cat >&2"]);
+	string[] settled, stdinLines;
+	session.onDialogRequested = (AgentDialog dialog) {};
+	session.onDialogSettled = (string id) { settled ~= id; };
+	session.onStderr = (string line) { stdinLines ~= line; };
+
+	session.translateLiveLine(elicitationFrame("answered", emptyFormRequest));
+	session.translateLiveLine(elicitationFrame("expired", emptyFormRequest));
+	// As when the process is reaped with its output still draining.
+	session.process.closeInput();
+	session.respondDialog("answered", AgentDialogOutcome(AgentDialogResult.declined));
+	session.expireDialog("expired");
+	assert(settled.length == 0);
+	socketManager.loop();
+
+	assert(settled.sort.release == ["answered", "expired"]);
+	assert(stdinLines.length == 0);
+}
+
+@("Claude does not settle again on the echo of an answer End sent")
+unittest
+{
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) killAndAwaitExit(session);
+	string[] settled;
+	session.onDialogRequested = (AgentDialog dialog) {};
+	session.onDialogSettled = (string id) { settled ~= id; };
+
+	session.translateLiveLine(elicitationFrame("open", emptyFormRequest));
+	session.cancelDialogsForEnd();
+	session.translateLiveLine(elicitationAnswer("open", "cancel"));
+	assert(settled == ["open"]);
+}
+
+@("Claude settles an elicitation on the CLI's echo or cancel frame")
+unittest
+{
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) killAndAwaitExit(session);
+	string[] settled;
+	session.onDialogRequested = (AgentDialog dialog) {};
+	session.onDialogSettled = (string id) { settled ~= id; };
+
+	session.translateLiveLine(elicitationFrame("echoed", emptyFormRequest));
+	session.respondDialog("echoed", AgentDialogOutcome(AgentDialogResult.declined));
+	assert(settled.length == 0);
+	session.translateLiveLine(elicitationAnswer("echoed", "decline"));
+	assert(settled == ["echoed"]);
+
+	// The withdrawal crossed our answer, which the CLI then does not echo.
+	session.translateLiveLine(elicitationFrame("crossed", emptyFormRequest));
+	session.respondDialog("crossed", AgentDialogOutcome(AgentDialogResult.declined));
+	session.translateLiveLine(`{"type":"control_cancel_request","request_id":"crossed"}`);
+	assert(settled == ["echoed", "crossed"]);
+}
+
+@("Claude continues only the URL elicitation a completion notice names")
+unittest
+{
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) killAndAwaitExit(session);
+	session.onDialogRequested = (AgentDialog dialog) {};
+	session.onDialogSettled = (string id) {};
+	enum url = `"mode":"url","url":"https://example.com"`;
+	void completed(string server, string id)
+	{
+		session.translateLiveLine(`{"type":"system","subtype":"elicitation_complete",`
+			~ `"mcp_server_name":"` ~ server ~ `","elicitation_id":"` ~ id ~ `"}`);
+	}
+
+	// A notice can arrive before its request, and a request can have no ID.
+	completed("fx", "one");
+	session.translateLiveLine(elicitationFrame("one", url ~ `,"elicitation_id":"one"`));
+	session.translateLiveLine(elicitationFrame("anonymous", url));
+	completed("other", "one");
+	completed("fx", "two");
+	completed("fx", "");
+	assert(session.pendingElicitations_.length == 2);
+	completed("fx", "one");
+	assert(session.pendingElicitations_.keys == ["anonymous"]);
+}
+
+@("Claude cancels an elicitation it cannot show and warns with the request")
+unittest
+{
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) killAndAwaitExit(session);
+	int shown;
+	TranslatedEvent[] events;
+	session.onDialogRequested = (AgentDialog dialog) { ++shown; };
+	session.onOutput = (TranslatedEvent event) { events ~= event; };
+
+	auto frames = [
+		elicitationFrame("bad-url", `"mode":"url","url":"javascript:alert(1)"`),
+		elicitationFrame("bad-mode", `"mode":"voice"`),
+		elicitationFrame("bad-schema", `"mode":"form","requested_schema":{"type":"array"},`
+			~ `"property_order":[]`),
+	];
+	foreach (i, frame; frames)
+	{
+		session.translateLiveLine(frame);
+		assert(events.length == i + 1 && events[i].raw == frame);
+		assert(translatedEventHead(events[i].translated).type == "agent/notice");
+	}
+	assert(shown == 0 && session.pendingElicitations_.length == 0);
+	assert(session.answeredElicitations_.length == frames.length);
 }
 
 // Each permission request reports its stages: asked (can_use_tool only),
@@ -10382,7 +10801,6 @@ package(cydo) enum claudeDroppedSystemSubtypes = [
 	"commands_changed",
 	"control_request_progress",
 	"dev_intent",
-	"elicitation_complete",
 	"feedback_draft_queued",
 	"file_attachments_missing",
 	"file_snapshot",
@@ -11022,11 +11440,13 @@ printf '%s\n' "$4"
 if test "$3" = after-eof; then cat > "$1"; fi
 printf '%s\n' \
   '{"type":"control_request","request_id":"late-permission","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"late-tool","input":{}}}' \
-  '{"type":"control_request","request_id":"late-hook","request":{"subtype":"hook_callback","callback_id":"cydo-permission-policy"}}'
+  '{"type":"control_request","request_id":"late-hook","request":{"subtype":"hook_callback","callback_id":"cydo-permission-policy"}}' \
+  '{"type":"control_request","request_id":"late-question","request":{"subtype":"elicitation","mcp_server_name":"fx","message":"m","mode":"form"}}'
 if test "$3" = writable; then
 	IFS= read -r denial || exit 3
 	IFS= read -r hook || exit 4
-	printf '%s\n' "$denial" "$hook" > "$1"
+	IFS= read -r question || exit 5
+	printf '%s\n' "$denial" "$hook" "$question" > "$1"
 fi
 echo requests-handled
 if test "$3" = writable; then cat >> "$1"; fi
@@ -11064,6 +11484,9 @@ SH", "startup-failure", transcript, termMarker, afterEOF ? "after-eof" : "writab
 			if (jsonParse!EventType(event.translated).type == "item/permission")
 				assert(false, "the late permission request created an interactive item");
 		};
+		session.onDialogRequested = (AgentDialog dialog) {
+			assert(false, "the late elicitation created a dialog");
+		};
 		session.onExit = (int status) {
 				guard.cancel();
 			exits ~= status;
@@ -11089,7 +11512,7 @@ SH", "startup-failure", transcript, termMarker, afterEOF ? "after-eof" : "writab
 		auto sent = readText(transcript).splitLines();
 		assert(prompts == 0 && withdrawn.length == 0);
 		assert(handledRequests);
-		assert(sent.length == (afterEOF ? 1 : 3));
+		assert(sent.length == (afterEOF ? 1 : 4));
 		if (!afterEOF)
 		{
 			auto denial = jsonParse!ClaudeControlResponse(sent[0]);
@@ -11100,6 +11523,7 @@ SH", "startup-failure", transcript, termMarker, afterEOF ? "after-eof" : "writab
 			auto hook = jsonParse!ClaudeControlResponse(sent[1]);
 			assert(hook.response.request_id == "late-hook" && hook.response.subtype == "error");
 			assert(hook.response.error == "Claude session is ending");
+			assert(sent[2] == elicitationAnswer("late-question", "cancel"));
 		}
 		auto request = jsonParse!ClaudeControlRequest(sent[$ - 1]);
 		assert(request.type == "control_request" && request.request_id.length > 0);

@@ -12,7 +12,7 @@ import ae.utils.promise : Promise;
 
 import cydo.agent.process : ExecFailure;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallRuling;
-import cydo.protocol : AgentDialogKind, AgentDialogResult, ContentBlock, McpServerStatus, TranslatedEvent;
+import cydo.protocol : AgentDialogKind, AgentDialogResult, AgentFormField, ContentBlock, McpServerStatus, TranslatedEvent;
 
 import cydo.runtime.config : ModelSpec;
 
@@ -290,6 +290,11 @@ struct AgentDialog
 	string[] options;
 	string placeholder;
 	long deadlineMs;
+	string server;
+	AgentFormField[] fields;
+	string url;
+	bool canDecline;
+	string error;
 }
 
 long agentDialogNowMs()
@@ -301,12 +306,16 @@ struct AgentDialogOutcome
 {
 	AgentDialogResult result;
 	string value;
+	/// The answers of a submitted form.
+	OwnedJSONFragment content;
 }
 
 interface AgentDialogSession
 {
 	@property void onDialogRequested(void delegate(AgentDialog) handler);
 	@property void onDialogSettled(void delegate(string id) handler);
+	/// The agent refused the answer to a form, which stays open.
+	@property void onDialogRejected(void delegate(string id, string message) handler);
 	void respondDialog(string id, AgentDialogOutcome outcome);
 	void expireDialog(string id);
 	void cancelDialogsForEnd();

@@ -4,6 +4,7 @@ import type { TaskStatus } from "./protocol";
 import type { CydoMeta } from "./protocol";
 import type {
   AgentDialogMessage,
+  AgentDialogResult,
   AskData,
   HistoryOutlineEntry,
   McpServerStatus,
@@ -432,6 +433,11 @@ export type ComposerSendBlock =
   | "unarchiving"
   | "archived";
 
+/** The head of a task's dialog queue, with the answer sent from here. */
+export type PendingAgentDialog = AgentDialogMessage & {
+  sending?: AgentDialogResult;
+};
+
 export interface TaskState {
   actionRefusals?: TaskActionRefusals;
   usageAgent?: string;
@@ -586,8 +592,8 @@ export interface TaskState {
   };
   serverDraftImages: DraftImageList;
   overrides?: TaskOverrides;
+  pendingAgentDialog?: PendingAgentDialog | null;
   /** Pending AskUserQuestion from the agent, waiting for user response. */
-  pendingAgentDialog?: AgentDialogMessage | null;
   pendingAskUser?: {
     toolUseId: string;
     questions: AskQuestion[];

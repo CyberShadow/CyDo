@@ -7,6 +7,7 @@ import {
   RECONNECT_PROBE_INITIAL_MS,
 } from "./reconnectPolicy";
 import type {
+  AgentDialogCancelTimeoutRequest,
   AgentDialogResponseRequest,
   LocateQuestionEventRequest,
   QuestionEventRef,
@@ -375,7 +376,12 @@ export class Connection {
     this.onControlMessage?.(message);
   }
 
-  private send(data: WsRequest | AgentDialogResponseRequest): boolean {
+  private send(
+    data:
+      | WsRequest
+      | AgentDialogResponseRequest
+      | AgentDialogCancelTimeoutRequest,
+  ): boolean {
     if (this.status === "connected" && this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(data));
       return true;
@@ -681,6 +687,14 @@ export class Connection {
 
   sendAgentDialogResponse(response: AgentDialogResponseRequest) {
     return this.send(response);
+  }
+
+  sendAgentDialogCancelTimeout(tid: number, dialogId: string) {
+    this.send({
+      type: "agent_dialog_cancel_timeout",
+      tid,
+      dialog_id: dialogId,
+    });
   }
 
   sendAskUserResponse(

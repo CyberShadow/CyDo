@@ -31,7 +31,7 @@ import ae.utils.vec : Vec;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
 
-import cydo.agent.session : AgentDialog, AgentDialogSession, SubmissionOutcome, isSubmissionDeliveryFailure;
+import cydo.agent.session : AgentDialog, AgentDialogOutcome, AgentDialogSession, SubmissionOutcome, isSubmissionDeliveryFailure;
 import cydo.domain.tasks.model : submitThroughWake;
 import cydo.agent.terminal : TerminalProcess;
 import cydo.domain.policy.permissions : PermissionDecision, PermissionEscalation, PermissionPrompt,
@@ -60,7 +60,7 @@ import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.binding : mcpToolDispatcher;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : CydoTools, CydoToolsImpl, LaunchedTask, ToolsBackend, ToolCallEnricher, ValidatedTask;
-import cydo.protocol : AgentDialogMessage, AgentDialogPayload, AgentDialogResponseRequest, AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage, WsRequestType;
+import cydo.protocol : AgentDialogCancelTimeoutRequest, AgentDialogKind, AgentDialogMessage, AgentDialogPayload, AgentDialogResponseRequest, AgentDialogResult, AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage, WsRequestType;
 import cydo.protocol : AskUserQuestionPayload, PermissionPromptPayload;
 import cydo.protocol : AnswerResult, AskUserQuestionDraft, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, CydoTaskWaitingEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
 import cydo.runtime.config : UnsandboxedCommandExecution;
@@ -2308,12 +2308,16 @@ public:
 		if (auto queue = tid in permissionPromptQueues_)
 			foreach (ref prompt; *queue)
 				prompt.dismissed = true;
+		if (agentDialogs_ !is null)
+			agentDialogs_.dismiss(tid);
 		task.needsAttention = false;
 		task.notificationBody = "";
 		host_.persistNeedsAttention(tid, false);
 	}
 
-	private void updatePromptAttention(int tid, TaskData* task)
+	/// Also starts the countdown of an agent dialog that became visible.
+	/// Returns whether that re-sent the dialog head.
+	private bool updatePromptAttention(int tid, TaskData* task)
 	{
 		auto permissions = tid in permissionPromptQueues_;
 		auto question = tid in pendingAskUserQuestions_;
@@ -2323,43 +2327,76 @@ public:
 		if (permissions !is null)
 			foreach (ref prompt; *permissions)
 				permissionNotifying |= !prompt.dismissed;
-		task.needsAttention = permissionNotifying || (question !is null && !question.dismissed) || dialog;
+		task.needsAttention = permissionNotifying || (question !is null && !question.dismissed)
+			|| (dialog && agentDialogs_.notifying(tid));
 		task.notificationBody = permissionNotifying ? "Permission requested"
 			: task.needsAttention ? "Waiting for your answer" : "";
 		host_.persistNeedsAttention(tid, task.needsAttention);
+
+		// Permission prompts and questions are shown before agent dialogs.
+		if (!dialog || permissions !is null || question !is null || !agentDialogs_.startCountdown(tid))
+			return false;
+		host_.sendAgentDialog(agentDialogs_.head(tid));
+		return true;
 	}
 
 	void attachAgentDialogs(int tid, AgentDialogSession session)
 	{
 		if (agentDialogs_ is null)
-			agentDialogs_ = new AgentDialogs;
+			agentDialogs_ = new AgentDialogs((tid, id) => host_.getTask(tid).history.dialogSourceSeq(id));
 		session.onDialogRequested = (AgentDialog dialog) {
-			auto task = requireTask(tid, "Extension dialog requires a live task");
-			auto first = !agentDialogs_.pending(tid);
-			agentDialogs_.add(tid, session, dialog);
-			if (first)
+			auto task = requireTask(tid, "Agent dialog requires a live task");
+			Duration timeout;
+			if (dialog.kind == AgentDialogKind.form || dialog.kind == AgentDialogKind.url)
 			{
-				updatePromptAttention(tid, task);
-				host_.touchTask(tid);
-				host_.persistLastActive(tid, task.lastActive);
-				host_.sendAgentDialog(agentDialogs_.head(tid));
+				try
+					timeout = host_.permissionSettings(policyTask(task)).promptTimeout;
+				catch (TaskAgentUnavailable e)
+				{
+					warningf("Task %d: MCP request cancelled: %s", tid, e.msg);
+					host_.appendTaskDiagnostic(tid, "MCP request cancelled", e.msg);
+					session.respondDialog(dialog.id, AgentDialogOutcome(AgentDialogResult.cancelled));
+					return;
+				}
 			}
+			const first = !agentDialogs_.pending(tid);
+			agentDialogs_.add(tid, session, dialog, timeout);
+			const headSent = updatePromptAttention(tid, task);
+			host_.touchTask(tid);
+			host_.persistLastActive(tid, task.lastActive);
+			if (first && !headSent)
+				host_.sendAgentDialog(agentDialogs_.head(tid));
 		};
 		session.onDialogSettled = (string id) {
+			const wasHead = agentDialogs_.isHead(tid, id);
 			if (!agentDialogs_.remove(tid, id))
 				return;
 			auto task = host_.getTask(tid);
 			if (task is null)
 				return;
-			updatePromptAttention(tid, task);
-			host_.sendAgentDialog(agentDialogs_.head(tid));
+			const headSent = updatePromptAttention(tid, task);
+			if (wasHead && !headSent)
+				host_.sendAgentDialog(agentDialogs_.head(tid));
+		};
+		session.onDialogRejected = (string id, string message) {
+			if (agentDialogs_.reject(tid, id, message))
+				host_.sendAgentDialog(agentDialogs_.head(tid));
 		};
 	}
 
-	void handleAgentDialogResponse(string raw)
+	void handleAgentDialogRequest(WsRequestType type, string raw)
 	{
-		if (agentDialogs_ !is null)
+		if (agentDialogs_ is null)
+			return;
+		if (type == WsRequestType.agent_dialog_response)
+		{
 			agentDialogs_.respond(jsonParse!AgentDialogResponseRequest(raw));
+			return;
+		}
+		assert(type == WsRequestType.agent_dialog_cancel_timeout);
+		auto request = jsonParse!AgentDialogCancelTimeoutRequest(raw);
+		if (agentDialogs_.stopCountdown(request.tid, request.dialog_id))
+			host_.sendAgentDialog(agentDialogs_.head(request.tid));
 	}
 
 	struct PendingClientPrompts

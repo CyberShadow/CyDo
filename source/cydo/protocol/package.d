@@ -1132,6 +1132,17 @@ struct SessionContextUsageEvent
 	@JSONOptional Nullable!int auto_compact_tokens;
 }
 
+@WireSemantics(`agent/dialog_source — the agent asked for a form or url dialog (open true)
+or confirmed its end (open false). It renders nothing and attaches to no
+message. The raw source of the open event is the native request, offered in dev
+mode as View source on the dialog while it is pending.`)
+struct AgentDialogSourceEvent
+{
+	string type = "agent/dialog_source";
+	string dialog_id;
+	bool open;
+}
+
 @WireSemantics(`session/cost — the session's running total cost, as the agent last
 recorded it.`)
 struct SessionCostEvent
@@ -2022,6 +2033,7 @@ enum WsRequestType : string
 	@WireSemantics("A missing correlation_id closes the connection. The sender alone receives one task_write_result: success when the answer settles the open question, error Question is no longer active when it does not, or the task's admission refusal.")
 	ask_user_response = "ask_user_response",
 	agent_dialog_response = "agent_dialog_response",
+	agent_dialog_cancel_timeout = "agent_dialog_cancel_timeout",
 	set_ask_user_draft = "set_ask_user_draft",
 	set_permission_draft = "set_permission_draft",
 	@WireSemantics("A missing correlation_id closes the connection. The sender alone receives one task_write_result: success when the answer settles the head permission prompt, error Permission prompt is no longer active when it does not, or the task's admission refusal.")
@@ -2910,6 +2922,10 @@ enum AgentDialogKind : string
 	select = "select",
 	confirm = "confirm",
 	input = "input",
+	@WireSemantics(`An MCP server asks the user to fill in fields. Answered submitted with content, declined, or cancelled.`)
+	form = "form",
+	@WireSemantics(`An MCP server asks the user to open url. Answered confirmed (continue, without content), declined, or cancelled. The server may also answer it confirmed by itself once it learns that the link was completed.`)
+	url = "url",
 }
 
 enum AgentDialogResult : string
@@ -2918,6 +2934,44 @@ enum AgentDialogResult : string
 	confirmed = "confirmed",
 	declined = "declined",
 	cancelled = "cancelled",
+	submitted = "submitted",
+}
+
+enum AgentFormFieldType : string
+{
+	text = "text",
+	number = "number",
+	integer = "integer",
+	boolean = "boolean",
+	choice = "choice",
+	choices = "choices",
+}
+
+struct AgentFormOption
+{
+	string value;
+	string label;
+}
+
+struct AgentFormField
+{
+	string key;
+	AgentFormFieldType type;
+	string label;
+	@JSONOptional string description;
+	@JSONOptional bool required;
+	@WireSemantics(`Present for choice and choices.`)
+	@JSONOptional AgentFormOption[] options;
+	@WireSemantics(`email, uri, date or date-time. Present only on text fields that restrict the format.`)
+	@JSONOptional string format;
+	@JSONOptional Nullable!double min_length;
+	@JSONOptional Nullable!double max_length;
+	@JSONOptional Nullable!double minimum;
+	@JSONOptional Nullable!double maximum;
+	@JSONOptional Nullable!double min_items;
+	@JSONOptional Nullable!double max_items;
+	@WireSemantics(`The value to prefill, of the field's answer type.`)
+	@JSONName("default") @JSONOptional @TSType("string | number | boolean | string[]") JSONFragment default_;
 }
 
 private mixin template AgentDialogFields()
@@ -2928,8 +2982,21 @@ private mixin template AgentDialogFields()
 	@JSONOptional string message;
 	@JSONOptional string[] options;
 	@JSONOptional string placeholder;
-	@WireSemantics(`Absolute Unix deadline in milliseconds. Absent for an untimed dialog.`)
+	@WireSemantics(`Absolute Unix deadline in milliseconds. Absent for an untimed dialog.
+For form and url dialogs CyDo owns it: it is set when the dialog becomes visible (head of the queue with no permission prompt or question pending), from permissions.prompt_timeout, and removed by agent_dialog_cancel_timeout. On expiry the dialog is cancelled.`)
 	@JSONOptional long deadline_ms;
+	@WireSemantics(`MCP server name, for form and url dialogs.`)
+	@JSONOptional string server;
+	@WireSemantics(`The fields of a form dialog, in display order. A form can have none.`)
+	@JSONOptional AgentFormField[] fields;
+	@WireSemantics(`The http or https link of a url dialog.`)
+	@JSONOptional string url;
+	@WireSemantics(`Whether a form or url dialog offers declining as distinct from cancelling.`)
+	@JSONOptional bool can_decline;
+	@WireSemantics(`Why the agent refused the last submission.`)
+	@JSONOptional string error;
+	@WireSemantics(`Sequence of the agent/dialog_source event that opened a form or url dialog, in the current history generation.`)
+	@JSONOptional Nullable!int source_seq;
 }
 
 struct AgentDialogPayload
@@ -2939,7 +3006,10 @@ struct AgentDialogPayload
 
 @WireSemantics(`A standalone agent_dialog frame changes the live queue head for a
 task. An empty dialog_id clears the form. History bundles carry the head in
-task_state.agent_dialog.`)
+task_state.agent_dialog. After sending a response, the sender keeps the form
+disabled until the next agent_dialog frame or snapshot replaces it. A frame
+with the same dialog_id either changes deadline_ms, which leaves a sent answer
+pending, or reports a refusal in error.`)
 struct AgentDialogMessage
 {
 	string type = "agent_dialog";
@@ -2949,7 +3019,8 @@ struct AgentDialogMessage
 
 @WireSemantics(`Responds to the current head of the dialog queue. Stale IDs and
 outcomes incompatible with the dialog kind are ignored. A value is required
-for input and select, and may be empty for input.`)
+for input and select, and may be empty for input. Content is required with
+submitted, which answers a form, and is absent otherwise.`)
 struct AgentDialogResponseRequest
 {
 	string type = "agent_dialog_response";
@@ -2957,6 +3028,16 @@ struct AgentDialogResponseRequest
 	string dialog_id;
 	@JSONRequired AgentDialogResult outcome;
 	@JSONOptional string value;
+	@WireSemantics(`Answers by field key. Unanswered optional fields are omitted and null is never sent.`)
+	@JSONOptional @TSType("Record<string, string | number | boolean | string[]>") JSONFragment content;
+}
+
+@WireSemantics(`Stops the automatic cancellation of the current head form or url dialog. Stale IDs are ignored.`)
+struct AgentDialogCancelTimeoutRequest
+{
+	string type = "agent_dialog_cancel_timeout";
+	int tid;
+	string dialog_id;
 }
 
 private mixin template AskUserQuestionFields()

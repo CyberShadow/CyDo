@@ -1374,6 +1374,18 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
     };
   }
 
+  // "call permissiontools <toolname> <json array>" → one tool_use per array
+  // element, in a single response.
+  match = userText.match(/call permissiontools (\S+) (\[.*\])/is);
+  if (match)
+    return {
+      type: "multi_tool_call",
+      tool_calls: JSON.parse(match[2]).map((input) => ({
+        name: match[1],
+        input,
+      })),
+    };
+
   // "call permissiontool <toolname> <json>" → tool_use for a named tool (triggers permission prompt)
   match = userText.match(/call permissiontool (\S+) (.*)/is);
   if (match)

@@ -478,6 +478,8 @@
         "harness-ui/undo-during-resume.spec.ts" = [ "claude-hold-resume-output.sh" ];
         "harness-ui/task-settings-layout.spec.ts" = [ "third-party-mcp-fixture.mjs" ];
         "harness/third-party-mcp.test.ts" = [ "third-party-mcp-fixture.mjs" ];
+        "harness/elicitation.test.ts" = [ "elicitation-mcp-fixture.mjs" ];
+        "harness-ui/elicitation.spec.ts" = [ "elicitation-mcp-fixture.mjs" ];
         "harness/opencode-children.test.ts" = [ "opencode-admission-relay.mjs" ];
         "harness/opencode-driver.test.ts" = [ "opencode-admission-relay.mjs" ];
         "harness-ui/copilot-rotated-history.spec.ts" = [ "lib/copilotRotatedSession.ts" ];

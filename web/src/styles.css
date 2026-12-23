@@ -2399,13 +2399,13 @@ button.task-bar-title {
   text-decoration: none;
 }
 
-:is(.markdown, .resume-bar)
+:is(.markdown, .resume-bar, .agent-dialog-form)
   a:not(.task-link, .local-file-link-label, .expandable-card-label > a) {
   color: var(--info);
   text-decoration: none;
 }
 
-:is(.markdown, .resume-bar)
+:is(.markdown, .resume-bar, .agent-dialog-form)
   a:not(.task-link, .local-file-link-label, .expandable-card-label > a):hover {
   text-decoration: underline;
 }
@@ -4322,6 +4322,32 @@ dialog.modal::backdrop {
 }
 .agent-dialog-form .ask-option-label {
   white-space: break-spaces;
+}
+.agent-dialog-form .ask-option-desc {
+  overflow-wrap: anywhere;
+}
+.agent-dialog-form .ask-user-form-question > .ask-option-desc {
+  margin-bottom: 6px;
+}
+.agent-dialog-form .ask-option {
+  margin-bottom: 8px;
+}
+.agent-dialog-form .task-settings-error {
+  margin-top: 6px;
+}
+/* The native picker icons follow the color scheme, not the text color. */
+.agent-dialog-form input[type^="date"] {
+  color-scheme: dark;
+}
+[data-theme="light"] .agent-dialog-form input[type^="date"] {
+  color-scheme: light;
+}
+.agent-dialog-form .permission-prompt-header {
+  margin-bottom: 8px;
+}
+/* A lone server name has nothing to pull toward. */
+.agent-dialog-form .permission-prompt-title > :only-child {
+  margin-inline-start: 0;
 }
 .ask-option-btn .ask-option-desc {
   color: var(--text-dim);

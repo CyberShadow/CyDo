@@ -2749,3 +2749,29 @@ it("restashes validated history without carrying over recovered drafts", () => {
   expect(awaiting.recoveredDrafts).toEqual([]);
   expect(awaiting.recoveredDraftSeq).toBe(0);
 });
+
+it("shows a snapshot's dialog as not being sent", () => {
+  const dialog = {
+    dialog_id: "a",
+    kind: "form" as const,
+    title: "",
+    deadline_ms: 5,
+  };
+  const next = applyTaskControl(
+    {
+      ...makeTaskState(tid),
+      pendingAgentDialog: {
+        type: "agent_dialog",
+        tid,
+        sending: "submitted",
+        ...dialog,
+      },
+    },
+    { ...emptyTaskSnapshot, agent_dialog: dialog },
+  );
+  expect(next.pendingAgentDialog).toEqual({
+    type: "agent_dialog",
+    tid,
+    ...dialog,
+  });
+});

@@ -1535,7 +1535,7 @@ class App : CatalogObserver
 			case WsRequestType.remove_draft_images: handleRemoveDraftImages(ws, json); break;
 			case WsRequestType.delete_task:       handleDeleteTaskMsg(json); break;
 			case WsRequestType.ask_user_response: clientHub.finishTaskWrite(ws, json, workflowTools.handleAskUserResponse(json)); break;
-			case WsRequestType.agent_dialog_response: workflowTools.handleAgentDialogResponse(text); break;
+			case WsRequestType.agent_dialog_response, WsRequestType.agent_dialog_cancel_timeout: workflowTools.handleAgentDialogRequest(json.type, text); break;
 			case WsRequestType.set_ask_user_draft: draftSync.setAskUserDraft(ws, json); break;
 			case WsRequestType.set_permission_draft: draftSync.setPermissionDraft(ws, json); break;
 			case WsRequestType.permission_prompt_response: clientHub.finishTaskWrite(ws, json, workflowTools.handlePermissionPromptResponse(json)); break;

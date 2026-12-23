@@ -25,6 +25,10 @@ string[] fragmentSamples(string type)()
 		return ["1"];
 	else static if (type == "number | null")
 		return ["1", "null"];
+	else static if (type == "string | number | boolean | string[]")
+		return [`"sample"`, "1", "true", `["sample"]`];
+	else static if (type == "Record<string, string | number | boolean | string[]>")
+		return [`{"sample":"sample","number":1,"boolean":true,"list":["sample"]}`, "{}"];
 	else static if (type == "HookInfo[] | string")
 		return [toJson([sample!HookInfo(true), sample!HookInfo(false)]), `"sample"`];
 	else static if (type == "SessionStatusEvent | null")

@@ -70,7 +70,8 @@ Nullable!TaskAction commandAction(string command, bool revertConversation = true
 	case WsRequestType.set_task_type, WsRequestType.set_entry_point, WsRequestType.set_agent_name, WsRequestType.set_draft_selection:
 		return Nullable!TaskAction(TaskAction.configure);
 	case WsRequestType.permission_prompt_response, WsRequestType.permission_prompt_cancel_timeout,
-		WsRequestType.ask_user_response, WsRequestType.agent_dialog_response, WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft:
+		WsRequestType.ask_user_response, WsRequestType.agent_dialog_response, WsRequestType.agent_dialog_cancel_timeout,
+		WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft:
 		return Nullable!TaskAction(TaskAction.respond);
 	case WsRequestType.approve_retry:
 		return Nullable!TaskAction(TaskAction.approve_retry);

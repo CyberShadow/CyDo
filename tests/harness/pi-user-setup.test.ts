@@ -350,7 +350,7 @@ harnessTest(
     );
     assert.equal(dialog.kind, "select");
     assert.deepEqual(dialog.options, ["a", "b"]);
-    client.respondAgentDialog(tid, "value", "b");
+    client.respondAgentDialog(tid, "value", { value: "b" });
 
     const settled = await client.waitForTurnIdle(tid, (task) => {
       if (task.pendingAgentDialog) return false;

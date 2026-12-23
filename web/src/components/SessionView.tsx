@@ -169,6 +169,7 @@ interface SessionViewProps {
     draft: AskUserQuestionDraft,
   ) => void;
   onAgentDialogResponse?: (response: AgentDialogResponseRequest) => void;
+  onAgentDialogCancelTimeout?: (tid: number, dialogId: string) => void;
   onAskUserResponse: (
     tid: number,
     toolUseId: string,
@@ -329,6 +330,7 @@ function SessionViewInner({
   onAskUserDraftEdit,
   onAskUserDraftSave,
   onAgentDialogResponse,
+  onAgentDialogCancelTimeout,
   onAskUserResponse,
   onPermissionPromptResponse,
   onPermissionDraftEdit,
@@ -1129,6 +1131,7 @@ function SessionViewInner({
         onAskUserDraftEdit={onAskUserDraftEdit}
         onAskUserDraftSave={onAskUserDraftSave}
         onAgentDialogResponse={onAgentDialogResponse}
+        onAgentDialogCancelTimeout={onAgentDialogCancelTimeout}
         onAskUserResponse={onAskUserResponse}
         onPermissionDraftEdit={onPermissionDraftEdit}
         onPermissionDraftSave={onPermissionDraftSave}
@@ -1608,6 +1611,7 @@ type ComposerAreaProps = Pick<
   | "onAskUserDraftEdit"
   | "onAskUserDraftSave"
   | "onAgentDialogResponse"
+  | "onAgentDialogCancelTimeout"
   | "onAskUserResponse"
   | "onPermissionDraftEdit"
   | "onPermissionDraftSave"
@@ -1643,6 +1647,7 @@ const ComposerArea = memo(function ComposerArea({
   onAskUserDraftEdit,
   onAskUserDraftSave,
   onAgentDialogResponse,
+  onAgentDialogCancelTimeout,
   onAskUserResponse,
   onPermissionDraftEdit,
   onPermissionDraftSave,
@@ -1810,12 +1815,16 @@ const ComposerArea = memo(function ComposerArea({
         questions={task.askQuestions!}
         insertTextRef={insertTextRef}
       />
-    ) : task.agentDialog && onAgentDialogResponse && !exportMode ? (
+    ) : task.agentDialog &&
+      onAgentDialogResponse &&
+      onAgentDialogCancelTimeout &&
+      !exportMode ? (
       <AgentDialogForm
         key={task.agentDialog.dialog_id}
         dialog={task.agentDialog}
         disabled={connectionStatus !== "connected"}
         onResponse={onAgentDialogResponse}
+        onCancelTimeout={onAgentDialogCancelTimeout}
       />
     ) : exportMode || !task.canCompose ? null : (
       <>

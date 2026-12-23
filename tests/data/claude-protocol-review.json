@@ -172,7 +172,20 @@
     },
     "system/control_request_progress": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
     "system/dev_intent": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
-    "system/elicitation_complete": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
+    "system/elicitation_complete": {
+      "class": "partial",
+      "sources": ["sdk", "observed"],
+      "note": "Continues for the user once an MCP server reports a link as completed",
+      "fields": {
+        "elicitation_id": {"class": "read", "sources": ["sdk", "observed"], "note": "Matches the pending URL request"},
+        "mcp_server_name": {"class": "read", "sources": ["sdk", "observed"], "note": "Matches the pending URL request"},
+        "session_id": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Dropped by the partial translator for this frame"},
+        "subtype": {"class": "read", "sources": ["sdk", "observed"], "note": "Frame subtype discriminator"},
+        "type": {"class": "read", "sources": ["sdk", "observed"], "note": "Frame discriminator"},
+        "uuid": {"class": "ignored", "sources": ["sdk", "observed"], "note": "Dropped by the partial translator for this frame"},
+        "written_at": {"class": "ignored", "sources": ["observed"], "note": "Wall-clock time the CLI wrote the line. CyDo does not order frames by this clock."}
+      }
+    },
     "system/feedback_draft_queued": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
     "system/file_attachments_missing": {"class": "ignored", "sources": ["source-330"], "note": "The system dispatcher discards this native notice"},
     "system/files_persisted": {"class": "ignored", "sources": ["sdk", "source-330"], "note": "The system dispatcher discards this native notice"},
@@ -423,7 +436,29 @@
     "cancel_async_message": {"class": "sent", "sources": ["sdk"], "note": "Cancels a queued async message", "direction": "host_to_cli", "response": {
       "cancelled": {"class": "read", "sources": ["observed"], "note": "Whether the queued message was withdrawn"}
     }},
-    "elicitation": {"class": "unused", "sources": ["sdk"], "direction": "cli_to_host"},
+    "elicitation": {
+      "class": "handled",
+      "sources": ["sdk", "observed"],
+      "note": "Shows an MCP server's form or link request to the user",
+      "direction": "cli_to_host",
+      "request": {
+        "description": {"class": "ignored", "sources": ["sdk"], "note": "Permission display text a server can add. CyDo shows the request message and server name."},
+        "display_name": {"class": "ignored", "sources": ["sdk"], "note": "Permission display text a server can add. CyDo shows the request message and server name."},
+        "elicitation_id": {"class": "read", "sources": ["sdk", "observed"], "note": "Matches a completion notice to a pending URL request"},
+        "mcp_server_name": {"class": "read", "sources": ["sdk", "observed"], "note": "Server that asks, shown on the dialog"},
+        "message": {"class": "read", "sources": ["sdk", "observed"], "note": "The question shown to the user"},
+        "mode": {"class": "read", "sources": ["sdk", "observed"], "note": "Form or URL request"},
+        "property_order": {"class": "read", "sources": ["sdk", "observed"], "note": "Display order of the form fields"},
+        "requested_schema": {"class": "read", "sources": ["sdk", "observed"], "note": "Form fields to ask for"},
+        "subtype": {"class": "read", "sources": ["sdk", "observed"], "note": "Request discriminator"},
+        "title": {"class": "ignored", "sources": ["sdk"], "note": "Permission display text a server can add. CyDo shows the request message and server name."},
+        "url": {"class": "read", "sources": ["sdk", "observed"], "note": "Link to show for a URL request"}
+      },
+      "echo": {
+        "action": {"class": "ignored", "sources": ["observed"], "note": "Echoed host answer; CyDo uses the reply ID as acknowledgement"},
+        "content": {"class": "ignored", "sources": ["observed"], "note": "Echoed form content; CyDo uses the reply ID as acknowledgement"}
+      }
+    },
     "file_suggestions": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},
     "get_binary_version": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli", "note": "Requests the responder’s CLI binary version. The standalone capture also returned launcherSignInGuards. CyDo does not send this operation."},
     "get_context_usage": {

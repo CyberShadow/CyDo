@@ -785,7 +785,7 @@ export class HarnessClient {
   respondAgentDialog(
     tid: number,
     outcome: AgentDialogResponseRequest["outcome"],
-    value?: string,
+    answer?: Pick<AgentDialogResponseRequest, "value" | "content">,
   ) {
     const dialog = this.tasks.get(tid)!.pendingAgentDialog!;
     this.send({
@@ -793,7 +793,15 @@ export class HarnessClient {
       tid,
       dialog_id: dialog.dialog_id,
       outcome,
-      ...(value !== undefined ? { value } : {}),
+      ...answer,
+    });
+  }
+
+  cancelAgentDialogTimeout(tid: number) {
+    this.send({
+      type: "agent_dialog_cancel_timeout",
+      tid,
+      dialog_id: this.tasks.get(tid)!.pendingAgentDialog!.dialog_id,
     });
   }
 

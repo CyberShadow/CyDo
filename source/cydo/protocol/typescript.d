@@ -314,7 +314,7 @@ alias ServerControlMessages = AliasSeq!(
 	PermissionPromptTimeoutCancelledMessage, PermissionDraftUpdatedMessage,
 	DraftUpdatedMessage, DraftImagesUpdatedMessage, TaskWriteResultMessage, TaskMcpStatusMessage, TaskDiskUsageMessage,
 	ServerStatusMessage, TaskDeletedMessage, NoticesListMessage, AgentUsageMessage, ScanStatusMessage, QuestionEventLocationMessage);
-alias BrowserRequests = AliasSeq!(AgentDialogResponseRequest, RequestHistory, LocateQuestionEventRequest, UnsubscribeHistory, CreateTaskRequest, SetDraftRequest, SealDraftRequest, RecallOutboxItemRequest, SendNowRequest, RemoveDraftImagesRequest,
+alias BrowserRequests = AliasSeq!(AgentDialogResponseRequest, AgentDialogCancelTimeoutRequest, RequestHistory, LocateQuestionEventRequest, UnsubscribeHistory, CreateTaskRequest, SetDraftRequest, SealDraftRequest, RecallOutboxItemRequest, SendNowRequest, RemoveDraftImagesRequest,
 	SetAskUserDraftRequest, SetPermissionDraftRequest, WsMessage, DeniedCall, RetryCommandInput,
 	AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptResponse);
 alias HttpPayloads = AliasSeq!(DirectoryListing, GitCommitView, GitFileDiff,

@@ -10465,6 +10465,7 @@ version (unittest) private final class EndDialogTestSession : YieldGateTestSessi
 	int cancellations;
 	@property void onDialogRequested(void delegate(AgentDialog) handler) {}
 	@property void onDialogSettled(void delegate(string) handler) {}
+	@property void onDialogRejected(void delegate(string, string)) {}
 	void respondDialog(string id, AgentDialogOutcome outcome) { assert(0); }
 	void expireDialog(string id) { assert(0); }
 	void cancelDialogsForEnd() { ++cancellations; }

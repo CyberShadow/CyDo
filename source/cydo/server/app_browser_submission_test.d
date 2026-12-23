@@ -3576,6 +3576,8 @@ unittest
 		case WsRequestType.ask_user_response, WsRequestType.set_ask_user_draft:
 			return Outcome(false, ["Question is no longer active"]);
 		case WsRequestType.agent_dialog_response: return Outcome(false, null, ["dialog answered", "attention dismissed"]);
+		// No agent dialog is open for it to stop.
+		case WsRequestType.agent_dialog_cancel_timeout: return Outcome(false);
 		case WsRequestType.set_permission_draft, WsRequestType.permission_prompt_response:
 			return Outcome(false, ["Permission prompt is no longer active"]);
 		case WsRequestType.permission_prompt_cancel_timeout:

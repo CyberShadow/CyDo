@@ -409,6 +409,7 @@ export interface TaskManager {
     draft: AskUserQuestionDraft,
   ) => void;
   sendAgentDialogResponse: (response: AgentDialogResponseRequest) => void;
+  sendAgentDialogCancelTimeout: (tid: number, dialogId: string) => void;
   sendAskUserResponse: (
     tid: number,
     toolUseId: string,
@@ -5317,10 +5318,21 @@ export function useTaskManager(
     (response: AgentDialogResponseRequest) => {
       if (!connRef.current?.sendAgentDialogResponse(response)) return;
       const task = findByTid(response.tid);
-      if (task?.pendingAgentDialog?.dialog_id === response.dialog_id)
-        commitTask(task.uuid, { ...task, pendingAgentDialog: null });
+      const dialog = task?.pendingAgentDialog;
+      if (task && dialog?.dialog_id === response.dialog_id)
+        commitTask(task.uuid, {
+          ...task,
+          pendingAgentDialog: { ...dialog, sending: response.outcome },
+        });
     },
     [commitTask],
+  );
+
+  const sendAgentDialogCancelTimeout = useCallback(
+    (tid: number, dialogId: string) => {
+      connRef.current?.sendAgentDialogCancelTimeout(tid, dialogId);
+    },
+    [],
   );
 
   const sendAskUserResponse = useCallback(
@@ -5787,6 +5799,7 @@ export function useTaskManager(
     editAskUserDraft,
     saveAskUserDraft,
     sendAgentDialogResponse,
+    sendAgentDialogCancelTimeout,
     sendAskUserResponse,
     sendPermissionPromptResponse,
     editPermissionDraft,
