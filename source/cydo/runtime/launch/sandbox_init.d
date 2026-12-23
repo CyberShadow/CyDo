@@ -17,6 +17,7 @@ import core.sys.posix.sys.wait : WEXITSTATUS, WIFEXITED, WIFSIGNALED, WNOHANG,
 	WTERMSIG, waitpid;
 import core.sys.posix.unistd : _CS_PATH, _exit, close, confstr, execv, fork, getpid, getppid, write;
 import std.exception : enforce;
+import std.getopt : GetOptException;
 import std.string : toStringz;
 
 struct SandboxInitOptions
@@ -41,9 +42,10 @@ private void applyLimit(int resource, ulong value, const(char)* diagnostic)
 void runSandboxInit(SandboxInitOptions options, immutable(string)[] command)
 {
 	auto execStatusFd = options.execStatusFd;
-	enforce(options.keepFds.length == 0 || execStatusFd == -1,
+	enforce!GetOptException(options.keepFds.length == 0 || execStatusFd == -1,
 		"Usage: --keep-fd and --exec-status-fd cannot be combined");
-	enforce(command.length > 0, "Usage: cydo sandbox-init -- <command> [args…]");
+	enforce!GetOptException(command.length > 0, "Usage: cydo sandbox-init -- <command> [args…]");
+	enforce!GetOptException(execStatusFd >= -1, "Invalid exec status fd");
 	applyLimit(RLIMIT_AS, options.addressSpaceLimit, "sandbox-init: address-space-limit");
 	applyLimit(RLIMIT_CPU, options.cpuTimeLimit, "sandbox-init: cpu-time-limit");
 	applyLimit(RLIMIT_FSIZE, options.fileSizeLimit, "sandbox-init: file-size-limit");
@@ -68,7 +70,6 @@ void runSandboxInit(SandboxInitOptions options, immutable(string)[] command)
 				fail("sandbox-init: keep-fd", 1);
 	}
 
-	enforce(execStatusFd >= -1, "Invalid exec status fd");
 	if (execStatusFd >= 0 && fcntl(execStatusFd, F_SETFD, FD_CLOEXEC) < 0)
 		fail("sandbox-init: exec-status-fd", 1);
 	auto argv = new const(char)*[command.length + 1];

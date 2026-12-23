@@ -1480,14 +1480,32 @@ GitSubjectsCommand buildSubjectsCommand(GitCommitSubjectsRequest request)
 	return command;
 }
 
-GitCommitSubjects readGitSubjects(string gitPath, GitSubjectsCommand command, Duration timeout = gitDeadline)
+private string[] referencedRepositories(const ref GitSubjectsCommand command,
+	const ref GitSubjectsCommandReference reference)
+{
+	string[] repositories;
+	foreach (index; reference.repositories)
+	{
+		enforce(index < command.repositories.length, "invalid git subjects repository index");
+		repositories ~= command.repositories[index];
+	}
+	return repositories;
+}
+
+void validateGitSubjectsCommand(GitSubjectsCommand command)
 {
 	enforce(command.references.length >= 1 && command.references.length <= maxBatchReferences,
 		"expected 1–64 git references");
 	enforce(command.repositories.length <= maxBatchRepositories, "expected at most 16 repositories");
 	foreach (repo; command.repositories)
 		validateRepository(repo);
+	foreach (ref reference; command.references)
+		validateGitReference(reference.hash, referencedRepositories(command, reference));
+}
 
+GitCommitSubjects readGitSubjects(string gitPath, GitSubjectsCommand command, Duration timeout = gitDeadline)
+{
+	validateGitSubjectsCommand(command);
 	checkGitVersion(gitPath);
 	struct RepositoryTable
 	{
@@ -1502,14 +1520,7 @@ GitCommitSubjects readGitSubjects(string gitPath, GitSubjectsCommand command, Du
 	size_t[] pending;
 	foreach (i, ref reference; command.references)
 	{
-		string[] repositories;
-		foreach (index; reference.repositories)
-		{
-			enforce(index < command.repositories.length, "invalid git subjects repository index");
-			repositories ~= command.repositories[index];
-		}
-		validateGitReference(reference.hash, repositories);
-		walks ~= ReferenceWalk(repositories);
+		walks ~= ReferenceWalk(referencedRepositories(command, reference));
 		pending ~= i;
 	}
 

@@ -124,6 +124,29 @@ package(cydo) int checkConfigCommand(string configDir, string taskTypesPath, Fil
 	return 0;
 }
 
+/// Write a diagnostic if `errors` can take it. The exit status, which the
+/// caller returns either way, must not depend on that.
+private void reportError(File errors, string message)
+{
+	try
+	{
+		errors.writeln(message);
+		errors.flush();
+	}
+	catch (Exception) {}
+}
+
+/// Run a check of command-line arguments, whose failure is a usage error.
+private void checkUsage(scope void delegate() check)
+{
+	import std.getopt : GetOptException;
+
+	try
+		check();
+	catch (Exception e)
+		throw new GetOptException(e.msg);
+}
+
 package(cydo) int showTemplateCommand(string name, File output, File errors, string configDir = null)
 {
 	switch (name)
@@ -150,7 +173,7 @@ package(cydo) int showTemplateCommand(string name, File output, File errors, str
 			}
 		default:
 			errors.writeln("Unknown template '", name, "'. Available templates: config.yaml, task-types.yaml, AGENTS.md.");
-			return 1;
+			return 2;
 	}
 }
 
@@ -191,18 +214,21 @@ package(cydo) int runWriteShownFile(string path, string ifMatch, bool ifAbsent,
 	import std.array : appender;
 	import std.exception : enforce, ErrnoException;
 	import std.file : FileException;
+	import std.getopt : GetOptException;
 	import std.path : baseName, buildPath, dirName, isAbsolute;
 	import cydo.foundation.platform.directory : readFileOrDirectory;
 	import cydo.foundation.platform.fs : FileKind, fileKindNoFollow, realPath,
 		writeFileThroughLinksAtomically;
 	import cydo.workflow.show : showMaxBytes, shownFileTag;
 
+	enforce!GetOptException(isAbsolute(path) && !path.canFind('\0'),
+		"Expected an absolute file path without NUL");
+	enforce!GetOptException((ifMatch !is null) != ifAbsent,
+		"Specify exactly one of --if-match and --if-absent");
+
 	string target = path;
 	try
 	{
-		enforce(isAbsolute(path) && !path.canFind('\0'), "Expected an absolute file path without NUL");
-		enforce((ifMatch !is null) != ifAbsent, "Specify exactly one of --if-match and --if-absent");
-
 		auto bytes = appender!(ubyte[])();
 		ubyte[8192] buffer;
 		for (;;)
@@ -261,9 +287,13 @@ static:
 	{
 		import core.stdc.errno : ENOENT;
 		import core.stdc.stdlib : exit;
-		import std.exception : ErrnoException;
+		import std.exception : enforce, ErrnoException;
+		import std.getopt : GetOptException;
+		import std.path : isAbsolute;
 		import std.stdio : stdout;
 		import cydo.workflow.show : readShowableEntry;
+
+		enforce!GetOptException(isAbsolute(path), "Expected an absolute file path");
 
 		try
 		{
@@ -297,8 +327,9 @@ static:
 		import core.stdc.stdlib : exit;
 		import std.stdio : stdout;
 		import cydo.foundation.json : toJson;
-		import cydo.workflow.git_view : readGitCommitView, sandboxGitPath;
+		import cydo.workflow.git_view : readGitCommitView, sandboxGitPath, validateGitReference;
 
+		checkUsage({ validateGitReference(hash, repositories); });
 		initializeProcessSignals();
 		try stdout.write(toJson(readGitCommitView(sandboxGitPath(), hash, repositories)));
 		catch (Exception e)
@@ -320,18 +351,21 @@ static:
 	{
 		import core.stdc.stdlib : exit;
 		import std.exception : enforce;
+		import std.getopt : GetOptException;
 		import std.stdio : stdout;
 		import cydo.foundation.json : toJson;
-		import cydo.workflow.git_view : GitCommitFileQuery, readGitFileDiff, sandboxGitPath;
+		import cydo.workflow.git_view : GitCommitFileQuery, readGitFileDiff, sandboxGitPath,
+			validateGitCommitFile;
 
+		enforce!GetOptException(oldPath.length <= 1, "expected at most one old path");
+		enforce!GetOptException(!oldPath.length || oldPath[0].length,
+			"expected a non-empty relative git path without NUL");
+		auto query = GitCommitFileQuery(repository, commit, path,
+			oldMode, newMode, oldOid, newOid, oldPath.length ? oldPath[0] : null);
+		checkUsage({ validateGitCommitFile(query); });
 		initializeProcessSignals();
 		try
-		{
-			enforce(oldPath.length <= 1, "expected at most one old path");
-			enforce(!oldPath.length || oldPath[0].length, "expected a non-empty relative git path without NUL");
-			stdout.write(toJson(readGitFileDiff(sandboxGitPath(), GitCommitFileQuery(repository, commit, path,
-				oldMode, newMode, oldOid, newOid, oldPath.length ? oldPath[0] : null))));
-		}
+			stdout.write(toJson(readGitFileDiff(sandboxGitPath(), query)));
 		catch (Exception e)
 		{
 			stderr.writeln(e.msg);
@@ -347,15 +381,17 @@ static:
 		import std.stdio : stdout;
 		import cydo.foundation.json : jsonParse, toJson;
 		import cydo.workflow.git_view : GitSubjectsCommand, GitSubjectsCommandReference,
-			readGitSubjects, sandboxGitPath;
+			readGitSubjects, sandboxGitPath, validateGitSubjectsCommand;
 
+		GitSubjectsCommand command;
+		checkUsage({
+			// Known limit: ae jsonParse gives absent fields their default values.
+			command = GitSubjectsCommand(repositories, jsonParse!(GitSubjectsCommandReference[])(references));
+			validateGitSubjectsCommand(command);
+		});
 		initializeProcessSignals();
 		try
-		{
-			// Known limit: ae jsonParse gives absent fields their default values.
-			auto command = GitSubjectsCommand(repositories, jsonParse!(GitSubjectsCommandReference[])(references));
 			stdout.write(toJson(readGitSubjects(sandboxGitPath(), command)));
-		}
 		catch (Exception e)
 		{
 			stderr.writeln(e.msg);
@@ -371,8 +407,10 @@ static:
 		{
 			import core.stdc.stdlib : exit;
 			import std.stdio : stdout;
+			import cydo.foundation.platform.directory : validateContentReadPaths;
 			import cydo.workflow.show : readContentFile;
 
+			checkUsage({ validateContentReadPaths(root, relative); });
 			try stdout.rawWrite(readContentFile(root, relative));
 			catch (Exception e)
 			{
@@ -635,14 +673,12 @@ static:
 	)
 	{
 		import core.stdc.stdlib : exit;
+		import std.exception : enforce;
+		import std.getopt : GetOptException;
 		import std.stdio : stderr, writeln;
 
-		if (maxDescriptionChars > mcpToolDescriptionMaxChars)
-		{
-			stderr.writefln("Error: --max-description-chars may not exceed %s",
-				mcpToolDescriptionMaxChars);
-			exit(1);
-		}
+		enforce!GetOptException(maxDescriptionChars <= mcpToolDescriptionMaxChars,
+			format("--max-description-chars may not exceed %s", mcpToolDescriptionMaxChars));
 
 		// The tool-descriptions check measures shipped definitions independently of local configuration.
 		auto taskTypesPath = resolveTaskTypesPath();
@@ -752,6 +788,10 @@ static:
 		Option!(string, "Project directory (defaults to the current Git checkout root).") project = null,
 	)
 	{
+		import std.exception : enforce;
+		import std.getopt : GetOptException;
+
+		enforce!GetOptException(tids.length > 0, "At least one task ID is required");
 		initializeProcessSignals();
 
 		import std.file : write;
@@ -763,13 +803,6 @@ static:
 		import cydo.workflow.exporter.html : buildExportHtml, collectTaskTree, exportTaskData;
 		import cydo.workflow.workspace.project_repos : ProjectRepoRegistry;
 		import cydo.domain.storage.persistence : Durability, Persistence, openDatabase;
-
-		if (tids.length == 0)
-		{
-			stderr.writeln("Error: at least one task ID is required");
-			import core.stdc.stdlib : exit;
-			exit(1);
-		}
 
 		// Locate the export HTML template
 		auto baseDir = findProgramDirectory("defs/task-types.yaml");
@@ -870,6 +903,64 @@ void dispatch(
 	funoptDispatch!Program([thisExePath, action] ~ actionArguments);
 }
 
+private enum funoptConfig = () {
+	import std.getopt : config;
+	FunOptConfig c;
+	c.getoptConfig = [config.stopOnFirstNonOption];
+	return c;
+}();
+
+private void ignoreUsage(string) {}
+
+/// A function with the parameters of `command` which does nothing.
+private template parseOnly(alias command)
+{
+	static if (is(typeof(command) P == __parameters))
+		void parseOnly(P) {}
+}
+
+/// Whether the arguments of the command which `args` name can be parsed.
+/// `funopt` reports some usage errors, such as a malformed number, with the
+/// same exception types a command can throw, so parsing again tells them apart.
+private bool argumentsParse(string[] args)
+{
+	import std.array : replace;
+	import std.string : toLower;
+
+	static void parseAction(Parameter!string action = "server",
+		immutable(string)[] actionArguments = null)
+	{
+		foreach (name; __traits(allMembers, Program))
+			if (name.toLower == action.replace("-", "").toLower)
+				funopt!(parseOnly!(__traits(getMember, Program, name)), FunOptConfig.init, ignoreUsage)(
+					[name] ~ actionArguments);
+	}
+
+	try
+		funopt!(parseAction, funoptConfig, ignoreUsage)(args.dup);
+	catch (Exception)
+		return false;
+	return true;
+}
+
+/// Parse and run one command line. A usage error returns 2, because commands
+/// run by WaitUntil must not report one with exit status 1.
+package(cydo) int runCommandLine(string[] args, File errors)
+{
+	import std.getopt : GetOptException;
+
+	try
+		funopt!(dispatch, funoptConfig, usageFun)(args.dup);
+	catch (Exception e)
+	{
+		if (!cast(GetOptException) e && argumentsParse(args))
+			throw e;
+		reportError(errors, e.msg);
+		return 2;
+	}
+	return 0;
+}
+
 void run(string[] args)
 {
 	import configy.exceptions : ConfigException;
@@ -878,9 +969,12 @@ void run(string[] args)
 	import cydo.runtime.launch.control_directory : ControlError;
 	import dyaml.exception : MarkedYAMLException;
 
-	enum config = () { import std.getopt : config; FunOptConfig c; c.getoptConfig = [config.stopOnFirstNonOption]; return c; }();
 	try
-		funopt!(dispatch, config, usageFun)(args);
+	{
+		const status = runCommandLine(args, stderr);
+		if (status != 0)
+			exit(status);
+	}
 	catch (Exception e)
 	{
 		if (cast(ControlError) e || cast(RuntimeDirectoryError) e)

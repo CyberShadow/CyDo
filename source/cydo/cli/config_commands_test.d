@@ -3,7 +3,7 @@ module cydo.cli.config_commands_test;
 version (unittest):
 
 import cydo.cli.initialize : configTemplate, taskTypesTemplate;
-import cydo.cli.program : checkConfigCommand, showTemplateCommand;
+import cydo.cli.program : checkConfigCommand, runCommandLine, showTemplateCommand;
 import cydo.domain.task_types.definition : packagedTaskTypesPath;
 import cydo.foundation.testing : ScopedEnv, TestDir;
 import std.algorithm : canFind;
@@ -25,9 +25,9 @@ private struct CommandResult
 		assert(output == expectedOutput, output);
 	}
 
-	void assertFailure(string[] diagnosticParts...) const
+	void assertFailure(int expected, string[] diagnosticParts...) const
 	{
-		assert(status == 1, errors);
+		assert(status == expected, errors);
 		assert(output.empty, output);
 		foreach (part; diagnosticParts)
 			assert(errors.canFind(part), errors);
@@ -84,7 +84,7 @@ unittest
 	// The YAML parser identifies the malformed value by its position.
 	write(path, "workspaces: [}\n");
 
-	checkConfig(scratch.path).assertFailure(path, "syntax error", path ~ ":1,14");
+	checkConfig(scratch.path).assertFailure(1, path, "syntax error", path ~ ":1,14");
 }
 
 @("check-config reports the unknown configuration key")
@@ -94,7 +94,7 @@ unittest
 	auto path = buildPath(scratch.path, "config.yaml");
 	write(path, workspaceConfig(scratch.path) ~ "unknown_config_key: true\n");
 
-	checkConfig(scratch.path).assertFailure(path, "unknown_config_key");
+	checkConfig(scratch.path).assertFailure(1, path, "unknown_config_key");
 }
 
 @("check-config reports an unknown default_agent")
@@ -105,7 +105,7 @@ unittest
 	write(path, "workspaces:\n  local:\n    root: '" ~ scratch.path ~ "'\n"
 		~ "default_agent: missing-agent\n");
 
-	checkConfig(scratch.path).assertFailure(path, "default_agent", "missing-agent");
+	checkConfig(scratch.path).assertFailure(1, path, "default_agent", "missing-agent");
 }
 
 @("check-config reports a task type that names an unknown agent")
@@ -116,7 +116,7 @@ unittest
 	write(buildPath(scratch.path, "config.yaml"), workspaceConfig(scratch.path));
 	write(path, "task_types: {sample: {agent: missing-agent}}\n");
 
-	checkConfig(scratch.path).assertFailure(path, "sample: agent", "missing-agent");
+	checkConfig(scratch.path).assertFailure(1, path, "sample: agent", "missing-agent");
 }
 
 @("check-config rejects a malformed task directory template")
@@ -126,7 +126,7 @@ unittest
 	auto path = buildPath(scratch.path, "config.yaml");
 	write(path, workspaceConfig(scratch.path) ~ "task_dir: '{{ broken'\n");
 
-	checkConfig(scratch.path).assertFailure(path, "task_dir");
+	checkConfig(scratch.path).assertFailure(1, path, "task_dir");
 }
 
 @("check-config rejects an invalid score pool formula")
@@ -141,7 +141,7 @@ agents:
     pool: {members: [codex], strategy: score, score_formula: '{{ missing_variable }}'}
 YAML");
 
-	checkConfig(scratch.path).assertFailure(path, "agents[scored].pool.score_formula", "missing_variable");
+	checkConfig(scratch.path).assertFailure(1, path, "agents[scored].pool.score_formula", "missing_variable");
 }
 
 @("show-template writes the embedded templates byte for byte")
@@ -158,7 +158,7 @@ unittest
 {
 	auto scratch = TestDir("show-template");
 	captureCommand(scratch.path, (output, errors) => showTemplateCommand("missing.yaml", output, errors))
-		.assertFailure("missing.yaml", "config.yaml", "task-types.yaml");
+		.assertFailure(2, "missing.yaml", "config.yaml", "task-types.yaml");
 }
 
 version (Posix)
@@ -200,4 +200,67 @@ unittest
 	auto result = execute([requiredPin("CYDO_TEST_CYDO_BIN"), "show-template", "AGENTS.md",
 		"--config-dir", configDir], null, Config.none, size_t.max, dirName(dirName(packagedTaskTypesPath())));
 	assert(result.status == 0 && result.output == expected, result.output);
+}
+
+version (linux)
+@("Usage errors of every command exit 2")
+unittest
+{
+	import std.array : join;
+
+	auto scratch = TestDir("usage-errors");
+	enum hash = "0123456789012345678901234567890123456789";
+	static immutable string[][] commandLines = [
+		["no-such-action"],
+		["server", "extra"],
+		["server", "--no-such-option"],
+		["server", "--no-resume-tasks=garbage"],
+		["stop", "--force=garbage"],
+		["mcp-server", "extra"],
+		["sandbox-init"],
+		["sandbox-init", "--open-file-limit=garbage", "--", "true"],
+		["sandbox-init", "--exec-status-fd=-2", "--", "true"],
+		["sandbox-init", "--keep-fd=3", "--exec-status-fd=4", "--", "true"],
+		["scope-holder", "extra"],
+		["convert-image", "extra"],
+		["read-shown-file"],
+		["read-shown-file", "relative"],
+		["write-shown-file", "relative", "--if-absent"],
+		["write-shown-file", "/absent"],
+		["write-shown-file", "/absent", "--if-absent", "--if-match=tag"],
+		["write-shown-file", "/absent", "--if-absent=garbage"],
+		["read-git-commit", "abcd"],
+		["read-git-commit", "not-a-hash", "/repository"],
+		["read-git-commit", "abcd", "relative"],
+		["read-git-diff", "/repository"],
+		["read-git-diff", "/repository", "abcd", "path", "100644", "100644", "a", "b"],
+		// Everything but the second old path is valid.
+		["read-git-diff", "/repository", hash, "path", "100644", "100644", hash, hash, "old", "older"],
+		["read-git-subjects", "not json", "/repository"],
+		["read-git-subjects", "[]", "/repository"],
+		["read-git-subjects", `[{"hash":"abcd","repositories":[1]}]`, "/repository"],
+		["read-content-file", "relative", "path"],
+		["read-content-file", "/root", "/absolute"],
+		["init", "extra"],
+		["check-config", "--config-dir"],
+		["show-template"],
+		["passwd", "extra"],
+		["simulate", "extra"],
+		["dot", "--project"],
+		["dump-context"],
+		["check-tool-descriptions", "--max-description-chars=garbage"],
+		["check-tool-descriptions", "--max-description-chars=2001"],
+		["check-tool-descriptions", "--max-description-chars=99999999999999999999999"],
+		["discover", "/root"],
+		["open", "one", "two"],
+		["export-html"],
+		["export-html", "nope"],
+		["export-html", "99999999999"],
+	];
+	foreach (commandLine; commandLines)
+	{
+		auto result = captureCommand(scratch.path, (output, errors) =>
+			runCommandLine("cydo" ~ commandLine.dup, errors));
+		assert(result.status == 2 && result.errors.length, commandLine.join(" "));
+	}
 }
