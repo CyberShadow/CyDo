@@ -2739,8 +2739,14 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	private Promise!string delegate(PermissionPrompt, PermissionEscalation) permissionRequestHandler_;
 	private ToolCallRuling delegate(ToolPermissionRequest) preToolUseHandler_;
 	private void delegate(string toolUseId) permissionRequestWithdrawnHandler_;
-	/// can_use_tool requests the CLI still awaits an answer to: request_id → tool_use_id.
-	private string[string] pendingPermissionRequests_;
+	private static struct PendingPermissionRequest
+	{
+		string toolUseId;
+		/// The CLI's request line, the source of the call's permission stages.
+		string rawLine;
+	}
+	/// can_use_tool requests the CLI still awaits an answer to, by request_id.
+	private PendingPermissionRequest[string] pendingPermissionRequests_;
 	/// Permission requests (can_use_tool and policy hook_callback) we have
 	/// answered and the CLI has yet to take the answer to:
 	/// request_id → tool_use_id. The CLI echoes each answer it takes (we
@@ -3760,8 +3766,10 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		auto requestId = envelope.request_id;
 		assert(requestId !in pendingPermissionRequests_,
 			"Claude repeated a pending can_use_tool request_id");
-		pendingPermissionRequests_[requestId] = envelope.request.tool_use_id;
-		emitPermissionStage(envelope.request.tool_use_id, ItemPermissionStage.asked);
+		pendingPermissionRequests_[requestId] = PendingPermissionRequest(
+			envelope.request.tool_use_id, rawLine);
+		emitPermissionStage(envelope.request.tool_use_id, ItemPermissionStage.asked,
+			rawLine);
 		// With the policy hook answering first, the CLI is left three reasons
 		// to ask: the hook said "ask", the classifier defers to a person, or
 		// one of its own safety checks (dangerous removals, sensitive files,
@@ -3779,10 +3787,10 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			allowForSession: false, denyReason: true);
 		permissionRequestHandler_(prompt, escalation).then((string decision) {
 			// Withdrawn or process exited while the decision was pending.
-			auto toolUseId = requestId in pendingPermissionRequests_;
-			if (toolUseId is null)
+			auto pending = requestId in pendingPermissionRequests_;
+			if (pending is null)
 				return;
-			auto answeredToolUseId = *toolUseId;
+			auto answeredToolUseId = pending.toolUseId;
 			pendingPermissionRequests_.remove(requestId);
 			answerPermissionRequest(requestId, answeredToolUseId, decision);
 		}).ignoreResult();
@@ -3956,15 +3964,17 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	{
 		assert(requestId !in answeredPermissionRequests_,
 			"Claude permission request answered twice");
-		if (!sendControlResponse(ClaudeControlResponse.success(requestId,
-			JSONFragment(answer))))
+		if (inputClosed)
 			return;
+		auto response = toJson(ClaudeControlResponse.success(requestId,
+			JSONFragment(answer)));
+		process.sendMessage(response);
 		answeredPermissionRequests_[requestId] = toolUseId;
-		emitPermissionStage(toolUseId, ItemPermissionStage.answered);
+		emitPermissionStage(toolUseId, ItemPermissionStage.answered, response);
 	}
 
 	private void emitPermissionStage(string toolUseId, ItemPermissionStage stage,
-		string rawLine = null)
+		string rawLine)
 	{
 		emitEvent(TranslatedEvent(toJson(ItemPermissionEvent("item/permission",
 			toolUseId, stage)), rawLine));
@@ -4077,12 +4087,12 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			emitPermissionStage(toolUseId, ItemPermissionStage.withdrawn, rawLine);
 			return;
 		}
-		auto toolUseId = requestId in pendingPermissionRequests_;
+		auto pending = requestId in pendingPermissionRequests_;
 		// Not a permission request: one we refused, the refusal crossing
 		// the cancellation.
-		if (toolUseId is null)
+		if (pending is null)
 			return;
-		auto withdrawn = *toolUseId;
+		auto withdrawn = pending.toolUseId;
 		pendingPermissionRequests_.remove(requestId);
 		withdrawPermissionRequest(withdrawn, rawLine);
 	}
@@ -4091,11 +4101,11 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	{
 		auto pending = pendingPermissionRequests_;
 		pendingPermissionRequests_ = null;
-		foreach (toolUseId; pending)
-			withdrawPermissionRequest(toolUseId);
+		foreach (request; pending)
+			withdrawPermissionRequest(request.toolUseId, request.rawLine);
 	}
 
-	private void withdrawPermissionRequest(string toolUseId, string rawLine = null)
+	private void withdrawPermissionRequest(string toolUseId, string rawLine)
 	{
 		emitPermissionStage(toolUseId, ItemPermissionStage.withdrawn, rawLine);
 		permissionRequestWithdrawnHandler_(toolUseId);
@@ -9464,11 +9474,14 @@ unittest
 	auto session = new ClaudeCodeSession("claude", null, ["sh", "-c",
 		"IFS= read -r initialize; exec cat >&2"]);
 	auto decision = new Promise!string;
-	string[] stages, withdrawn, stdinLines;
+	string[] stages, sources, withdrawn, stdinLines;
 	int[] statuses;
 	session.onOutput = (TranslatedEvent event) {
 		if (translatedEventHead(event.translated).type == "item/permission")
+		{
 			stages ~= event.translated;
+			sources ~= event.raw;
+		}
 	};
 	session.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation escalation) {
 		return decision;
@@ -9476,9 +9489,11 @@ unittest
 	session.onToolPermissionRequestWithdrawn = (string id) { withdrawn ~= id; };
 	session.onStderr = (string line) { stdinLines ~= line; };
 	session.onExit = (int status) { statuses ~= status; };
-	session.translateLiveLine(`{"type":"control_request","request_id":"pending","request":`
-		~ `{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_1","input":{}}}`);
+	enum request = `{"type":"control_request","request_id":"pending","request":`
+		~ `{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_1","input":{}}}`;
+	session.translateLiveLine(request);
 	assert(stages == [toJson(ItemPermissionEvent("item/permission", "toolu_1", ItemPermissionStage.asked))]);
+	assert(sources == [request]);
 
 	session.kill();
 	assert(session.alive && session.canKill);
@@ -9492,6 +9507,7 @@ unittest
 		toJson(ItemPermissionEvent("item/permission", "toolu_1", ItemPermissionStage.asked)),
 		toJson(ItemPermissionEvent("item/permission", "toolu_1", ItemPermissionStage.withdrawn)),
 	]);
+	assert(sources == [request, request]);
 	assert(stdinLines.length == 0 && session.answeredPermissionRequests_.length == 0);
 }
 
