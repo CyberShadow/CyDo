@@ -6,15 +6,8 @@ import std.exception : enforce;
 import std.format : format;
 
 import cydo.domain.task_types.definition : SingletonDef, TaskTypeDef, UserEntryPointDef, byName, isUserFacingType;
+public import cydo.domain.task_types.definition : TaskAudience;
 import cydo.domain.tasks.model : TaskData, isHistoryCopyRelation;
-
-/// Who a task's conversation is with.
-enum TaskAudience
-{
-	userFacing, /// A person converses with it.
-	singleton,  /// Other tasks send requests to this service task.
-	agentic,    /// System-spawned work.
-}
 
 /// Identify the actual singleton instance, using its entry point.
 inout(SingletonDef)* singletonOf(ref const TaskData td, inout SingletonDef[] singletons)
@@ -130,7 +123,7 @@ unittest // Launch prompt helpers enable guidance for the shipped integrator sin
 		auto statusFile = statusFilePromptVar(def, audience == TaskAudience.userFacing,
 			audience == TaskAudience.singleton, output);
 		return loadTaskTypeSystemPrompt(def, config.types, type, dirs,
-			audience == TaskAudience.userFacing, false, output, statusFile: statusFile);
+			audience, false, output, statusFile: statusFile);
 	}
 
 	auto integrator = render("integrator", "integrator");

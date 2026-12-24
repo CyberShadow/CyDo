@@ -574,7 +574,7 @@ version (unittest)
 {
 	import cydo.domain.tasks.model : statusFilePromptVar;
 	import cydo.domain.task_types.definition : TaskTypeConfig, buildTaskGuidancePromptVars,
-		isUserFacingType, loadTaskTypeSystemPrompt, promptTemplateSource, renderContinuationPrompt,
+		isUserFacingType, loadTaskTypeSystemPrompt, TaskAudience, promptTemplateSource, renderContinuationPrompt,
 		renderPrompt, renderSystemPromptMaster, resolveAgent, resolveModelClass, substituteVars;
 	private string renderStrictExample(string source, string[string] variables)
 	{
@@ -644,10 +644,12 @@ version (unittest)
 		{
 			auto name = role.name;
 			bool userFacing = isUserFacingType(catalog.types, catalog.entryPoints, name);
-			auto statusFile = statusFilePromptVar(role, userFacing,
-				catalog.singletons.any!(s => s.task_type == name), outputFile);
+			bool singleton = catalog.singletons.any!(s => s.task_type == name);
+			auto audience = singleton ? TaskAudience.singleton
+				: userFacing ? TaskAudience.userFacing : TaskAudience.agentic;
+			auto statusFile = statusFilePromptVar(role, userFacing, singleton, outputFile);
 			auto vars = buildTaskGuidancePromptVars(catalog.types, name, catalog.singletons,
-				userFacing, suggestions, dirs, outputFile, ["tid": tid], statusFile: statusFile);
+				audience, suggestions, dirs, outputFile, ["tid": tid], statusFile: statusFile);
 			vars["tid"] = tid;
 			vars["task_type"] = name;
 			vars["output_file"] = outputFile;
@@ -656,7 +658,7 @@ version (unittest)
 				? renderStrictExample(promptTemplateSource(dirs, role.system_prompt_template), vars)
 				: "";
 			auto rendered = loadTaskTypeSystemPrompt(role, catalog.types, name, dirs,
-				userFacing, suggestions, outputFile,
+				audience, suggestions, outputFile,
 				["tid": tid], catalog.singletons, statusFile: statusFile);
 			assert(rendered == renderSystemPromptMaster(name, dirs, vars), name);
 			auto firstText = vars["role_prompt"].strip;

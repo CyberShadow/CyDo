@@ -153,7 +153,7 @@ final class TaskSettings
 					auto statusFile = statusFilePromptVar(patched, audience == TaskAudience.userFacing,
 						audience == TaskAudience.singleton, output);
 					loadTaskTypeSystemPrompt(def, types, td.taskType, dirs,
-						audience == TaskAudience.userFacing, config.suggestions, output,
+						audience, config.suggestions, output,
 						extraVars: ["tid": td.tid.to!string], singletons: singletons,
 						sourceOverride: replacement.system_prompt_template,
 						statusFile: statusFile);

@@ -15494,7 +15494,7 @@ unittest
 {
 	import cydo.agent.resolver : createConfiguredAgent;
 	import cydo.domain.agents.pool_selection : PoolAllocator;
-	import cydo.domain.task_types.definition : loadTaskTypeSystemPrompt;
+	import cydo.domain.task_types.definition : loadTaskTypeSystemPrompt, TaskAudience;
 	import cydo.mcp.tools : CydoToolsImpl, TaskSpec;
 	import cydo.protocol : PoolStrategy;
 	import cydo.runtime.config : AgentConfig, AgentDriver, AgentPoolConfig, CydoConfig, PoolSpec;
@@ -15537,7 +15537,7 @@ unittest
 	backend.host_.taskSystemPromptForMessage = (const TaskData* task, const(TaskTypeDef)* type, Nullable!string) {
 		auto agent = createConfiguredAgent(config, task.agentName);
 		return agent.supportsDeveloperPrompt ? null
-			: loadTaskTypeSystemPrompt(*type, fixture.taskTypes, type.name, [scratch.path], false, false);
+			: loadTaskTypeSystemPrompt(*type, fixture.taskTypes, type.name, [scratch.path], TaskAudience.agentic, false);
 	};
 
 	string[int] prompts;

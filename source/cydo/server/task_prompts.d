@@ -248,7 +248,7 @@ final class TaskPrompts
 		auto statusFile = statusFilePromptVar(patched, audience == TaskAudience.userFacing,
 			audience == TaskAudience.singleton, outputFile);
 		return loadTaskTypeSystemPrompt(def, taskTypes, def.name,
-			host.promptSearchPath(td.projectPath), audience == TaskAudience.userFacing,
+			host.promptSearchPath(td.projectPath), audience,
 			config.suggestions, outputFile,
 			extraVars: ["tid": td.tid.to!string], singletons: singletons, sourceOverride: sourceOverride,
 			sourceUsed: sourceUsed, statusFile: statusFile);

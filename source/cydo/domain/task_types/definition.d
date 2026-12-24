@@ -536,7 +536,7 @@ unittest
 	auto type = catalog.types.byName("configure");
 	assert(type !is null);
 	auto prompt = loadTaskTypeSystemPrompt(*type, catalog.types, "configure", [dirName(path)],
-		true, false, "/tasks/7/output.md", extraVars: ["tid": "7"]);
+		TaskAudience.userFacing, false, "/tasks/7/output.md", extraVars: ["tid": "7"]);
 	assert(prompt.canFind("AGENTS.md"), prompt);
 	assert(prompt.canFind("`/tasks/7`"), prompt);
 	assert(prompt.lineSplitter.canFind("Your CyDo task ID is 7."), prompt);
@@ -604,6 +604,14 @@ bool isUserFacingType(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] ent
 	string typeName)
 {
 	return (typeName in taskTypeChangeInteractiveSet(types, entryPoints)) !is null;
+}
+
+/// Who a task's conversation is with.
+enum TaskAudience
+{
+	userFacing, /// A person converses with it.
+	singleton,  /// Other tasks send requests to this service task.
+	agentic,    /// System-spawned work.
 }
 
 /// Returns true if the given type name is in the interactive cluster.
@@ -3802,14 +3810,14 @@ unittest
 
 /// Build the generated vars required by renderSystemPromptSource() for task guidance.
 string[string] buildTaskGuidancePromptVars(const(TaskTypeDef)[] allTypes, string typeName,
-	const(SingletonDef)[] singletons, bool userFacing, bool suggestions, string[] typesDirs = null,
+	const(SingletonDef)[] singletons, TaskAudience audience, bool suggestions, string[] typesDirs = null,
 	string outputFile = "", string[string] extraVars = null, string statusFile = "")
 {
 	import std.algorithm : any;
 	import std.path : buildPath, dirName;
 
 	bool hasStewards = singletons.any!(s => s.isSteward);
-	auto interactiveStr = userFacing ? "true" : "";
+	auto interactiveStr = audience == TaskAudience.userFacing ? "true" : "";
 	auto suggestionsStr = suggestions ? "true" : "";
 	auto stewardsStr = hasStewards ? "true" : "";
 	string stewardWorkflow;
@@ -3844,12 +3852,12 @@ string[string] buildTaskGuidancePromptVars(const(TaskTypeDef)[] allTypes, string
 
 /// Load a task type system prompt with generated task/mode/handoff guidance.
 string loadTaskTypeSystemPrompt(ref const TaskTypeDef def, const(TaskTypeDef)[] allTypes,
-	string typeName, string[] typesDirs, bool userFacing, bool suggestions, string outputFile = "",
+	string typeName, string[] typesDirs, TaskAudience audience, bool suggestions, string outputFile = "",
 	string[string] extraVars = null, const(SingletonDef)[] singletons = null,
 	Nullable!string sourceOverride = Nullable!string.init,
 	TaskTemplateSource* sourceUsed = null, string statusFile = "")
 {
-	auto vars = buildTaskGuidancePromptVars(allTypes, typeName, singletons, userFacing, suggestions,
+	auto vars = buildTaskGuidancePromptVars(allTypes, typeName, singletons, audience, suggestions,
 		typesDirs, outputFile, extraVars, statusFile);
 	foreach (k, v; extraVars)
 		vars[k] = v;
@@ -4145,24 +4153,24 @@ unittest // Steward singletons parse, demote via overlay, validate, and render g
 	caller.system_prompt_template = "system_prompts/role.md";
 
 	// No stewards: stewards.md is absent and nothing throws; stewards var is "".
-	auto noStewardVars = buildTaskGuidancePromptVars([role, caller], "caller", [ordinary], false, false, [baseDir]);
+	auto noStewardVars = buildTaskGuidancePromptVars([role, caller], "caller", [ordinary], TaskAudience.agentic, false, [baseDir]);
 	assert(noStewardVars["stewards"] == "");
 	auto renderedNoStewards = loadTaskTypeSystemPrompt(caller, [role, caller], "caller", [baseDir],
-		false, false, "", null, [ordinary]);
+		TaskAudience.agentic, false, "", null, [ordinary]);
 	assert(!renderedNoStewards.canFind("HAS_STEWARDS") && !renderedNoStewards.canFind("## Stewards"), renderedNoStewards);
 
 	// Stewards offered but stewards.md missing: throws PromptConfigException naming the file.
 	auto missingErr = collectException!PromptConfigException(
-		loadTaskTypeSystemPrompt(caller, [role, caller], "caller", [baseDir], false, false, "", null, [s1]));
+		loadTaskTypeSystemPrompt(caller, [role, caller], "caller", [baseDir], TaskAudience.agentic, false, "", null, [s1]));
 	assert(missingErr !is null && missingErr.msg.canFind("system_prompts/stewards.md"),
 		missingErr is null ? "expected PromptConfigException" : missingErr.msg);
 
 	// Shipped stewards.md present: renders workflow and sets stewards == "true".
 	write(buildPath(baseDir, "system_prompts", "stewards.md"), "Shipped steward workflow.");
-	auto stewardVars = buildTaskGuidancePromptVars([role, caller], "caller", [s1], false, false, [baseDir]);
+	auto stewardVars = buildTaskGuidancePromptVars([role, caller], "caller", [s1], TaskAudience.agentic, false, [baseDir]);
 	assert(stewardVars["stewards"] == "true");
 	auto renderedWithSteward = loadTaskTypeSystemPrompt(caller, [role, caller], "caller", [baseDir],
-		false, false, "", null, [s1]);
+		TaskAudience.agentic, false, "", null, [s1]);
 	assert(renderedWithSteward.canFind("Role HAS_STEWARDS"), renderedWithSteward);
 	assert(renderedWithSteward.canFind("Shipped steward workflow."), renderedWithSteward);
 
@@ -4170,7 +4178,7 @@ unittest // Steward singletons parse, demote via overlay, validate, and render g
 	write(buildPath(userDir, "system_prompts", "stewards.md"),
 		"User steward workflow{% if interactive %} (interactive){% endif %} dir={{output_dir}}.");
 	auto renderedOverride = loadTaskTypeSystemPrompt(caller, [role, caller], "caller", [userDir, baseDir],
-		true, false, "/tmp/task/output.md", null, [s1]);
+		TaskAudience.userFacing, false, "/tmp/task/output.md", null, [s1]);
 	assert(renderedOverride.canFind("User steward workflow (interactive) dir=/tmp/task.")
 		&& !renderedOverride.canFind("{%") && !renderedOverride.canFind("{{output_dir}}")
 		&& !renderedOverride.canFind("Shipped steward workflow."), renderedOverride);
@@ -4193,12 +4201,12 @@ unittest // Shipped defs with steward type and an overlay steward singleton rout
 	foreach (ref def; shipped.types)
 	{
 		auto offered = singletonsOfferedTo(shipped.types, shipped.entryPoints, shipped.singletons, def.name);
-		auto vars = buildTaskGuidancePromptVars(shipped.types, def.name, offered, false, false, [defsDir]);
+		auto vars = buildTaskGuidancePromptVars(shipped.types, def.name, offered, TaskAudience.agentic, false, [defsDir]);
 		assert(!vars["generated_guidance"].canFind("## Stewards"), def.name);
 	}
 
 	auto overseeWithout = loadTaskTypeSystemPrompt(*shipped.types.byName("oversee"), shipped.types,
-		"oversee", [defsDir], false, false, "/tmp/out/output.md", null,
+		"oversee", [defsDir], TaskAudience.agentic, false, "/tmp/out/output.md", null,
 		singletonsOfferedTo(shipped.types, shipped.entryPoints, shipped.singletons, "oversee"));
 	assert(!overseeWithout.canFind("Consult stewards"), overseeWithout);
 	assert(overseeWithout.canFind("Your only levers are sub-tasks and Ask."), overseeWithout);
@@ -4223,7 +4231,7 @@ unittest // Shipped defs with steward type and an overlay steward singleton rout
 	{
 		auto offered = singletonsOfferedTo(withSteward.types, withSteward.entryPoints,
 			withSteward.singletons, included);
-		auto vars = buildTaskGuidancePromptVars(withSteward.types, included, offered, false, false, [defsDir]);
+		auto vars = buildTaskGuidancePromptVars(withSteward.types, included, offered, TaskAudience.agentic, false, [defsDir]);
 		assert(vars["generated_guidance"].canFind("## Stewards")
 			&& vars["generated_guidance"].canFind("### docs_steward"), included);
 	}
@@ -4233,12 +4241,12 @@ unittest // Shipped defs with steward type and an overlay steward singleton rout
 	{
 		auto offered = singletonsOfferedTo(withSteward.types, withSteward.entryPoints,
 			withSteward.singletons, excluded);
-		auto vars = buildTaskGuidancePromptVars(withSteward.types, excluded, offered, false, false, [defsDir]);
+		auto vars = buildTaskGuidancePromptVars(withSteward.types, excluded, offered, TaskAudience.agentic, false, [defsDir]);
 		assert(!vars["generated_guidance"].canFind("## Stewards"), excluded);
 	}
 
 	auto overseeWith = loadTaskTypeSystemPrompt(*withSteward.types.byName("oversee"), withSteward.types,
-		"oversee", [defsDir], false, false, "/tmp/out/output.md", null,
+		"oversee", [defsDir], TaskAudience.agentic, false, "/tmp/out/output.md", null,
 		singletonsOfferedTo(withSteward.types, withSteward.entryPoints, withSteward.singletons, "oversee"));
 	import std.string : indexOf;
 	assert(overseeWith.canFind("Consult stewards") && overseeWith.canFind("steward follow-ups"), overseeWith);
@@ -4274,7 +4282,7 @@ unittest
 			"Implement the requested change."),
 	];
 
-	auto rendered = loadTaskTypeSystemPrompt(def, [parent, def], "parent", [tmp], false, false,
+	auto rendered = loadTaskTypeSystemPrompt(def, [parent, def], "parent", [tmp], TaskAudience.agentic, false,
 		buildPath(tmp, "out", "result.md"), ["custom": "value"]);
 	assert(rendered.canFind("MASTER"), rendered);
 	assert(rendered.canFind("Role prompt value"), rendered);
@@ -4288,6 +4296,7 @@ unittest // The shipped master renders sections in order and teaches suggestion 
 	import std.file : readText;
 	import std.path : dirName;
 	import std.string : endsWith, indexOf, startsWith;
+	import std.typecons : tuple;
 
 	auto config = loadTaskTypes(packagedTaskTypesPath());
 	auto defsDir = dirName(packagedTaskTypesPath());
@@ -4296,7 +4305,7 @@ unittest // The shipped master renders sections in order and teaches suggestion 
 	auto role = substituteVars(readText(buildPath(defsDir, def.system_prompt_template)),
 		["output_file": output, "output_dir": dirName(output)]);
 
-	auto enabled = loadTaskTypeSystemPrompt(def, config.types, def.name, [defsDir], true, true, output);
+	auto enabled = loadTaskTypeSystemPrompt(def, config.types, def.name, [defsDir], TaskAudience.userFacing, true, output);
 	assert(enabled.startsWith(role.strip), enabled);
 	assert(!enabled.canFind("\n\n\n"), enabled);
 	assert(enabled.endsWith("\n") && !enabled.endsWith("\n\n"), enabled);
@@ -4313,7 +4322,8 @@ unittest // The shipped master renders sections in order and teaches suggestion 
 	auto expectedDisabled = enabled[0 .. suggestionsBoundary] ~ "\n";
 	assert(!expectedDisabled.canFind("## Suggesting Replies"), expectedDisabled);
 	assert(!expectedDisabled.canFind("<suggestion"), expectedDisabled);
-	foreach (flags; [[false, true], [true, false], [false, false]])
+	foreach (flags; [tuple(TaskAudience.agentic, true), tuple(TaskAudience.userFacing, false),
+		tuple(TaskAudience.agentic, false)])
 	{
 		auto disabled = loadTaskTypeSystemPrompt(def, config.types, def.name, [defsDir],
 			flags[0], flags[1], output);
@@ -4339,7 +4349,8 @@ unittest
 			foreach (suggestions; [false, true])
 			{
 				auto rendered = loadTaskTypeSystemPrompt(def, catalog.types, def.name, [dirName(path)],
-					interactive, suggestions, singletons: singletons);
+					interactive ? TaskAudience.userFacing : TaskAudience.agentic, suggestions,
+					singletons: singletons);
 				auto firstHeading = singletons.length > 0
 					? "## CyDo Task And Tool Guidance" : "## Linking Local Files";
 				assert(rendered.startsWith(firstHeading), rendered);
@@ -4365,11 +4376,11 @@ unittest
 	auto dirs = [scratch.path];
 
 	auto error = collectException!PromptConfigException(
-		loadTaskTypeSystemPrompt(def, [def], def.name, dirs, false, false));
+		loadTaskTypeSystemPrompt(def, [def], def.name, dirs, TaskAudience.agentic, false));
 	assert(error !is null);
 	assert(error.msg.canFind(def.system_prompt_template), error.msg);
 
-	auto rendered = loadTaskTypeSystemPrompt(def, [def], def.name, dirs, false, false,
+	auto rendered = loadTaskTypeSystemPrompt(def, [def], def.name, dirs, TaskAudience.agentic, false,
 		sourceOverride: Nullable!string(""));
 	assert(rendered == "Master: ", rendered);
 }
@@ -4394,7 +4405,7 @@ unittest // The shipped master omits the guidance heading when generated_guidanc
 		readText(buildPath(defsDir, "system_prompts", "master", "task_links.md")).strip,
 	].join("\n\n") ~ "\n";
 
-	auto rendered = loadTaskTypeSystemPrompt(def, config.types, def.name, [defsDir], false, false, output);
+	auto rendered = loadTaskTypeSystemPrompt(def, config.types, def.name, [defsDir], TaskAudience.agentic, false, output);
 	assert(rendered == expected, rendered);
 	assert(!rendered.canFind("## CyDo Task And Tool Guidance"), rendered);
 }
@@ -4415,7 +4426,7 @@ unittest // Master sections support layered overrides, nested includes, and fail
 	write(buildPath(overlay.path, "role.md"), "Role text\n");
 	string render(string guidance = "")
 	{
-		return loadTaskTypeSystemPrompt(def, [def], def.name, dirs, true, false,
+		return loadTaskTypeSystemPrompt(def, [def], def.name, dirs, TaskAudience.userFacing, false,
 			extraVars: ["generated_guidance": guidance]);
 	}
 
@@ -4482,11 +4493,11 @@ unittest // The shipped master renders the status section only for a supplied pa
 	auto taskDir = TestDir("status-master");
 	auto path = buildPath(taskDir.path, "STATUS.md");
 
-	auto enabled = loadTaskTypeSystemPrompt(def, config.types, def.name, dirs, false, false,
+	auto enabled = loadTaskTypeSystemPrompt(def, config.types, def.name, dirs, TaskAudience.agentic, false,
 		outputFile: buildPath(dirName(path), "output.md"), statusFile: path);
 	assert(enabled.canFind("## Status File\n\nKeep a short Markdown status in `" ~ path ~ "`"), enabled);
 
-	auto disabled = loadTaskTypeSystemPrompt(def, config.types, def.name, dirs, false, false,
+	auto disabled = loadTaskTypeSystemPrompt(def, config.types, def.name, dirs, TaskAudience.agentic, false,
 		outputFile: buildPath(dirName(path), "output.md"), statusFile: "");
 	assert(!disabled.canFind("## Status File") && !disabled.canFind(path), disabled);
 }
@@ -4506,7 +4517,7 @@ unittest // A project's status section replaces the shipped section in the share
 	auto def = *config.types.byName("plan");
 	auto dirs = [projectDefs, dirName(packagedTaskTypesPath())];
 	auto path = buildPath(project.path, "STATUS.md");
-	auto rendered = loadTaskTypeSystemPrompt(def, config.types, def.name, dirs, false, false,
+	auto rendered = loadTaskTypeSystemPrompt(def, config.types, def.name, dirs, TaskAudience.agentic, false,
 		outputFile: buildPath(dirName(path), "output.md"), statusFile: path);
 	assert(rendered.canFind("Project progress goes in " ~ path ~ "."), rendered);
 	assert(!rendered.canFind("## Status File"), rendered);
@@ -4531,16 +4542,16 @@ unittest // System prompt role templates and master sections receive task_type.
 	auto commitsText = readText(buildPath(defsDir, "system_prompts", "master", "commits.md")).strip;
 
 	auto planBaseline = loadTaskTypeSystemPrompt(planDef, catalog.types, planDef.name, [defsDir],
-		true, false, "/tmp/result.md");
+		TaskAudience.userFacing, false, "/tmp/result.md");
 	auto reviewBaseline = loadTaskTypeSystemPrompt(reviewDef, catalog.types, reviewDef.name, [defsDir],
-		true, false, "/tmp/result.md");
+		TaskAudience.userFacing, false, "/tmp/result.md");
 	assert(planBaseline.canFind("\n\n" ~ commitsText ~ "\n\n"), planBaseline);
 	assert(reviewBaseline.canFind("\n\n" ~ commitsText ~ "\n\n"), reviewBaseline);
 
 	auto planRendered = loadTaskTypeSystemPrompt(planDef, catalog.types, planDef.name, dirs,
-		true, false, "/tmp/result.md");
+		TaskAudience.userFacing, false, "/tmp/result.md");
 	auto reviewRendered = loadTaskTypeSystemPrompt(reviewDef, catalog.types, reviewDef.name, dirs,
-		true, false, "/tmp/result.md");
+		TaskAudience.userFacing, false, "/tmp/result.md");
 	assert(planRendered == planBaseline.replace(commitsText, "ONLY_FOR_PLAN"), planRendered);
 	assert(reviewRendered == reviewBaseline.replace("\n\n" ~ commitsText, ""), reviewRendered);
 
@@ -4549,7 +4560,7 @@ unittest // System prompt role templates and master sections receive task_type.
 	auto localFiles = readText(buildPath(defsDir, "system_prompts", "master", "local_files.md")).strip;
 	auto taskLinks = readText(buildPath(defsDir, "system_prompts", "master", "task_links.md")).strip;
 	auto customRendered = loadTaskTypeSystemPrompt(customDef, [customDef], customDef.name, dirs,
-		false, false);
+		TaskAudience.agentic, false);
 	assert(customRendered == ["Role for custom_role", localFiles, taskLinks].join("\n\n") ~ "\n",
 		customRendered);
 }
@@ -4581,7 +4592,7 @@ unittest
 	auto def = TaskTypeDef(name: "implement", system_prompt_template: "role.md");
 
 	auto error = collectException!PromptConfigException(
-		loadTaskTypeSystemPrompt(def, [def], def.name, [scratch.path], false, false));
+		loadTaskTypeSystemPrompt(def, [def], def.name, [scratch.path], TaskAudience.agentic, false));
 	assert(error !is null);
 	assert(error.msg.canFind("system prompt master template"), error.msg);
 	assert(error.msg.canFind(buildPath(scratch.path, "system_prompts", "master.md")), error.msg);
