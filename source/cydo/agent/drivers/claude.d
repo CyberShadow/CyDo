@@ -14210,6 +14210,8 @@ package(cydo) struct ClaudeTaskNotification
 	string task_id;
 	@JSONOptional string run_id;
 	@JSONOptional string tool_use_id;
+	// Repeats the description from task_started.
+	@JSONOptional string description;
 	string status;
 	@JSONOptional string output_file;
 	@JSONOptional string summary;
@@ -14312,6 +14314,16 @@ unittest
 	assert(translateClaudeEventInner(`{"type":"system","subtype":"task_notification","task_id":"a2",`
 		~ `"run_id":"r","tool_use_id":"toolu_1","status":"completed","uuid":"u","session_id":"s"}`, "claude")
 		== `{"type":"task/notification","task_id":"a2","run_id":"r","tool_use_id":"toolu_1","status":"completed"}`);
+}
+
+unittest
+{
+	auto translated = normalizeTaskNotification(
+		`{"type":"system","subtype":"task_notification","task_id":"afd84e8c58a6dd51e",`
+		~ `"run_id":"0my1wi0xw-177c99c1","description":"Test background WaitUntil",`
+		~ `"tool_use_id":"toolu_mock_00001","status":"completed"}`);
+	auto event = jsonParse!TaskNotificationEvent(translated);
+	assert(!event.extras.json.length, translated);
 }
 
 unittest
