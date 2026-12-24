@@ -6,6 +6,7 @@ import {
   lastTaskTool,
   observeTaskResultItems,
   observeSelectionHistory,
+  retainCompletedChildHistory,
   waitForLatestTaskResultEvent,
   openTask,
   waitForTaskResultItem,
@@ -85,6 +86,13 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
   }).toPass();
 
   await expect.poll(() => selectionHistory.returnedFrom(childTid)).toBe(true);
+
+  await retainCompletedChildHistory(
+    page,
+    childTid!,
+    "initial-result",
+    reloadEvents,
+  );
 
   const doneCountBeforeFollowUpAsk = await currentMessageList(page)
     .getByText("Done.", { exact: true })

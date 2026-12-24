@@ -363,3 +363,24 @@ export async function observeSelectionHistory(page: Page) {
     },
   };
 }
+
+// Exit ends the subscription. Load the child history before returning to the parent.
+export async function retainCompletedChildHistory(
+  page: Page,
+  tid: number,
+  reply: string,
+  reloadEvents: TaskReloadEventLike[],
+): Promise<void> {
+  await expect
+    .poll(() =>
+      reloadEvents.some((event) => event.tid === tid && event.reason === "exit"),
+    )
+    .toBe(true);
+  await openTask(page, tid);
+  await expect(
+    currentMessageList(page)
+      .locator('[data-testid="assistant-text"]')
+      .getByText(reply, { exact: true }),
+  ).toBeVisible();
+  await openTask(page, 1);
+}

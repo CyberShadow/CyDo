@@ -1,4 +1,8 @@
 import { test, expect, enterSession, sendMessage } from "./fixtures";
+import {
+  observeTaskReloadEvents,
+  retainCompletedChildHistory,
+} from "./ask-answer-helpers";
 import type { Page } from "./fixtures";
 import type { AgnosticEvent, TaskEventEnvelope } from "../../web/src/protocol";
 
@@ -11,6 +15,7 @@ test("Follow-up from parent renders body as Markdown (live and after reload)", a
   agentType,
 }) => {
   const events = observeTaskEvents(page);
+  const reloadEvents = observeTaskReloadEvents(page);
   await enterSession(page);
 
   // Create a sub-task that completes normally.
@@ -38,6 +43,8 @@ test("Follow-up from parent renders body as Markdown (live and after reload)", a
       .getByText("Done.", { exact: true })
       .last(),
   ).toBeVisible();
+
+  await retainCompletedChildHistory(page, 2, "initial-result", reloadEvents);
 
   // Parent asks the completed child (tid=2) with a Markdown-formatted message.
   const askStart = events.length;
