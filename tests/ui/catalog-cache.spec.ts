@@ -241,10 +241,11 @@ function expectResumed(sockets: AppSocket[]) {
 }
 
 /** A load without the cache: a full list, no resume. */
-function expectFullList(socket: AppSocket) {
+async function expectFullList(socket: AppSocket) {
   expect(socket.url.searchParams.has("catalog_epoch")).toBe(false);
   expect(socket.url.searchParams.has("catalog_key")).toBe(false);
-  expect(framesOfType(socket, "tasks_list")).not.toHaveLength(0);
+  // A socket is recorded when it is dialed, before its list arrives.
+  await receivedReply(socket, "tasks_list");
   expect(framesOfType(socket, "tasks_resume")).toHaveLength(0);
 }
 
@@ -408,7 +409,7 @@ async function expectLogoutPurges(page: Page, button: string) {
   // The marker for the old key does not block the new session's cache.
   const after = await cachedManifest(page);
   expect(after.keyId).not.toBe(before.keyId);
-  expectFullList(sockets[seen]!);
+  await expectFullList(sockets[seen]!);
 }
 
 passwordTest(
@@ -622,7 +623,7 @@ test("the page loads fully when the database cannot be opened", async ({
     await expectSidebar(page, ["Loaded without storage"]);
   }
   expect(sockets).toHaveLength(2);
-  for (const socket of sockets) expectFullList(socket);
+  for (const socket of sockets) await expectFullList(socket);
 });
 
 test("an unreadable snapshot makes the page reconnect once and load fully", async ({
@@ -642,7 +643,7 @@ test("an unreadable snapshot makes the page reconnect once and load fully", asyn
   await expectSidebar(page, ["Recovered task"]);
   await expect.poll(() => sockets.length).toBe(2);
   expect(sockets[0]!.url.searchParams.has("catalog_key")).toBe(true);
-  expectFullList(sockets[1]!);
+  await expectFullList(sockets[1]!);
   // The full list replaces the discarded cache, which then loads.
   await cachedManifest(page);
   expect(sockets).toHaveLength(2);
@@ -670,7 +671,7 @@ test("an unreadable roots record makes the page reconnect once and load fully", 
   await expect.poll(() => sockets.length).toBe(2);
   await expectSidebar(page, ["Recovered from roots"]);
   expect(sockets[0]!.url.searchParams.has("catalog_key")).toBe(true);
-  expectFullList(sockets[1]!);
+  await expectFullList(sockets[1]!);
   await cachedManifest(page);
   expect(sockets).toHaveLength(2);
 
@@ -764,8 +765,7 @@ async function stalledLoad(page: Page, load: () => Promise<unknown>) {
         (window as unknown as { releaseDecrypt: () => void }).releaseDecrypt();
       });
       await expect.poll(() => sockets.length).toBe(2);
-      await receivedReply(sockets[1]!, "tasks_list");
-      expectFullList(sockets[1]!);
+      await expectFullList(sockets[1]!);
       await expect(page.locator(".sidebar-loading-item")).toHaveCount(0);
     },
   };
