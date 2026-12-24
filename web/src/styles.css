@@ -4376,6 +4376,9 @@ dialog.modal::backdrop {
 .agent-dialog-form .task-settings-error {
   margin-top: 6px;
 }
+.agent-dialog-form > .task-settings-error {
+  margin-bottom: 16px;
+}
 /* The native picker icons follow the color scheme, not the text color. */
 .agent-dialog-form input[type^="date"] {
   color-scheme: dark;
