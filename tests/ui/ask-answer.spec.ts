@@ -313,6 +313,15 @@ test("Idle waiting row shows its event in View source", async ({
       `call task research call held-question-test ${releasePath}`,
     );
 
+    // The page follows focus hints and only stays subscribed to tasks it
+    // renders. Child 4 finishes after every hint away from task 2.
+    await expect(
+      page
+        .locator('.sidebar-item[data-tid="4"]')
+        .locator(".task-type-icon.completed, .task-type-icon.resumable"),
+    ).toBeVisible();
+    await openTask(page, 2);
+
     const { tid: parent, event } = await waitForTaskEvent(
       events,
       ({ event }) =>
