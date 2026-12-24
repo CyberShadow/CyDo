@@ -281,6 +281,37 @@ struct BackgroundWork
 	string description;
 }
 
+struct ToolAdmissionRequest
+{
+	string toolUseId;
+	string nativeResourceId;
+	ToolAdmissionCancellation cancellation;
+}
+
+final class ToolAdmissionCancellation
+{
+	void delegate() onCancel;
+	bool delegate() canSend;
+
+	bool maySend() { return canSend is null || canSend(); }
+
+	void cancel()
+	{
+		auto callback = onCancel;
+		onCancel = null;
+		if (callback !is null)
+			callback();
+	}
+}
+
+alias ToolAdmission = Promise!void delegate(ToolAdmissionRequest);
+
+interface ToolAdmissionSession : AgentSession
+{
+	@property void onToolAdmission(ToolAdmission callback);
+	Promise!void admitTool(ToolAdmissionRequest request);
+}
+
 struct AgentDialog
 {
 	string id;
@@ -853,6 +884,8 @@ interface AgentSession
 	/// Whether backgroundWork reports native jobs that outlive their tool call or turn.
 	/// Callers may only read backgroundWork when this capability is true.
 	@property bool backgroundWorkObservable();
+	/// Whether CyDo calls can wait for their results in this session.
+	@property bool toolCallWaitUnbounded();
 
 	@property const(BackgroundWork)[] backgroundWork();
 }

@@ -8,12 +8,12 @@ import cydo.mcp : McpName, McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : TaskResult;
 
 private enum string mailboxDescription =
-	"Your inbox holds sub-task results, replies and questions. All waiting Task, Ask, Answer and Request calls "
-	~ "return together with inbox entries in `events`. Batches match their Task, and replies match their Ask or Request by qid. "
-	~ "Events go to that call if it is still waiting, or to the oldest waiting call. `result` has status `in_progress` when a call's "
-	~ "own work continues. `interruption` explains Background or when a parallel call got the events. Handle every event, keep batch tids and qids, and never resend pending work. "
-	~ "Question failures are tool errors. When idle you get one system message. Ending your turn with work "
-	~ "outstanding leaves the task waiting for it.";
+	"All waiting Task, Ask, Answer and Request calls return together with inbox entries in `events`. "
+	~ "Match batches by Task and replies by qid. Events go to the matching waiting call or the oldest waiter. "
+	~ "`result` has status `in_progress` if its work continues. `interruption` explains Background or parallel delivery. "
+	~ "Handle each event, keep tids and qids, and never resend pending work. Question failures are tool errors. "
+	~ "Idle tasks get one system message. Ending your turn with work outstanding leaves the task waiting for it. "
+	~ "Call these tools alone in a message. If an immediate reply says to end your turn, do so.";
 
 private enum string owedQuestionDescription =
 	"If you owe the target an answer to a question it sent you, this call is refused. "
@@ -37,9 +37,10 @@ package(cydo) bool isCarrierTool(string name)
 }
 
 enum string taskToolDescription =
-	"Start autonomous sub-tasks and get their output. Session instructions describe task types. Each child "
+	"Start sub-tasks. Session instructions describe task types. Each child "
 	~ "appears in the task tree and its `tid` opens it. Use Ask with that `tid` to follow up.\n\n"
-	~ "All children in a batch start before the call waits. After all finish, the batch gives one result per "
+	~ "Children that share your worktree start once you wait in a CyDo call or end your turn. "
+	~ "You resume when they wait or finish. Each batch returns one result per "
 	~ "child in request order, with its `tid` and output path when available. Task is refused if your running "
 	~ "background work would overlap another writer in the same worktree.\n\n"
 	~ mailboxDescription ~ "\n\n"
@@ -63,6 +64,8 @@ enum string answerToolDescription =
 	~ "If you still wait for a Task batch or a reply to your own question and owe no other question you have "
 	~ "received, Answer waits like Ask. Otherwise it returns `status: \"delivered\"` at once. "
 	~ "A waiting Answer reports `result` with status `complete` alongside its events. "
+	~ "Tasks sharing your worktree cannot run until you wait or end your turn. Answer any other questions "
+	~ "you owe or end your turn promptly. "
 	~ "While background work you started is running and other tasks share your worktree, Answer is refused "
 	~ "like Task and Ask.\n\n"
 	~ mailboxDescription;

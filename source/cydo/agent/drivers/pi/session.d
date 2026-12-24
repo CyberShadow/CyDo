@@ -2014,6 +2014,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, AgentDialogSess
 	@property bool inputClosed() { return connection.inputClosed(); }
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	@property bool backgroundWorkObservable() { return false; }
+	@property bool toolCallWaitUnbounded() { return true; }
 	@property const(BackgroundWork)[] backgroundWork() { return []; }
 	@property bool startupSettled() { return reachedRunning; }
 	@property string startupFailure() { return startupError; }
@@ -3679,6 +3680,20 @@ version (unittest)
 			assert(test.countEvents("turn/result") == (startedCompaction ? 1 : 0));
 			assert(test.countEvents("session/compacted") == 0);
 		}
+	}
+
+	@("Pi process death settles a written prompt that has no reply")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		size_t rejected;
+		test.send("unanswered").then((AgentSubmissionReceipt) { assert(false, "A dead process accepted a prompt"); },
+			(Exception) { ++rejected; }).ignoreResult();
+		drainNextTicks();
+		assert(test.command.type == "prompt" && test.command.message == "unanswered" && rejected == 0);
+		test.exit(137);
+		assert(rejected == 1);
 	}
 
 	@("Pi emits settlement once and waits for abort before closing stdin")

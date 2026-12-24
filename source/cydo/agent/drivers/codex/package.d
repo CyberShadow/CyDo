@@ -3704,6 +3704,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 
 	// Not tracked: a command outliving its turn reports to the UI only.
 	@property bool backgroundWorkObservable() { return false; }
+	@property bool toolCallWaitUnbounded() { return true; }
 	@property const(BackgroundWork)[] backgroundWork()
 	{
 		return null;
@@ -4418,6 +4419,7 @@ string buildConfigOverride(int tid, SessionConfig config)
 	// Note: features.code_mode=false is insufficient — model tool_mode metadata
 	// ("code_mode_only") overrides the feature flag; this per-namespace knob wins.
 	overrides["features.code_mode.direct_only_tool_namespaces"] = JSONFragment(`["mcp__cydo"]`);
+	overrides["features.code_mode_only_strict_3p_tools"] = JSONFragment("false");
 
 	// If CYDO_CODEX_COMPACT_LIMIT is set (test-only), override compaction threshold.
 	auto compactLimit = environment.get("CYDO_CODEX_COMPACT_LIMIT", "");
@@ -4463,6 +4465,9 @@ unittest
 	auto overrides = jsonParse!(JSONFragment[string])(buildConfigOverride(31, config));
 	auto server = jsonParse!McpServerConfig(overrides["mcp_servers.cydo"].json);
 	assert(server.required && server.default_tools_approval_mode == "approve");
+	assert(overrides["features.code_mode_only_strict_3p_tools"].json == "false");
+	assert(jsonParse!(JSONFragment[string])(overrides["mcp_servers.cydo"].json)
+		["supports_parallel_tool_calls"].json == "false");
 	assert(jsonParse!(string[string])(server.env["CYDO_TOOL_PLACEHOLDERS"])
 		== config.toolPlaceholders);
 	foreach (key; ["CYDO_CREATABLE_TYPES", "CYDO_SWITCHMODES", "CYDO_HANDOFFS", "CYDO_SINGLETONS"])
@@ -5629,6 +5634,19 @@ unittest
 	test.server.confirmedExit(42);
 	drainNextTicksAndDueTimers();
 	assert(test.rejections.length == 1 && test.order == ["result", "successor", "exit"], toJson(test.order));
+}
+
+@("Codex process death settles the unanswered and the queued submission")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCodexEchoOrder;
+	test.submit("next");
+	assert(test.order.length == 0 && test.rejections.length == 0);
+	test.server.confirmedExit(137);
+	drainNextTicksAndDueTimers();
+	assert(test.order == ["exit"] && test.rejections.length == 2, toJson(test.order));
 }
 
 @("Codex does not acknowledge the next submission with the previous turn's late start")

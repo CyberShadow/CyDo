@@ -2803,6 +2803,8 @@ unittest
 			return (edits ~ [A.undo, A.file_revert, A.archive]).canFind(action);
 		case Gate.liveHistoryOwner:
 			return edits.canFind(action) || action == A.archive;
+		case Gate.workflowStart:
+			return [A.send, A.send_now, A.resume, A.approve_retry, A.configure, A.overrides, A.disk_cleanup].canFind(action);
 		case Gate.startingDraft:
 			// The draft has no saved history and its first submission owns the process.
 			return (edits ~ [A.resume, A.disk_cleanup, A.configure, A.overrides,
@@ -3196,6 +3198,9 @@ unittest
 				mapSession(session);
 				assert(runner.historyOwner(tid) != HistoryOwner.none, context);
 				break;
+			case Gate.workflowStart:
+				assert(task.claimSessionStart(workflow: true));
+				break;
 			case Gate.startingDraft:
 				enum firstItem = "00000000-0000-4000-8000-000000000033";
 				app.handleWsMessage(fixture.socket.client,
@@ -3480,6 +3485,7 @@ unittest
 			case Gate.liveHistoryOwner:
 				assertGateReason(TaskAction.edit_message, "Stop the session before editing messages");
 				break;
+			case Gate.workflowStart: assertGateReason(TaskAction.send, "This task hasn't started yet"); break;
 			case Gate.startingDraft: assertGateReason(TaskAction.configure, "The task is starting"); break;
 			case Gate.writableSession: assertGateReason(TaskAction.interrupt, "The session is not running"); break;
 			case Gate.cleanupTreeKilled:
@@ -3702,6 +3708,45 @@ unittest
 	}
 	checkAction(WsRequestType.undo_task, A.file_revert);
 	assert(!failures.length, failures.join("\n"));
+}
+
+@("Virtual tasks refuse Pause and allow history reads while their owner is paused")
+
+@("The workflow first prompt reserves Send and settings before a browser draft can be sealed")
+unittest
+{
+	foreach (relation; ["subtask", "continuation"])
+	{
+		auto project = TestDir("workflow-first-prompt");
+		auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = tid in app.tasks;
+		task.status = TaskStatus.pending;
+		task.relationType = relation;
+		task.firstSubmissionAccepted = true;
+		task.updateComposer("follow-up text", "test");
+		const reserved = task.claimSessionStart(workflow: true);
+		assert(reserved);
+		auto capabilities = app.currentTaskRefusals(*task);
+		assert(capabilities.draft.isNull && !capabilities.send.isNull && !capabilities.resume.isNull && !capabilities.configure.isNull);
+		auto request = WsMessage(type: WsRequestType.seal_draft, tid: tid,
+			base_rev: Nullable!long(task.draftRev), item_id: "00000000-0000-4000-8000-000000000022",
+			text: task.draft, correlation_id: "workflow-first-prompt");
+		app.taskList.publisher.flush();
+		const before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket.client, toJson(request));
+		assert(fixture.socket.sent.length == before + 1);
+		assertTaskWriteResult(fixture.socket.sent[before], request, "This task hasn't started yet");
+		assert(task.draft == request.text && task.draftRev == request.base_rev.get);
+		assert(!task.outbox.length && !app.persistence.loadOutbox().length);
+
+		task.status = TaskStatus.active;
+		assert(!app.currentTaskRefusals(*task).send.isNull, "A provisional launch still owns its first prompt");
+		task.releaseSessionStart();
+		assert(app.currentTaskRefusals(*task).send.isNull && app.currentTaskRefusals(*task).configure.isNull);
+	}
 }
 
 @("Virtual tasks refuse Pause and allow history reads while their owner is paused")

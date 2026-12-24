@@ -1845,6 +1845,7 @@ struct TranslatedEvent
 	/// No native history reproduces this event, so the task keeps it across history
 	/// reloads until the conversation moves past it. Never sent on the wire.
 	bool retainAcrossReload;
+	bool toolStartRequiresAdmission; // internal observation, never sent on the wire
 	/// On a turn/result whose agent knows it: the boundary at the end of the
 	/// turn, which belongs on the turn's last turn/stop. Never sent on the wire.
 	HistoryBoundary turnBoundary;
@@ -1953,6 +1954,7 @@ enum WsRequestType : string
 	@WireSemantics("Missing required fields (correlation_id) close the connection. A well-formed request returns one task_disk_usage to the sender, including on refusal. Scans coalesce per task; the reply reflects a scan started at or after the request. Refused with an error reply for virtual resource tasks and unaccepted drafts.")
 	request_disk_usage = "request_disk_usage",
 	@WireSemantics("Missing required fields (correlation_id) close the connection. A well-formed request returns one task_write_result after the session accepts the message, or with the refusal or failure. An admission refusal matches action_refusals.disk_cleanup. Scans the task, then sends a system message on a turn that preserves the task’s result, waking the task if needed. Does not mark the automatic gate as nagged.")
+	@WireSemantics("The cleanup turn can wait for another writer to release the worktree. Its correlated result follows admission and submission, or reports cancellation.")
 	request_disk_cleanup = "request_disk_cleanup",
 	@WireSemantics("Missing required fields (correlation_id) close the connection. A well-formed request returns one task_write_result, including on refusal. A settled query publishes task_mcp_status only if its reply is current and its session has not begun ending. A query that settles during or after End still returns its correlated result to the requester.")
 	request_mcp_status = "request_mcp_status",
@@ -1972,19 +1974,24 @@ enum WsRequestType : string
  request_history on the same socket can resume from the client's checkpoint.`)
 	unsubscribe_history = "unsubscribe_history",
 	@WireSemantics("A resume request with correlation_id receives one task_write_result. Success follows startup readiness of the joined or newly launched session and the task_updated or row-only task_catalog_updated frame publishing the started state when it changes. A requested End, Kill or Undo that cancelled startup returns no error and the task snapshot shows the resulting state. Other refusals and startup failures return an error unless a task diagnostic or catalog error records the failed launch.")
+	@WireSemantics("While a workflow task is waiting to send its first prompt, this request is refused with This task hasn't started yet.")
 	resume = "resume",
 	@WireSemantics("Runs the sleeping task's WaitUntil check now. Refused with error when the task is not sleeping, is paused, is already waking, or a check of a non-blocking wait is already running. A running blocking command is killed and started again. Exit 0 wakes the task.")
 	check_condition_wait = "check_condition_wait",
 	@WireSemantics("Pauses the task and holds live agent output and the transport ending and exit callbacks. Cancels scheduled and running WaitUntil checks and blocking commands. Reaping a paused worker can still publish an informational cydo/task_diagnostic immediately.")
+	@WireSemantics("A queued admission for a paused task with no mapped session keeps its place. A task whose End checks are queued still refuses Pause with Task is ending.")
 	pause = "pause",
 	@WireSemantics("Clears pause, reschedules sleeping WaitUntil checks, resumes interrupted recovery when applicable, and releases held output before the held ending and exit callbacks.")
 	@WireSemantics("For pause and unpause, an unchanged state is silent and a refusal sends error. A state change publishes task_updated or row-only task_catalog_updated for the task and its virtual resources and schedules history_operations updates for their active subscribers.")
+	@WireSemantics("Unpause makes the task eligible for its queued admission in its original position.")
 	unpause = "unpause",
 	@WireSemantics("Interrupt of a running Copilot subagent cancels that subagent permanently.")
+	@WireSemantics("Interrupt denies pending and late-arriving covered native permissions from the interrupted turn until that turn or its session ends. A tool already allowed can settle normally.")
 	interrupt = "interrupt",
 	@WireSemantics("A successful withdrawal sends user_message/consumed with consumed_as cancelled and the submission correlation_id. A refusal sends a directed error with operation unsend_message and the same correlation_id. Task reload or deletion cancels a withdrawal tied to the previous history.")
 	unsend_message = "unsend_message",
 	@WireSemantics("A missing correlation_id closes the connection. Requires item_id (a native-queued submission's outbox item ID). Replies with one task_write_result: success when the agent accepted it, success with notice when nothing was waiting, error otherwise. Success is an acknowledgment only; delivery and turn end arrive through the task's events.")
+	@WireSemantics("While a workflow task is waiting to send its first prompt, this request is refused with This task hasn't started yet.")
 	send_now = "send_now",
 	@WireSemantics("Uses tool_use_id to target a blocked correlated CyDo call or a native foreground tool call. A matching live CyDo call takes precedence. For a Copilot task call, the running sync subagent moves to the background and the owner can continue.")
 	background_tool_call = "background_tool_call",
@@ -1994,10 +2001,12 @@ enum WsRequestType : string
 	@WireSemantics("An admitted End cancels queued user wakes from Resume and returns items sealed before the first return claim for that session, after any outstanding write settles. Later stop requests do not move the cutoff. Plain End allows a claimed turn to reach its result before closing.")
 	@WireSemantics("End on an idle Copilot subagent cancels that subagent permanently without closing the owner session.")
 	@WireSemantics("End requests graceful completion. Repeating End before closing starts escalates to End now. Once the session is ending, another request returns the published stop refusal without returning queued messages.")
+	@WireSemantics("End can wait for another writer before checking outputs. A new user message can start while those checks are queued. End stays requested and checks again after the new turn. Once the scan starts, a later message waits for confirmed exit and starts a user turn in a successor session. End now skips queued checks.")
 	close_stdin = "close_stdin",
 	@WireSemantics("Kill remains available on a task with its own pause flag set. If a scope signal is required, it precedes clearing pause and claiming the outbox return. A refused signal sends error and leaves the session and its queued input available.")
 	@WireSemantics("Task-scope Kill can cancel a pending user wake from the current subtree-Kill generation when there is no process to signal. Cancelling only a wake preserves the task status and prior session exit classification.")
 	@WireSemantics("On an unmapped native task, task-scope Kill returns pending seals even if no process is available and the command replies with an error.")
+	@WireSemantics("Kill is available for tasks with queued work and cancels that work. Killing a finished task with queued mail fails the questions it still owes.")
 	kill = "kill",
 	dismiss_attention = "dismiss_attention",
 	@WireSemantics("A Copilot owner cannot fork while a native subagent may be running.")
@@ -2011,21 +2020,26 @@ enum WsRequestType : string
 	edit_message = "edit_message",
 	edit_raw_event = "edit_raw_event",
 	@WireSemantics("Content must be the string true or false.")
+	@WireSemantics("Archiving cancels work queued for the task.")
 	set_archived = "set_archived",
 	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	set_task_title = "set_task_title",
 	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
 	@WireSemantics("A task-wide refusal matches action_refusals.overrides. Otherwise validates and saves the overrides exactly as sent. On a running task, a catalog row with the saved overrides marks an available live model as applying before task_write_result. The server reconciles after acknowledgement. A live_model-only outcome uses task_catalog_updated, status or stored details changes use task_updated, and identical catalog state sends no delta.")
+	@WireSemantics("While a workflow task is waiting to send its first prompt, this request is refused with This task hasn't started yet.")
 	set_task_overrides = "set_task_overrides",
 	request_task_settings = "request_task_settings",
 	request_task_prompts = "request_task_prompts",
 	set_draft = "set_draft",
 	@WireSemantics("A live Copilot subagent accepts text only. Its owner can queue a send until the child reaches its next turn boundary.")
 	@WireSemantics("Copilot subagent delivery is blocked while its owner has an unsettled history operation. A queued send refused by this gate is returned to the draft.")
+	@WireSemantics("While a workflow task is waiting to send its first prompt, this request is refused with This task hasn't started yet.")
+	@WireSemantics("A message can start in the mapped session while End checks are queued. Once the scan starts, the message waits for confirmed exit and starts a user turn in a successor session.")
 	seal_draft = "seal_draft",
 	recall_outbox_item = "recall_outbox_item",
 	remove_draft_images = "remove_draft_images",
+	@WireSemantics("Deleting the task cancels its queued work.")
 	delete_task = "delete_task",
 	@WireSemantics("content is a JSON string containing an AskUserQuestionSubmission or an object containing only a non-empty error string.")
 	@WireSemantics("A missing correlation_id closes the connection. The sender alone receives one task_write_result: success when the answer settles the open question, error Question is no longer active when it does not, or the task's admission refusal.")
@@ -2036,27 +2050,33 @@ enum WsRequestType : string
 	set_permission_draft = "set_permission_draft",
 	set_agent_dialog_draft = "set_agent_dialog_draft",
 	@WireSemantics("A missing correlation_id closes the connection. The sender alone receives one task_write_result: success when the answer settles the head permission prompt, error Permission prompt is no longer active when it does not, or the task's admission refusal.")
+	@WireSemantics("An approved native tool can wait for another writer before it runs.")
 	permission_prompt_response = "permission_prompt_response",
 	permission_prompt_cancel_timeout = "permission_prompt_cancel_timeout",
 	@WireSemantics("A delivery failure is reported only to the requesting socket.")
+	@WireSemantics("While a workflow task is waiting to send its first prompt, this request is refused with This task hasn't started yet.")
 	approve_retry = "approve_retry",
 	@WireSemantics("Workspace discovery stays pending until the discovered project paths have been admitted. Discovered projects are published after admission.")
 	refresh_workspaces = "refresh_workspaces",
 	promote_task = "promote_task",
 	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	@WireSemantics("Destination eligibility uses entry points available in the task's workspace.")
+	@WireSemantics("While a workflow task is waiting to send its first prompt, this request is refused with This task hasn't started yet.")
 	set_task_type = "set_task_type",
 	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
 	@WireSemantics("The requested entry point must be available in the task's workspace.")
+	@WireSemantics("While a workflow task is waiting to send its first prompt, this request is refused with This task hasn't started yet.")
 	set_entry_point = "set_entry_point",
 	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
 	@WireSemantics("A pool may be selected only on an unstarted draft. An accepted task may only select a concrete agent. A history-free task whose agent is missing or is an unallocated pool may select a concrete agent of any driver.")
+	@WireSemantics("While a workflow task is waiting to send its first prompt, this request is refused with This task hasn't started yet.")
 	set_agent_name = "set_agent_name",
 	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
 	@WireSemantics("If set, the requested entry point must be available in the task's workspace.")
+	@WireSemantics("While a workflow task is waiting to send its first prompt, this request is refused with This task hasn't started yet.")
 	set_draft_selection = "set_draft_selection",
 	request_task_types = "request_task_types",
 }
@@ -2390,7 +2410,7 @@ struct PermissionPromptTimeoutCancelledMessage
 
 enum TaskStatus : string
 {
-	@WireSemantics("A draft stays pending during startup until its first message is written.")
+	@WireSemantics("A draft stays pending during startup until its first message is written. A workflow task can also stay pending while it waits for admission to send its first prompt.")
 	pending = "pending",
 	active = "active",
 	alive = "alive",
@@ -2681,6 +2701,7 @@ struct TaskCatalogRow
 	@JSONOptional bool first_submission_accepted;
 	@JSONOptional bool isProcessing;
 	@JSONOptional bool ending;
+	@WireSemantics("The user requested End. This stays true while final checks wait for the worktree or a new turn settles.")
 	@JSONOptional bool end_requested;
 	@JSONOptional bool needsAttention;
 	@JSONOptional bool hasPendingQuestion;
@@ -2697,7 +2718,7 @@ struct TaskCatalogRow
 	@JSONOptional DraftImage[] draft_images;
 	@WireSemantics("The task's own persisted pause flag. Already paused tasks stay paused across restart. With --no-resume-tasks, eligible interrupted nonvirtual tasks start paused.")
 	@JSONOptional bool paused;
-	@WireSemantics("Current Kill admission, including tasks that have not started a process. A task can be killable without a mapped session.")
+	@WireSemantics("Current Kill admission. A task with queued work can be killable without a mapped session.")
 	@JSONOptional bool canKill;
 	@JSONOptional string usage_agent;
 	@JSONOptional string usage_model;
@@ -3602,7 +3623,7 @@ struct CarrierResult
 {
 	@WireSemantics("Why the call returned without events. Present when manually backgrounded or a parallel call received the events.")
 	@JSONOptional string interruption;
-	@WireSemantics("The call's own outstanding work or the work completed by a waiting Answer, with its delivery note.")
+	@WireSemantics("The call's own outstanding work or the work completed by a waiting Answer, with its delivery note. On Antigravity, Task, Ask, Request and an Answer that would wait return immediately. Pending events arrive in a later turn.")
 	@JSONOptional Nullable!CallOutcome result;
 	@WireSemantics("Inbox entries routed to this call. One delivery returns all waiting calls together. A batch or reply goes to its matching waiting call when present. Other entries go to the oldest waiting call.")
 	JSONFragment[] events;

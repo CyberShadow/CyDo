@@ -389,7 +389,7 @@ class App : CatalogObserver
 			taskTypeLoadRefusal: &taskTypeLoadRefusal,
 			sendTo: &clientHub.sendTo,
 			unicastFocusHint: &unicastFocusHint,
-			submitInitialMessage: (tid, blocks) => submitInitialMessage(tid, blocks),
+			submitInitialMessage: (tid, blocks) => taskSessionRunner.admitInitialStart(tid, submitInitialMessage(tid, blocks)),
 		));
 		notices = new NoticeBoard(NoticeBoardHost(&clientHub.broadcast));
 		taskTypeSubscriptions = new TaskTypeSubscriptions(TaskTypeSubscriptionsHost(
@@ -789,7 +789,7 @@ class App : CatalogObserver
 			afterWorkspacesSettled: &discoveryService.afterWorkspacesSettled!McpResult,
 			workspacesWithProject: path => discoveryService.workspacesWithProject(path),
 			createUserTask: &taskCreation.createUserTask,
-			startUserTask: &startUserTask,
+			startUserTask: (tid, prompt) => taskSessionRunner.admitInitialStart(tid, startUserTask(tid, prompt)),
 			singletonsForProject: &taskTypeCatalog.singletonsForProject,
 			workDirectory: &taskPathResolver.workDirectory,
 			placementsShareWorkspace: (aw, ap, bw, bp) =>
@@ -938,6 +938,7 @@ class App : CatalogObserver
 			onTaskTurnCompletedAlive: &workflowTools.onTaskTurnCompletedAlive,
 			sendBackgroundWorkReminder: &workflowTools.sendBackgroundWorkReminder,
 			pump: &workflowTools.pump,
+			pumpEndSubmission: &outbox.pumpEndSubmission,
 			unparkMailbox: &workflowTools.unparkMailbox,
 			hasLiveBatchOwner: &workflowTools.hasLiveBatchOwner,
 			hasPendingChildQuestion: &workflowTools.hasPendingChildQuestion,
@@ -998,6 +999,7 @@ class App : CatalogObserver
 			shuttingDown: () => shuttingDown,
 			taskTypeCatalog: taskTypeCatalog,
 		));
+		taskSessionRunner.installWorktreeLock(&workflowTools.failQueuedDelivery);
 		diskInspections = new DiskInspectionRequests(DiskInspectionRequestsHost(
 			&lookupTask, (int tid) => admitTaskAction(tid, TaskAction.disk_cleanup),
 			&recordUnavailableAgentRefusal, &failFast, taskSessionRunner, workflowTools, clientHub));
@@ -2342,10 +2344,7 @@ class App : CatalogObserver
 
 	package(cydo.server) void markArchiveQueued(int tid, bool archived)
 	{
-		auto td = tid in tasks;
-		assert(td !is null);
-		td.archiving = true;
-		td.archivingTo = archived;
+		taskSessionRunner.markArchiveQueued(tid, archived);
 		outbox.lifecycleChanged(tid);
 	}
 
@@ -2361,9 +2360,7 @@ class App : CatalogObserver
 			if (td is null)
 				return false;
 		}
-		td.archived = archived;
-		td.archiving = archiving;
-		td.archivingTo = archived;
+		taskSessionRunner.updateArchiveState(td, archived, archiving);
 		outbox.lifecycleChanged(tid);
 		return true;
 	}
@@ -2981,7 +2978,7 @@ class App : CatalogObserver
 	{
 		workflowTools.rebuildWaits();
 		taskSessionRunner.resumeInFlightTasks(noResumeTasks);
-		workflowTools.pumpRestoredMailboxes();
+		workflowTools.finishStartupRecovery(tasks);
 	}
 
 	package(cydo.server) int findRootTid(int tid)
@@ -3280,7 +3277,7 @@ class App : CatalogObserver
 
 	private UserGate sendGate(ref TaskData task)
 	{
-		return UserGate(paused: effectivelyPaused(task), ownPause: task.paused,
+		return UserGate(workflowStartPending: task.workflowStartPending, paused: effectivelyPaused(task), ownPause: task.paused,
 			archived: task.archived, archiving: task.archiving, nativeUndoState: task.nativeUndoState,
 			historySourceBusy: taskSessionRunner.nativeHistorySourceOperationInProgress(task.tid));
 	}
@@ -3340,11 +3337,12 @@ class App : CatalogObserver
 			return;
 		foreach (tid, ref task; tasks)
 			if (!projectPath.length || task.projectPath == projectPath)
-				taskList.catalogChanged(tid);
+				taskChanged(tid);
 	}
 
 	override void taskChanged(int tid)
 	{
+		taskSessionRunner.scheduleWorktreeSweep(tid);
 		archiveManager.taskChanged(tid);
 		taskList.catalogChanged(tid);
 	}

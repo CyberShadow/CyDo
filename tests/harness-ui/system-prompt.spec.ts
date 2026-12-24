@@ -6,7 +6,9 @@ import {
   responseTimeout,
   anthropicPromptRequest,
   assistantText,
+  observeDeliveredOutcomes,
 } from "./fixtures";
+import { waitsForCydoCalls } from "../lib/agent";
 
 // Codex excluded: asserts the provider prompt channel, while Codex uses a
 // user-input fallback (96f53c92).
@@ -14,6 +16,7 @@ test("system_prompt_template is sent to the LLM API", { tag: "@no-codex" }, asyn
   page,
   agentType,
 }) => {
+  const outcomes = observeDeliveredOutcomes(page);
   await enterSession(page);
   const timeout = responseTimeout(agentType);
   const passedResults = page.locator(
@@ -30,21 +33,29 @@ test("system_prompt_template is sent to the LLM API", { tag: "@no-codex" }, asyn
     "Every child starts a fresh session and does not inherit this conversation or any other task's conversation.",
   ).toString("base64");
 
-  let passCount = await passedResults.count();
+  // agy's results arrive in a system message, not in the Task result.
+  const passed = async () =>
+    waitsForCydoCalls(agentType)
+      ? passedResults.count()
+      : outcomes
+          .flat()
+          .filter((item) => item["summary"] === "context-check-passed").length;
+
+  let passCount = await passed();
   await sendMessage(
     page,
     `call task test_system_prompt check context contains ${rolePromptMarker}`,
   );
-  await expect.poll(() => passedResults.count(), { timeout }).toBeGreaterThan(
+  await expect.poll(passed, { timeout }).toBeGreaterThan(
     passCount,
   );
 
-  passCount = await passedResults.count();
+  passCount = await passed();
   await sendMessage(
     page,
     `call task test_system_prompt check context contains ${childSessionMarker}`,
   );
-  await expect.poll(() => passedResults.count(), { timeout }).toBeGreaterThan(
+  await expect.poll(passed, { timeout }).toBeGreaterThan(
     passCount,
   );
   if (agentType === "pi") {

@@ -5,7 +5,9 @@ import {
   enterSession,
   queryLiveBackendDb,
   sendMessage,
+  resultsDivider,
 } from "./fixtures";
+import { waitsForCydoCalls } from "../lib/agent";
 import { execFileSync } from "node:child_process";
 
 function taskResultItems(payload: unknown): Record<string, unknown>[] | null {
@@ -24,7 +26,7 @@ function taskResultItems(payload: unknown): Record<string, unknown>[] | null {
 
 test(
   "commit output enforcement fires when subtask exits without committing",
-  async ({ page }) => {
+  async ({ page, agentType }) => {
     let childTid: number | null = null;
 
     page.on("websocket", (ws) => {
@@ -72,6 +74,17 @@ test(
         .getByText("Done.", { exact: true })
         .last(),
     ).toBeVisible();
+
+    // agy's Task returned at once. Wait for the parent's reply to the batch
+    // results, so their return hint cannot undo the child click.
+    if (!waitsForCydoCalls(agentType)) {
+      await expect(resultsDivider(page)).toBeVisible();
+      await expect(
+        page
+          .locator('[style*="display: contents"] .message-list')
+          .getByText("Done.", { exact: true }),
+      ).toHaveCount(2);
+    }
 
     await subtaskItem.click();
     await expect(

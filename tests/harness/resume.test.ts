@@ -24,7 +24,8 @@ import {
 } from "../../web/src/toolResultFields";
 import type { TaskState, ToolResultContent } from "../../web/src/types";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
-import type { AgentType } from "../lib/agent";
+import { type AgentType, waitsForCydoCalls } from "../lib/agent";
+import { waitForOutcome } from "../lib/cydo-outcome";
 import {
   codexRolloutRecordsIfPresent,
   defaultBackendDbPath,
@@ -39,7 +40,6 @@ import type { TestBackend } from "../lib/backend";
 import { blockedCommand } from "../lib/blocked-command";
 import {
   assertNoRequestBeforePrompt,
-  assertNoRequestWhilePending,
   originalGeminiPrompt,
   readGeminiRequests,
 } from "../lib/gemini-capture";
@@ -472,13 +472,24 @@ harnessTest(
     // Clear the draft saved by fillComposer before sending the raw message.
     client.saveDraft(tid, "");
     client.sendMessage(tid, prompt);
-    await waitForTaskResult(client, tid, "sub-task-done");
-    // master resume.spec.ts:388
-    await expect(
-      view
-        .locator("[data-testid='tool-result']")
-        .getByText("sub-task-done", { exact: true }),
-    ).toBeVisible();
+    if (waitsForCydoCalls(agentType)) {
+      await waitForTaskResult(client, tid, "sub-task-done");
+      // master resume.spec.ts:388
+      await expect(
+        view
+          .locator("[data-testid='tool-result']")
+          .getByText("sub-task-done", { exact: true }),
+      ).toBeVisible();
+    } else {
+      await waitForOutcome(client, agentType, tid, "cydo:Task", {
+        status: "success",
+        summary: "sub-task-done",
+      });
+      // The results message is a collapsed divider; waitForOutcome read it.
+      await expect(
+        view.locator(".system-user-label", { hasText: /^Sub-task results$/ }),
+      ).toBeVisible();
+    }
     assert.equal(client.systemMessages(tid, "Restart nudge").length, 0);
   },
 );
@@ -788,12 +799,6 @@ harnessTest(
             restartOffset: readGeminiRequests().length,
           }
         : undefined;
-    if (capture)
-      assertNoRequestWhilePending(
-        capture.parent.original,
-        capture.parent.afterInitial,
-        capture.restartOffset,
-      );
     const priorReplies = persistedReplyCount(parent, agentType);
     await backend.start();
     await reconnectAndRestore(client, parent);
@@ -807,7 +812,10 @@ harnessTest(
     // strengthen: S3 master resume.spec.ts:610
     const view = await follow(taskItems.last(), parent);
     // master resume.spec.ts:613
-    await expect(assistantText(view, "Done.")).toBeVisible();
+    if (waitsForCydoCalls(agentType))
+      await expect(assistantText(view, "Done.")).toBeVisible();
+    else
+      await waitForTurnAfterSystemMessage(client, parent, "Sub-task results");
     // The parent can acknowledge the pending single child once before stop.
     await waitForReplyAfter(
       client,

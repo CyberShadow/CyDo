@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { rmSync, writeFileSync } from "node:fs";
 import { HarnessClient } from "../../web/src/headless/client";
 import type { TaskState } from "../../web/src/types";
-import type { AgentType } from "../lib/agent";
+import { type AgentType, waitsForCydoCalls } from "../lib/agent";
 import { sendWhileBackendStopped } from "../lib/backend-commands";
 import { blockedCommand } from "../lib/blocked-command";
+import { waitForOutcome } from "../lib/cydo-outcome";
 import { harnessTest } from "../lib/harness";
 import { requestPrompts } from "../lib/outbox-requests";
 
@@ -550,14 +551,22 @@ harnessTest(
     );
     const childTid = child.tid;
     assert.ok(childTid !== null);
-    await client.waitForTurnIdle(parent, (task) =>
-      [...task.blocks.values()].some(
-        (block) =>
-          block.type === "tool_use" &&
-          block.result &&
-          JSON.stringify(block.result).includes("outbox-child-initial"),
-      ),
-    );
+    if (waitsForCydoCalls(agentType))
+      await client.waitForTurnIdle(parent, (task) =>
+        [...task.blocks.values()].some(
+          (block) =>
+            block.type === "tool_use" &&
+            block.result &&
+            JSON.stringify(block.result).includes("outbox-child-initial"),
+        ),
+      );
+    else {
+      await waitForOutcome(client, agentType, parent, "cydo:Task", {
+        status: "success",
+        summary: "outbox-child-initial",
+      });
+      await client.waitForTurnIdle(parent);
+    }
     if (client.tasks.get(childTid)?.alive) client.closeStdin(childTid);
     const stopped = await waitForStopped(client, childTid);
     const gate = blockedCommand(backend.wsDir, "outbox-subtree-kill");

@@ -202,6 +202,9 @@ task_types:
         task_type: test_commit_child
         worktree: require
         prompt_template: prompts/blank.md
+      test_shared_writer:
+        worktree: inherit
+        prompt_template: prompts/blank.md
 
   research:
     icon: research
@@ -339,6 +342,11 @@ task_types:
   test_commit_child:
     model_class: small
     output_type: [commit]
+
+  test_shared_writer:
+    model_class: small
+    output_type: []
+    allow_native_subagents: true
 
   test_create_worktree:
     model_class: small

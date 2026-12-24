@@ -434,6 +434,24 @@ unittest
 		testSubmissionThroughExit("held End fixture only mailbox withdrawal during browser claim", withdrawFirst);
 }
 
+@("A queued browser message wins when End checks get the worktree")
+unittest { testSubmissionThroughExit("held End disk scan at lock grant, message before"); }
+
+@("A rejected browser message at the End grant leaves the checks eligible")
+unittest { testSubmissionThroughExit("held End disk scan at lock grant, refused message"); }
+
+@("Two browser messages sealed before the End grant keep their order through the exit")
+unittest { testSubmissionThroughExit("held End disk scan at lock grant, two messages"); }
+
+@("A message held before End checks queue stays before later browser messages")
+unittest { testSubmissionThroughExit("held End disk scan at lock grant, held head"); }
+
+@("A user message sent during the End scan reaches the successor once")
+unittest { testSubmissionThroughExit("held End disk scan at lock grant, message after"); }
+
+@("A user message sent after the End checks commit reaches the successor once")
+unittest { testSubmissionThroughExit("held End disk scan at lock grant, message after commit"); }
+
 @("MCP admission with a pending rejected browser claim holds End without opening a turn")
 unittest { testSubmissionThroughExit("held End MCP first with pending browser claim"); }
 

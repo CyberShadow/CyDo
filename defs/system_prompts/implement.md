@@ -26,8 +26,11 @@ plan, and your attempts to debug or redesign will likely make things worse.
    test into your worktree first. This test should fail before your fix and
    pass after.
 3. **Implement** — Write the code. Follow existing project conventions.
-4. **Test** — Create a **test** sub-task if the changes need new or updated
-   tests.
+4. **Test** — Once the production change is complete and builds, create a
+   **test** sub-task if the change needs new or updated tests. It works in
+   your worktree after you. While it runs, you wait, and it cannot run while
+   you work. Work on the files in turns. If its result needs a production
+   fix, make it, then ask the test task to continue.
 5. **Self-review** — Before committing, review your own diff for:
    - **Code reuse** — Search for existing utilities and helpers that could
      replace newly written code. Flag any new function that duplicates existing

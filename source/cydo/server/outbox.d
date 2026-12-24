@@ -103,6 +103,9 @@ final class Outbox
 				host.persistence.sealDraftImage(task.tid, image.id, seq);
 			host.persistence.writeDraft(task.tid, request.composer);
 		});
+		if (task.outboxLifecycle.ending !is null && !task.outbox.length
+			&& host.runner().endChecksQueued(task.tid))
+			task.outboxLifecycle.ending = null;
 		task.mutateOutbox((ref queued, ref sending) {
 			queued ~= OutboxItem(request.item_id, request.text, images, seq);
 		});
@@ -261,7 +264,9 @@ final class Outbox
 
 		if (lifecycle.owned !is session)
 			lifecycle.owned = null;
-		const open = runner.canWrite(task.tid, session) && !task.turns.endRequested && !task.sessionKilled;
+		const writable = runner.canWrite(task.tid, session) && !task.sessionKilled;
+		const open = writable && (!task.turns.endRequested
+			|| (lifecycle.ending !is session && runner.endChecksQueued(task.tid)));
 		if (open)
 			return Observation(Phase.open, session);
 
@@ -560,6 +565,18 @@ final class Outbox
 			launch();
 	}
 
+	bool pumpEndSubmission(int tid)
+	{
+		auto task = host.lookup(tid);
+		if (!task.outbox.length || !task.sending.isNull)
+			return false;
+		auto session = host.runner().writableSession(tid);
+		if (session is null || task.outboxLifecycle.ending is session || session.inputState != InputState.ready)
+			return false;
+		drainReadyItem(*task, session, endGrant: true).ignoreResult();
+		return !task.turns.quiescent;
+	}
+
 	private Promise!void grantDrain(int tid, AgentSession target)
 	{
 		auto task = host.lookup(tid);
@@ -572,12 +589,18 @@ final class Outbox
 			schedule(tid);
 			return resolve();
 		}
+		return drainReadyItem(*task, target);
+	}
+
+	private Promise!void drainReadyItem(ref TaskData task, AgentSession target, bool endGrant = false)
+	{
+		const tid = task.tid;
 		if (host.runner().liveModelHoldsOutbox(tid))
 			return resolve();
 		auto refusal = drainRefusal(tid);
 		if (!refusal.isNull)
 		{
-			owe(*task, refusal.get);
+			owe(task, refusal.get);
 			return resolve();
 		}
 		if (task.outbox[0].images.length)
@@ -586,13 +609,17 @@ final class Outbox
 			if (capability.kind == ImageInputCapability.Kind.refused)
 			{
 				host.runner().recordImageRefusal(tid, capability);
-				owe(*task, ReturnCause(Cause.imageRefused));
+				owe(task, ReturnCause(Cause.imageRefused));
 				return resolve();
 			}
 		}
+		// The claim will drop the queued checks. Later seals already
+		// accepted for this End stay in order for the next session.
+		if (endGrant || host.runner().endChecksQueued(task.tid))
+			task.outboxLifecycle.ending = target;
 		// Delivery refusals are SubmissionOutcomes. A rejected drain promise
 		// is an unexpected failure, such as a failure to publish its receipt.
-		return drain(*task, target).except(host.failFast);
+		return drain(task, target).except(host.failFast);
 	}
 
 	private Promise!void drain(ref TaskData task, AgentSession target)

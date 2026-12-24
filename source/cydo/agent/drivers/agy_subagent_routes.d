@@ -546,5 +546,6 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 	@property void onToolCallsAbandoned(void delegate()) {}
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	@property bool backgroundWorkObservable() { return false; }
+	@property bool toolCallWaitUnbounded() { return false; }
 	@property const(BackgroundWork)[] backgroundWork() { return null; }
 }

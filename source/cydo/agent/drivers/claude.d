@@ -3682,6 +3682,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	}
 
 	@property bool backgroundWorkObservable() { return true; }
+	@property bool toolCallWaitUnbounded() { return true; }
 	@property const(BackgroundWork)[] backgroundWork()
 	{
 		return liveBackgroundTasks_;
@@ -4990,6 +4991,8 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		if (probe.type == "system" && probe.subtype == "background_tasks_changed")
 		{
 			liveBackgroundTasks_ = parseLiveBackgroundTasks(rawLine);
+			if (publishedStateChanged_)
+				publishedStateChanged_();
 			return;
 		}
 
@@ -17014,6 +17017,28 @@ unittest
 			assert(parseJSON(line)["type"].str == "control_request", line);
 		assert(session.heldMessages_.length == 0 && session.modelSwitch_ is null);
 	}
+}
+
+@("Claude process death settles a send that is still pending")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto session = new ClaudeCodeSession("cat",
+		wrapperPrefix: ["sh", "-c", "exec cat > /dev/null"],
+		config: SessionConfig(model: "initial"));
+	scope(exit) endAndAwaitExit(session);
+	answerUsageTestRequest(session, claudeTestInitialize);
+	session.setModel(ModelChange(effort: Nullable!string("low")))
+		.then((ModelSpec) { assert(false); }, (Exception) {}).ignoreResult();
+	size_t rejected;
+	session.sendMessage([ContentBlock("text", "held")])
+		.then((AgentSubmissionReceipt) { assert(false, "A dead process accepted a send"); },
+			(Exception) { ++rejected; }).ignoreResult();
+	assert(session.heldMessages_.length == 1 && rejected == 0);
+	assert(session.kill());
+	socketManager.loop();
+	assert(rejected == 1);
 }
 
 @("Claude rejects orphan message_stop and malformed abandonment metadata")

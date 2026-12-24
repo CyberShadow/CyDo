@@ -6,6 +6,8 @@ import cydo.workflow.workspace.project_repos : ProjectRepoResolution, probeProje
 import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireFeature;
 
 version (unittest) import cydo.workflow.sessions.task_runner : withTestAdmissionDefaults;
+version (unittest) import cydo.agent.session : ToolAdmission, ToolAdmissionCancellation,
+	ToolAdmissionRequest, ToolAdmissionSession;
 
 import core.lifetime : move;
 
@@ -46,7 +48,7 @@ import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, Dj
 import cydo.domain.storage.persistence : Durability, PersistedBatch, QuestionRecord, QuestionState;
 import cydo.agent.session : AgentSession, BackgroundWork, SessionSubmissionCancelled, TaskWakeFailed;
 import cydo.domain.tasks.model;
-import cydo.domain.tasks.yield_gate : NaggedGates;
+import cydo.domain.tasks.yield_gate : NaggedGates, diskCleanupGate, outputsGate;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange, TaskTypeChange;
 import cydo.foundation.platform.path : canonicalProjectPath;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
@@ -68,7 +70,7 @@ import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.workflow.mailbox : Mailbox, MailboxEvent;
 import cydo.workflow.questions.router : makeQuestionMessage;
 import cydo.workflow.sessions.task_runner : TaskSessionRunner, effectiveReadOnly, observedBackgroundWork;
-import cydo.workflow.worktree_lock : sharesKey, writesCheckout, writesWorktree;
+import cydo.workflow.worktree_lock : AdmissionOrigin, lockKey, sharesKey, writesCheckout, writesWorktree;
 import cydo.workflow.sessions.yield_gates : GateFinding;
 import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery,
 	SubtaskResultDeliveryHost, renderBatchResults;
@@ -416,6 +418,7 @@ private:
 		int askerTid;
 		ulong batchId;
 		int qid;
+		ulong lockCarrier;
 	}
 	Carrier[][int] carriers_;
 
@@ -790,8 +793,36 @@ public:
 
 	private bool taskWritesWorktree(const TaskData* task)
 	{
-		auto type = host_.taskTypesForProject(task.projectPath).byName(task.taskType);
-		return writesWorktree(task, effectiveReadOnly(type is null ? TaskTypeDef.init : *type, task.overrides));
+		version (unittest)
+			if (host_.taskSessionRunner is null)
+			{
+				auto type = host_.taskTypesForProject(task.projectPath).byName(task.taskType);
+				return writesWorktree(task,
+					effectiveReadOnly(type is null ? TaskTypeDef.init : *type, task.overrides));
+			}
+		return host_.taskSessionRunner().taskWritesWorktree(task);
+	}
+
+	private bool writerInSharedWorktree(int tid, const TaskData* caller)
+	{
+		auto target = requireTask(tid, "Non-blocking call target must exist");
+		return taskWritesWorktree(target) && sharesKey(caller, target);
+	}
+
+	private bool holdsWorktree(const TaskData* task)
+	{
+		auto runner = host_.taskSessionRunner is null ? null : host_.taskSessionRunner();
+		return runner !is null && runner.worktreeLock !is null
+			&& runner.worktreeLock.holder(lockKey(task)) == task.tid;
+	}
+
+	private void admitAction(int tid, AdmissionOrigin origin, void delegate() grant, void delegate() cancel)
+	{
+		auto runner = host_.taskSessionRunner is null ? null : host_.taskSessionRunner();
+		if (runner is null)
+			grant();
+		else
+			runner.admitWorktree(tid, origin, grant, cancel);
 	}
 
 	private bool sharesWorktreeWithWriter(const TaskData* task)
@@ -1533,7 +1564,11 @@ public:
 		foreach (ordinal, childTid; childTids)
 		{
 			auto child = requireTask(childTid, "Registered child must exist");
-			assert(child.status != TaskStatus.pending, "Cannot register an unstarted child");
+			if (child.status == TaskStatus.pending)
+			{
+				auto runner = host_.taskSessionRunner();
+				assert(runner.worktreeLock.queued(childTid), "Pending child must have a queued admission");
+			}
 			host_.persistAddTaskDep(parentTid, childTid, handle.batchId, ordinal);
 		}
 
@@ -1541,7 +1576,10 @@ public:
 		// The status guard covers a stop that arrives ahead of cancellation. If a
 		// replacement starts before cancellation is processed, it can still look
 		// like the originating turn here.
-		if (!cancellation.cancelled && (parent.status == TaskStatus.active || parent.status == TaskStatus.pending))
+		auto session = host_.sessionForTask(parentTid);
+		const nonblocking = session !is null && !session.toolCallWaitUnbounded;
+		if (!nonblocking && !cancellation.cancelled
+			&& (parent.status == TaskStatus.active || parent.status == TaskStatus.pending))
 			host_.transitionTaskFrom(parentTid,
 				[TaskStatus.pending, TaskStatus.active], TaskStatus.waiting,
 				TaskNotificationChange.preserve);
@@ -1553,6 +1591,22 @@ public:
 				recordChildTerminal(childTid);
 		}
 
+		if (nonblocking)
+		{
+			int[] started, deferred;
+			auto runner = host_.taskSessionRunner is null ? null : host_.taskSessionRunner();
+			foreach (childTid; childTids)
+				if (runner !is null && runner.worktreeLock !is null
+					&& runner.worktreeLock.queued(childTid, AdmissionOrigin.child))
+					deferred ~= childTid;
+				else if (requireTask(childTid, "Batch child must exist").status != TaskStatus.failed)
+					started ~= childTid;
+			return nonblockingResult(parent, call, "Task",
+				CallOutcome(tasks: childTids, status: "in_progress"), [
+					"started": started.length ? formatBatchChildren(started) : "",
+					"deferred": deferred.length ? formatBatchChildren(deferred) : "",
+				]);
+		}
 		return awaitEvent(parentTid, call, batchId: handle.batchId, cancellation: cancellation);
 	}
 
@@ -1633,12 +1687,19 @@ public:
 			storeQuestion(QuestionRecord(qid, askerTid, targetTid, message));
 			mailbox(targetTid).push(MailboxEvent(MailboxEvent.Kind.question, 0, qid));
 			pump(targetTid);
+			host_.broadcastFocusHint(askerTid, targetTid);
+			call.enrich(CydoItemEnrichedEvent(target_tid: announceTarget ? targetTid : 0, qid: qid));
+			if (auto session = host_.sessionForTask(askerTid))
+				if (!session.toolCallWaitUnbounded)
+					return nonblockingResult(asker, call, tool,
+						CallOutcome(qid: qid, tid: targetTid, status: "in_progress"), [
+							"question": to!string(qid),
+							"target": writerInSharedWorktree(targetTid, asker) ? to!string(targetTid) : "",
+						]);
 			if (asker.status != TaskStatus.waiting)
 				host_.transitionTaskFrom(askerTid,
 					[TaskStatus.active, TaskStatus.alive], TaskStatus.waiting,
 					TaskNotificationChange.preserve);
-			host_.broadcastFocusHint(askerTid, targetTid);
-			call.enrich(CydoItemEnrichedEvent(target_tid: announceTarget ? targetTid : 0, qid: qid));
 			return awaitEvent(askerTid, call, qid: qid, cancellation: cancellation, tool: tool);
 		});
 	}
@@ -1685,6 +1746,13 @@ public:
 		call.enrich(CydoItemEnrichedEvent(target_tid: q.askerTid));
 		if (hasIncompleteWork(answererTid) && presentedQuestionFor(answererTid) == 0)
 		{
+			if (auto session = host_.sessionForTask(answererTid))
+				if (!session.toolCallWaitUnbounded)
+					return nonblockingResult(answerer, call, "Answer",
+						CallOutcome(qid: qid, tid: answered.askerTid, status: "complete"), [
+							"target": writerInSharedWorktree(answered.askerTid, answerer)
+								? to!string(answered.askerTid) : "",
+						]);
 			if (answerer.status != TaskStatus.waiting)
 				host_.transitionTaskFrom(answererTid,
 					[TaskStatus.active, TaskStatus.alive], TaskStatus.waiting,
@@ -1692,6 +1760,18 @@ public:
 			return awaitEvent(answererTid, call, answeredQid: qid, cancellation: cancellation, askerTid: answered.askerTid);
 		}
 		return resolve(deliveredAnswer(q.askerTid, qid));
+	}
+
+	private Promise!McpResult nonblockingResult(TaskData* task, ToolCallEnricher call, string tool,
+		CallOutcome outcome, string[string] vars)
+	{
+		foreach (key; ["started", "deferred", "question", "target"])
+			vars.require(key);
+		vars["holds_worktree"] = holdsWorktree(task) ? "yes" : "";
+		outcome.note = host_.readPromptFile("prompts/nonblocking_call.md", task.projectPath, vars);
+		infof("carrier tid=%s tool=%s item=%s outcome=returned-unbounded-false events= waited_ms=0",
+			task.tid, tool, carrierItemId(call));
+		return resolve(McpResult.structured(toJson(CarrierResult(result: nullable(outcome)))));
 	}
 
 	Promise!McpResult handleRequest(string callerTidStr, ToolCallEnricher call, string target, string message,
@@ -2476,6 +2556,12 @@ public:
 			pump(askerTid);
 	}
 
+	void failQueuedDelivery(int tid, string reason)
+	{
+		foreach (askerTid; failQuestionsForAnswerer(tid, reason))
+			pump(askerTid);
+	}
+
 	bool withholdToolResult(string tidStr)
 	{
 		import std.conv : to;
@@ -2964,8 +3050,8 @@ public:
 
 	// Recover the recorded outcome even if a follow-up revived the child
 	// or changed its result text.
-	// A legacy pending child keeps its slot until it is started manually or
-	// deleted. Startup resumes only children that had already started.
+	// Startup resolves queued workflow launches after rebuilding their batch
+	// ownership and restoring the in-flight task state.
 	void rebuildWaits()
 	{
 		assert(carriers_.length == 0, "Restoring waits requires an inactive backend");
@@ -3016,6 +3102,22 @@ public:
 		return hasOutstandingWait(tid) || (pending !is null && !pending.empty);
 	}
 
+	void finishStartupRecovery(ref TaskTable tasks)
+	{
+		int[] interruptedStarts;
+		foreach (ref task; tasks)
+			if (task.status == TaskStatus.pending
+				&& (task.relationType == "continuation" || pendingBatchParent(task.tid)))
+				interruptedStarts ~= task.tid;
+		foreach (tid; interruptedStarts)
+		{
+			auto task = requireTask(tid, "Interrupted launch must exist");
+			failLaunch(tid, task, "This sub-task never started because CyDo restarted while it was waiting for the worktree. You may create it again.");
+			recordChildTerminal(tid);
+		}
+		pumpRestoredMailboxes();
+	}
+
 	void pumpRestoredMailboxes()
 	{
 		foreach (tid; mailboxes_.keys)
@@ -3043,9 +3145,11 @@ private:
 	}
 
 	void observeSubmission(int tid, TurnClaim claim, Promise!SubmissionOutcome submission,
-		void delegate(Exception) rejected, void delegate() cancelled)
+		void delegate(Exception) rejected, void delegate() cancelled, void delegate() onSettlement = null)
 	{
 		submission.then((SubmissionOutcome outcome) {
+			if (onSettlement !is null)
+				onSettlement();
 			if (outcome.cancelled)
 				cancelled();
 			else if (outcome.rejection !is null)
@@ -3060,6 +3164,46 @@ private:
 		Promise!void delegate(AgentSession) beforeSubmit = null,
 		void delegate() wakeCancelled = null)
 	{
+		auto origin = kind == KnownSystemMessageKind.modeSwitch ? AdmissionOrigin.continuation
+			: kind == KnownSystemMessageKind.handoff ? AdmissionOrigin.successor : AdmissionOrigin.child;
+		void delegate() releasePrompt;
+		if (origin != AdmissionOrigin.continuation)
+		{
+			auto task = requireTask(tid, "Initial prompt requires a task");
+			const reserved = task.claimSessionStart(workflow: true);
+			assert(reserved, "Workflow must own the first prompt");
+			releasePrompt = {
+				if (auto current = host_.getTask(tid))
+					current.releaseSessionStart();
+			};
+		}
+		admitAction(tid, origin, {
+			auto task = host_.getTask(tid);
+			if (task is null || task.treeKilled || host_.shuttingDown())
+			{
+				if (releasePrompt !is null)
+					releasePrompt();
+				return;
+			}
+			submitAdmittedTaskMessage(tid, kind, prompt, subject, meta, failed, accepted,
+				beforeSubmit, wakeCancelled, releasePrompt);
+		}, {
+			if (releasePrompt !is null)
+				releasePrompt();
+			if (wakeCancelled !is null)
+				wakeCancelled();
+			else if (auto task = host_.getTask(tid))
+				if (task.status == TaskStatus.pending && !host_.shuttingDown())
+					failed(new SessionSubmissionCancelled("Task was cancelled before it started"));
+		});
+	}
+
+	private void submitAdmittedTaskMessage(int tid, KnownSystemMessageKind kind, string prompt,
+		string subject, const(CydoMeta)[] meta, void delegate(Exception) failed,
+		void delegate(AgentSession) accepted,
+		Promise!void delegate(AgentSession) beforeSubmit, void delegate() wakeCancelled,
+		void delegate() releasePrompt)
+	{
 		auto claim = host_.claimTurn(tid, TurnPurpose.mainWork);
 		bool granted;
 		auto submission = submitThroughWake(host_.wakeSession, tid, (AgentSession target) {
@@ -3073,7 +3217,7 @@ private:
 		observeSubmission(tid, claim, submission, failed, {
 			if (!granted && wakeCancelled !is null)
 				wakeCancelled();
-		});
+		}, releasePrompt);
 	}
 
 	private static McpResult recordedResult(string json)
@@ -3466,6 +3610,11 @@ public:
 	/// completion will pump again.
 	bool pump(int tid)
 	{
+		return pump(tid, false);
+	}
+
+	private bool pump(int tid, bool admitted)
+	{
 		import std.array : join;
 		import std.conv : to;
 
@@ -3496,6 +3645,11 @@ public:
 		// Completing the batch queues its event and unparks the mailbox.
 		if (mailbox(tid).empty || mailbox(tid).parked)
 			return true;
+		if (!admitted)
+		{
+			admitAction(tid, AdmissionOrigin.pump, { pump(tid, true); }, () {});
+			return true;
+		}
 		assert(host_.wakeSession !is null
 			&& host_.sendPreparedKnownSystemMessage !is null,
 			"Mailbox delivery requires wakeSession and send hosts");
@@ -3768,6 +3922,11 @@ private:
 
 	bool deliverInbox(int tid)
 	{
+		return deliverInbox(tid, false);
+	}
+
+	private bool deliverInbox(int tid, bool admitted)
+	{
 		auto waiting = carriers_.get(tid, null);
 		auto task = host_.getTask(tid);
 		if (!waiting.length || mailbox(tid).empty || task is null || task.treeKilled
@@ -3776,7 +3935,15 @@ private:
 		auto recipient = host_.sessionForTask(tid);
 		if (!host_.canWrite(tid, recipient))
 			return false;
+		if (!admitted)
+		{
+			bool delivered;
+			admitAction(tid, AdmissionOrigin.delivery, { delivered = deliverInbox(tid, true); }, () {});
+			return delivered;
+		}
 		carriers_.remove(tid);
+		foreach (ref carrier; waiting)
+			task.removeLockCarrier(carrier.lockCarrier);
 		auto events = mailbox(tid).drain();
 		MailboxEvent[][] assigned = new MailboxEvent[][](waiting.length);
 		foreach (event; events)
@@ -3849,6 +4016,9 @@ private:
 					carriers_[tid] = remaining;
 				else
 					carriers_.remove(tid);
+				if (auto task = host_.getTask(tid))
+					task.removeLockCarrier(carrier.lockCarrier,
+						cast(CarrierCancelled) cause !is null || cast(CarrierBackgrounded) cause !is null);
 				publishWait(tid);
 				if (cast(CarrierCancelled) cause)
 				{
@@ -3856,6 +4026,9 @@ private:
 					auto recipient = host_.sessionForTask(tid);
 					bool closing = host_.shuttingDown() || task.treeKilled || task.turns.endRequested
 						|| task.processQueue.deadPending || !host_.canWrite(tid, recipient);
+					if (!closing)
+						infof("carrier released tid=%d tool=%s source=%s", tid, carrier.tool,
+							cancellation !is null && cancellation.cancelledByDriver ? "driver" : "disconnect");
 					logCarrier(tid, carrier, closing ? "closing" : "abandoned");
 					result.fulfill(McpResult(cancelled, true));
 				}
@@ -3878,9 +4051,12 @@ private:
 			}
 		}
 
-		carriers_[tid] ~= Carrier(call, carrierItemId(call),
+		auto itemId = carrierItemId(call);
+		auto lockCarrier = requireTask(tid, "Carrier caller must exist").addLockCarrier(itemId, tool);
+		carriers_[tid] ~= Carrier(call, itemId,
 			withdraw: &withdraw, result: result, tool: tool, started: MonoTime.currTime,
-			answeredQid: answeredQid, askerTid: askerTid, batchId: batchId, qid: qid);
+			answeredQid: answeredQid, askerTid: askerTid, batchId: batchId, qid: qid,
+			lockCarrier: lockCarrier);
 		if (cancellation !is null)
 			cancellation.onCancel({ withdraw(new CarrierCancelled); });
 		if (!deliverInbox(tid))
@@ -4962,6 +5138,8 @@ version (unittest) private final class TestWorkflowSessions
 
 version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToolsHost host)
 {
+	if (host.shuttingDown is null)
+		host.shuttingDown = () => false;
 	if (host.sessionForTask is null)
 		host.sessionForTask = (int) => null;
 	if (host.canWrite is null)
@@ -6525,6 +6703,7 @@ unittest
 			catalogChanged: (int tid) {},
 			isSingletonTask: (const TaskData* td) => false,
 			hasOutstandingWork: &b.hasOutstandingWork,
+			pump: &b.pump,
 			unparkMailbox: (int) {},
 			sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retryToolCall) {
 				nudged ~= tid;
@@ -7030,6 +7209,7 @@ unittest
 			catalogChanged: (int tid) {},
 			isSingletonTask: (const TaskData* td) => false,
 			hasOutstandingWork: &b.hasOutstandingWork,
+			pump: &b.pump,
 			unparkMailbox: (int) {},
 			sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retryToolCall) {
 				assert(retryToolCall);
@@ -18981,68 +19161,594 @@ unittest
 		}
 	}
 }
+/// A scripted agent session for the explorer. It permits tools only through
+/// the admission callback the real runner installs.
+version (unittest) private final class ExplorerSession
+	: imported!"cydo.workflow.sessions.task_runner".YieldGateTestSession, ToolAdmissionSession
+{
+	private ToolAdmission admission_;
+	@property void onToolAdmission(ToolAdmission callback) { admission_ = callback; }
+	Promise!void admitTool(ToolAdmissionRequest request) { return admission_(request); }
+}
+
+/// The task types the runner reads to decide which tasks write a worktree.
+version (unittest) private auto explorerTaskTypeCatalog(string root, string extraTypes = null)
+{
+	import cydo.domain.task_types.catalog : TaskTypeCatalog;
+	import std.file : mkdirRecurse, write;
+	import std.path : buildPath;
+
+	auto defs = buildPath(root, "explorer-defs");
+	mkdirRecurse(buildPath(defs, "system_prompts"));
+	write(buildPath(defs, "system_prompts", "master.md"), "{{ role_prompt }}");
+	// The catalog is rejected as a whole without the built-in entry point's template.
+	mkdirRecurse(buildPath(defs, "prompts"));
+	write(buildPath(defs, "prompts", "blank.md"), "{{ task_description }}");
+	auto types = buildPath(defs, "task-types.yaml");
+	write(types, "task_types:\n  parent:\n    model_class: large\n  child:\n    model_class: large\n"
+		~ extraTypes);
+	return new TaskTypeCatalog(buildPath(root, "explorer-config"), defs, types,
+		(string name) => cast(const(string)[]) null);
+}
+
+// Tasks 1-3 share the worktree of key 99 (task 1 is read-only on odd seeds);
+// task 4 is exempt. The real backend, task runner and lock registry run every
+// launch, delivery, pump, admission and sweep. The model plays the harnesses.
+// A child launched by a Task call gets the runner's own session callbacks, so
+// its final result, delayed process exit, exit checks and fix-up are
+// production code. The model decides when the process exits and how the yield
+// probe settles.
 version (unittest) private final class MailboxSchedule
 {
-	import std.algorithm : count, min, sort, swap;
+	import std.algorithm : canFind, count, filter, remove, sort, startsWith;
+	import std.array : array, join;
 	import std.conv : to;
 	import std.format : format;
 	import std.random : Mt19937, uniform;
+	import cydo.protocol : ItemStartedEvent, TurnStopEvent, TranslatedEvent, TaskDiagnosticSeverity;
+	import cydo.workflow.sessions.condition_waits : ConditionWaits, ConditionWaitsHost;
+	import cydo.workflow.sessions.task_runner : TaskSessionRunner, TaskSessionRunnerHost,
+		YieldGateTestAgent, configureControllableSessionHost, makeTestTaskSessionRunner;
+	import cydo.workflow.sessions.yield_gates : YieldGitProbes, YieldProbeInput;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.domain.tasks.model : ProcessState, TaskProcessQueue;
+	import cydo.workflow.worktree_lock : UnpublishedCatalog;
 
+	enum key = 99;
+	/// How the exit checks of a child settle: they pass, the probe fails, they
+	/// ask for a fix-up, or the batch is gone when the result arrives.
+	enum Scan { pass, fail, fixup, discard }
 	enum Kind { answer, ask, task }
 	struct Action { Kind kind; int subject; }
-	struct Receipt
+	/// gated: Copilot (with MCP item IDs) and OpenCode (without). sequential:
+	/// Claude, Codex, Pi. nonblocking: agy.
+	enum Harness { gated, sequential, nonblocking }
+
+	static final class Call
 	{
 		Action action;
 		ToolCallCancellation token;
-		RecordingEnricher call;
-		bool returned;
+		ToolCallEnricher call;
+		string item, tool;
+		bool dispatched, returned, announced, continued;
+		ulong step;
+	}
+
+	static final class Native
+	{
+		string item;
+		bool admitted, done, waitForCompletion;
+		int waitFor;
+		ulong snapshot;
+		ToolAdmissionCancellation cancellation;
+	}
+
+	struct Planned { Call call; Native native; }
+
+	struct Output
+	{
+		enum Type { announce, nativeStart, stop, work, result }
+		Type type;
+		string item, tool;
+		Call call;
+	}
+
+	static struct Agent
+	{
+		Harness harness;
+		bool correlated;
+		ExplorerSession session;
+		Output[] stream;
+		Planned[] planned;
+		uint sequentialPending;
+		Call[] calls;
+		Native[] natives;
+		ulong step, items;
+		string[string] openAnnouncements; // item -> tool
+		bool asking, askForever, job, mustEnd, delivered;
+		int jobWait;
+		ulong jobSnapshot;
+		uint further;
+		/// Launched with the runner's session callbacks.
+		bool production;
+		/// The final result was emitted and no new turn has started since.
+		bool finishing, discarded;
+		Promise!YieldGitProbes probe;
 	}
 
 	MailboxCarrierFixture v;
+	string root;
+	ClaudeCodeAgent childAgent;
+	TaskSessionRunner runner;
+	ConditionWaits waits;
+	LiveToolCalls liveCalls;
 	Mt19937 rng;
+	bool canDefer;
+	bool generating = true;
+	Agent[5] agents;
 	bool[5] started;
 	bool[5] terminal;
 	bool[5] ended;
 	int[5] asks;
-	Receipt*[][5] rounds;
+	ulong[5] outputs;
+	Call[][5] history;
 	struct QuestionDelivery { int asker, answerer; }
 	QuestionDelivery[int] expectedQuestions;
 	alias DeliveryCounts = size_t[5];
 	DeliveryCounts[int][4] delivered;
 	int[int] expectedParents;
+	/// Children whose launch must wait for the caller's turn to end.
+	struct Deferred { int caller; ulong generation; }
+	Deferred[int] deferred;
 	string[] trace;
-	uint pumped;
-	bool canDefer;
-	uint refusedOwed;
-	uint interrupts;
-	uint abandonments;
-	uint backgrounds;
-	uint ends;
-	uint reentries;
+	string[] violations;
+
+	int lastHolder;
+	int[] lastQueued;
+	bool[5] releasable;
+	/// Tasks that were out of the queue at some point of the current step.
+	bool[5] leftQueue;
+
+	uint pumped, refusedOwed, interrupts, abandonments, backgrounds, ends, reentries;
+	uint humanOverrides, activeOverrides, nonblockingReturns, deferredChildren,
+		gatedAdmissions, heldAdmissions, l6Tools, jobs, askHolds, continuations;
+	uint exitScans, exitPasses, exitFailures, exitFixups;
+	uint uncoveredUngatedTools, uncoveredBackgroundJobs, uncoveredUnadmittedChildren;
+
+	uint uncovered() const
+	{
+		return uncoveredUngatedTools + uncoveredBackgroundJobs + uncoveredUnadmittedChildren;
+	}
+
+	this(string path, imported!"cydo.domain.task_types.catalog".TaskTypeCatalog catalog,
+		uint seed, bool canDefer, const(Harness)[] harnesses = null)
+	{
+		v = new MailboxCarrierFixture(path);
+		root = path;
+		childAgent = new YieldGateTestAgent;
+		rng = Mt19937(seed);
+		this.canDefer = canDefer;
+		v.f.taskTypes[1].read_only = false;
+		foreach (tid; 1 .. 5)
+		{
+			auto task = &v.f.tasks[tid];
+			task.closeTurnForTest();
+			task.taskType = tid == 1 ? "parent" : "child";
+		}
+		// On some seeds the root parent works in another worktree, so nothing
+		// it does sweeps the key its children share.
+		v.f.tasks[1].worktreeTid = seed % 4 < 2 ? key : key - 1;
+		v.f.tasks[1].overrides = TaskOverrides(read_only: nullable((seed & 1) != 0));
+		v.f.tasks[2].worktreeTid = key;
+		v.f.tasks[2].parentTid = 0;
+		v.f.tasks[3].worktreeTid = key;
+		v.f.tasks[3].parentTid = 1;
+		v.f.tasks[4].parentTid = 1;
+
+		liveCalls = new LiveToolCalls(LiveToolCallsHost(
+			appendTaskEvent: (int, TranslatedEvent) {},
+			historyGeneration: (int) => 0,
+		));
+		waits = new ConditionWaits(ConditionWaitsHost.init);
+		runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int tid) {
+				auto task = tid in v.f.tasks;
+				return withTestProcessQueue(task);
+			},
+			snapshotTaskIds: () => [1, 2, 3, 4],
+			taskTypeCatalog: catalog,
+			conditionWaits: () => waits,
+			closeToolCalls: &liveCalls.closeTask,
+			persistTaskPaused: (int, bool) {},
+			pauseUnavailableReason: () => cast(string) null,
+			markYieldGateNagged: (int, string) {},
+			requestYieldGateRetry: (int tid, GateFinding finding) {
+				if (agents[tid].production)
+					return v.b.requestYieldGateRetry(tid, finding);
+				requireGrant(tid, "End fix-up turn");
+				openNativeTurn(tid);
+			},
+			// Mirror the production catalog observer in the explorer.
+			catalogChanged: (int tid) {
+				if (runner.worktreeLock !is null && !queued(tid))
+					leftQueue[tid] = true;
+				runner.scheduleWorktreeSweep(tid);
+			},
+			pump: (int tid) => v.b.pump(tid),
+		));
+		wireExitHost();
+		foreach (tid; 1 .. 5)
+		{
+			auto agent = &agents[tid];
+			agent.harness = harnesses.length ? harnesses[tid - 1] : cast(Harness) pick(3);
+			agent.correlated = agent.harness == Harness.sequential
+				|| (agent.harness == Harness.gated && pick(2));
+			agent.session = new ExplorerSession;
+			agent.session.waitsForCydoCalls = agent.harness != Harness.nonblocking;
+			agent.session.observesBackgroundWork = pick(3) != 0;
+			runner.mapTestSession(tid, agent.session,
+				readOnly: v.f.tasks[tid].overrides.read_only.get(false));
+			liveCalls.openTask(tid);
+		}
+		runner.installWorktreeLock(&v.b.failQueuedDelivery);
+		v.f.tasks.bindObserver(runner.observeWorktrees(new UnpublishedCatalog));
+		foreach (tid; 1 .. 5)
+			if (agents[tid].harness == Harness.gated)
+				runner.installTestToolAdmission(tid, agents[tid].session);
+
+		v.b.host_.taskSessionRunner = () => runner;
+		v.b.host_.sessionForTask = &runner.sessionForTask;
+		v.b.host_.canWrite = &runner.canWrite;
+		v.b.host_.claimTurn = (int tid, TurnPurpose purpose) => runner.claimTurn(tid, purpose);
+		v.b.host_.afterWorkspacesSettled = lookup => lookup();
+		// As TaskLifecycle does, without sweeping: app.d's sweep is catalogChanged.
+		auto transition = v.b.host_.transitionTask;
+		v.b.host_.transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange change) {
+			transition(tid, from, to, change);
+			terminalTransition(tid, to);
+		};
+		auto transitionFrom = v.b.host_.transitionTaskFrom;
+		v.b.host_.transitionTaskFrom = (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange change) {
+			transitionFrom(tid, from, to, change);
+			terminalTransition(tid, to);
+		};
+		auto read = v.b.host_.readPromptFile;
+		v.b.host_.readPromptFile = (string relative, string project, string[string] vars) {
+			if (relative == "prompts/nonblocking_call.md")
+				return format("NB holds=%s started=%s deferred=%s target=%s", vars["holds_worktree"],
+					vars["started"], vars["deferred"], vars["target"]);
+			if (relative == "prompts/background_blocks_wait.md")
+				return "BACKGROUND " ~ vars["tool"];
+			if (relative.startsWith("gates/"))
+				return "fix-up";
+			return read(relative, project, vars);
+		};
+		auto send = v.b.host_.sendPreparedKnownSystemMessage;
+		v.b.host_.sendPreparedKnownSystemMessage = (int tid, AgentSession target, TurnClaim claim,
+			const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
+			requireGrant(tid, "idle delivery");
+			resumeFinishingChild(tid);
+			return send(tid, target, claim, blocks, meta, nonce, (TaskData* task) {
+				foreach (block; blocks)
+					observePump(tid, block.text);
+				commit(task);
+			});
+		};
+		auto launch = v.b.host_.sendTaskMessage;
+		v.b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
+			const(ContentBlock)[] broadcast, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
+			requireGrant(tid, agents[tid].finishing ? "fix-up" : "child launch");
+			if (auto pending = tid in deferred)
+				if (turnOpen(pending.caller)
+					&& v.f.tasks[pending.caller].turns.generation == pending.generation)
+					violate(format("writer child %s started before the turn of its non-blocking caller %s ended",
+						tid, pending.caller));
+			deferred.remove(tid);
+			resumeFinishingChild(tid);
+			return launch(tid, target, claim, content, broadcast, meta, nonce, commit);
+		};
+	}
+
+	/// What the runner needs to take a child from its final result through its
+	/// process exit and checks. Nothing here sweeps: only the runner's own
+	/// catalogChanged does, as in app.d.
+	private void wireExitHost()
+	{
+		auto changed = runner.host_.catalogChanged;
+		configureControllableSessionHost(runner.host_, childAgent);
+		with (runner.host_)
+		{
+			catalogChanged = changed;
+			openToolCalls = (int tid) => liveCalls.openTask(tid);
+			closeToolCalls = &liveCalls.closeTask;
+			currentConfig = () => new imported!"cydo.runtime.config".CydoConfig;
+			worktreePath = (const TaskData* task) => format("explorer-worktree-%s", task.tid);
+			outputPath = (const TaskData* task) => "";
+			hasLiveBatchOwner = (int tid) => v.b.hasLiveBatchOwner(tid);
+			hasOutstandingWork = (int tid) => v.b.hasOutstandingWork(tid);
+			hasPendingChildQuestion = (int tid) => v.b.hasPendingChildQuestion(tid);
+			sendPendingChildAnswerReminder = (int tid, AgentSession target) =>
+				v.b.sendPendingChildAnswerReminder(tid, target);
+			failPresentedChildQuestions = (int tid, string reason) => v.b.failPresentedChildQuestions(tid, reason);
+			failSessionQuestionsOnExit = (int tid, bool planned) => v.b.failSessionQuestionsOnExit(tid, planned);
+			abandonTreeWork = (int tid) => v.b.abandonTreeWork(tid);
+			onTaskTurnCompletedAlive = (int tid) => v.b.onTaskTurnCompletedAlive(tid);
+			finalizeCompletedSubTask = (int tid) => v.b.finalizeCompletedSubTask(tid);
+			recordChildTerminal = (int tid) => v.b.recordChildTerminal(tid);
+			transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange change) =>
+				v.b.host_.transitionTask(tid, from, to, change);
+			transitionTaskFrom = (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange change) =>
+				v.b.host_.transitionTaskFrom(tid, from, to, change);
+			persistResultText = (int tid, string text) {};
+			persistYieldedOutcome = (int tid, string text) {};
+			appendTaskDiagnostic = (int tid, string subject, string body, TaskDiagnosticSeverity severity) {};
+			markYieldGateNagged = (int tid, string gate) {
+				if (agents[tid].production)
+					v.f.tasks[tid].naggedYieldGates.mark(gate);
+			};
+			runYieldProbe = (YieldProbeInput input, YieldGitProbes delegate() job) {
+				// The probe input names its task only through its worktree; the one
+				// task without a shared worktree is task 4.
+				const tid = input.worktreeTid ? input.worktreePath["explorer-worktree-".length .. $].to!int : 4;
+				assert(agents[tid].finishing && agents[tid].probe is null, trace.join("\n"));
+				requireGrant(tid, "exit checks");
+				trace ~= format("%s exit checks start", tid);
+				++exitScans;
+				return agents[tid].probe = new Promise!YieldGitProbes;
+			};
+		}
+	}
+
+	/// A new turn of a child after its final result: a fix-up, or a delivery
+	/// that the result did not end.
+	private void resumeFinishingChild(int tid)
+	{
+		if (agents[tid].finishing)
+			agents[tid].finishing = terminal[tid] = false;
+	}
+
+	private void terminalTransition(int tid, TaskStatus to)
+	{
+		if (agents[tid].production && (to == TaskStatus.completed || to == TaskStatus.failed))
+			v.b.onTaskTerminal(tid);
+	}
+
+	/// A new process for a child, installed the way the runner installs one.
+	private void spawnSession(int tid)
+	{
+		auto agent = &agents[tid];
+		auto previous = agent.session;
+		agent.session = new ExplorerSession;
+		agent.session.waitsForCydoCalls = previous.waitsForCydoCalls;
+		agent.session.observesBackgroundWork = previous.observesBackgroundWork;
+		runner.installControllableSession(tid, agent.session, childAgent,
+			imported!"cydo.runtime.launch.types".NativeHistoryProfile(childAgent.driver, root ~ "/explorer-claude"), null,
+			readOnly: v.f.tasks[tid].overrides.read_only.get(false));
+	}
+
+	private void installProductionSession(int tid)
+	{
+		auto task = &v.f.tasks[tid];
+		auto production = runner.makeProcessQueueSF(tid);
+		task.installProcessQueue(new TaskProcessQueue((ProcessState goal) {
+			if (goal == ProcessState.Dead)
+				return production(goal);
+			// A fix-up wakes the task after its process exited.
+			spawnSession(tid);
+			return resolve(goal);
+		}, ProcessState.Alive));
+		// No disk measurement is modelled.
+		task.naggedYieldGates.mark(diskCleanupGate);
+		agents[tid].production = true;
+		spawnSession(tid);
+	}
+
+	/// The child has had its final result and its checks have not finished.
+	bool exitRunning(int tid)
+	{
+		auto status = v.f.tasks[tid].status;
+		return agents[tid].finishing && !agents[tid].discarded
+			&& status != TaskStatus.completed && status != TaskStatus.failed;
+	}
+
+	private bool mayExit(int tid)
+	{
+		auto session = runner.sessionForTask(tid);
+		return agents[tid].finishing && session !is null && session.inputClosed;
+	}
+
+	void exitProcess(int tid)
+	{
+		assert(mayExit(tid), trace.join("\n"));
+		trace ~= format("%s process exits", tid);
+		agents[tid].session.exit(0);
+	}
+
+	void settleScan(int tid, Scan outcome)
+	{
+		auto agent = &agents[tid];
+		auto probe = agent.probe;
+		assert(probe !is null, trace.join("\n"));
+		agent.probe = null;
+		trace ~= format("%s exit checks: %s", tid, outcome);
+		final switch (outcome)
+		{
+		case Scan.pass:
+			++exitPasses;
+			probe.fulfill(YieldGitProbes());
+			break;
+		case Scan.fail:
+			++exitFailures;
+			probe.reject(new Exception("explorer probe failure"));
+			break;
+		case Scan.fixup:
+			++exitFixups;
+			probe.fulfill(YieldGitProbes(missingOutputs: "report"));
+			break;
+		case Scan.discard:
+			// The parent's tree work is abandoned while the probe runs.
+			agent.discarded = true;
+			v.b.abandonTreeWork(v.f.tasks[tid].parentTid);
+			drainNextTicks();
+			probe.fulfill(YieldGitProbes());
+			break;
+		}
+	}
+
+	/// Tasks 1 and 2 begin like any other work: through the launch admission.
+	void begin(int[] roots = [1, 2])
+	{
+		foreach (tid; roots)
+		{
+			started[tid] = true;
+			v.f.tasks[tid].status = TaskStatus.pending;
+			submitStart(tid);
+		}
+		settle();
+	}
+
+	private void submitStart(int tid)
+	{
+		v.b.submitInitialTaskMessage(tid, KnownSystemMessageKind.taskPrompt, "explorer task", "subject",
+			null, (Exception error) { violate(format("launch of %s failed: %s", tid, error.msg)); });
+	}
+
+	int pick(size_t n) { return cast(int) uniform(0, n, rng); }
+	void violate(string what) { violations ~= what; trace ~= "VIOLATION " ~ what; }
+	bool turnOpen(int tid) { return v.f.tasks[tid].turns.turnOpen; }
+	int holder() { return runner.worktreeLock.holder(key); }
+	bool queued(int tid) { return runner.worktreeLock.queued(tid); }
+	bool writer(int tid)
+	{
+		auto task = &v.f.tasks[tid];
+		return lockKey(task) == key && !(tid == 1 && task.overrides.read_only.get(false));
+	}
+	void requireGrant(int tid, string what)
+	{
+		if (writer(tid) && holder != tid)
+			violate(format("%s to writer %s while task %s holds the worktree", what, tid, holder));
+	}
+	bool blocked(int tid)
+	{
+		return agents[tid].calls.any!(call => !call.returned);
+	}
+	bool admittedNative(int tid)
+	{
+		return agents[tid].natives.any!(native => native.admitted && !native.done);
+	}
+
+	/// What CyDo may treat as waiting: a call that is still open and whose
+	/// announcement it has read. Calls without MCP IDs are matched by tool.
+	private bool observedWaiting(int tid)
+	{
+		auto agent = &agents[tid];
+		if (admittedNative(tid))
+			return false;
+		foreach (call; agent.calls)
+		{
+			if (call.returned || call.continued)
+				continue;
+			if (agent.correlated ? call.announced && (call.item in agent.openAnnouncements) !is null
+				: agent.openAnnouncements.byValue.canFind(call.tool))
+				return true;
+		}
+		return false;
+	}
+
+	private bool mayRelease(int tid)
+	{
+		auto task = &v.f.tasks[tid];
+		if (writer(tid) && exitRunning(tid))
+			return false;
+		if (!writer(tid) || observedWaiting(tid) || runner.sessionForTask(tid) is null)
+			return true;
+		auto session = agents[tid].session;
+		return !task.turns.turnOpen && !task.turns.submissionPending
+			&& !(session.observesBackgroundWork && session.runningBackgroundWork.length);
+	}
+
+	private void boundary()
+	{
+		foreach (tid; 1 .. 5)
+			if (mayRelease(tid))
+				releasable[tid] = true;
+	}
+
+	/// Let the backend and the lock settle, then check what CyDo may never do.
+	void settle()
+	{
+		boundary();
+		drainNextTicks();
+		runner.worktreeLock.checkQuiet();
+		boundary();
+		auto current = holder;
+		if (current != lastHolder)
+			trace ~= format("holder %s -> %s", lastHolder, current);
+		int[] waiting;
+		foreach (tid; 1 .. 5)
+		{
+			if (queued(tid))
+				waiting ~= tid;
+			if (admittedNative(tid) && writer(tid) && current != tid)
+				violate(format("gated tool of %s is running while task %s holds the worktree", tid, current));
+			if (runner.sessionForTask(tid) is null && v.f.tasks[tid].turns.busy)
+				violate(format("task %s has a busy turn without a session", tid));
+			if (!v.f.tasks[tid].turns.lockCarrierMatchesComplete)
+				violate(format("task %s has an unmatched call beside an available announcement", tid));
+			if (agents[tid].harness == Harness.nonblocking && v.b.carriers_.get(tid, null).length)
+				violate(format("non-blocking task %s has a registered carrier", tid));
+		}
+		if (lastHolder && current != lastHolder && !releasable[lastHolder])
+			violate(exitRunning(lastHolder)
+				? format("worktree released from %s between its final result and the end of its exit checks",
+					lastHolder)
+				: format("worktree released from %s while it was active", lastHolder));
+		// Its checks are over and it has no process left to wait for, so nothing
+		// later is owed to it that would sweep its key.
+		if (current && agents[current].finishing && !exitRunning(current) && !turnOpen(current)
+			&& !v.f.tasks[current].turns.submissionPending && !admittedNative(current) && waiting.length)
+			violate(format("worktree stranded on %s after its exit checks settled, with %s queued",
+				current, waiting));
+		if (current && current != lastHolder && !lastQueued.canFind(current))
+			foreach (tid; lastQueued)
+				if (waiting.canFind(tid) && !leftQueue[tid])
+					violate(format("task %s was adopted ahead of queued task %s", current, tid));
+		lastHolder = current;
+		lastQueued = waiting;
+		releasable[] = false;
+		leftQueue[] = false;
+	}
 
 	int[] targets(int tid)
 	{
 		int[] result;
-		foreach (receipt; rounds[tid])
+		foreach (call; agents[tid].calls)
 		{
-			if (receipt.returned)
+			if (call.returned)
 				continue;
-			final switch (receipt.action.kind)
+			final switch (call.action.kind)
 			{
 			case Kind.ask:
 			case Kind.task:
-				result ~= receipt.action.subject;
+				result ~= call.action.subject;
 				break;
 			case Kind.answer:
-				foreach (qid, question; v.b.questions_)
-					if (question.askerTid == tid && question.state == QuestionState.open)
-						result ~= question.answererTid;
-				foreach (child; 1 .. 5)
-					if (started[child] && !terminal[child] && v.f.tasks[child].parentTid == tid)
-						result ~= child;
+				result ~= outstandingTargets(tid);
 				break;
 			}
 		}
+		return result;
+	}
+
+	int[] outstandingTargets(int tid)
+	{
+		int[] result;
+		foreach (qid, question; v.b.questions_)
+			if (question.askerTid == tid && question.state == QuestionState.open)
+				result ~= question.answererTid;
+		foreach (child; 1 .. 5)
+			if (started[child] && !terminal[child] && v.f.tasks[child].parentTid == tid)
+				result ~= child;
 		return result;
 	}
 
@@ -19062,97 +19768,215 @@ version (unittest) private final class MailboxSchedule
 		return false;
 	}
 
-	this(string path, uint seed, bool canDefer)
+	// ---- harness output ----
+
+	private void observe(int tid, string json, bool requiresAdmission = false)
 	{
-		v = new MailboxCarrierFixture(path);
-		rng = Mt19937(seed);
-		this.canDefer = canDefer;
-		started[1] = started[2] = true;
-		v.f.tasks[2].parentTid = 0;
-		v.b.host_.afterWorkspacesSettled = lookup => lookup();
-		auto send = v.b.host_.sendPreparedKnownSystemMessage;
-		v.b.host_.sendPreparedKnownSystemMessage = (int tid, AgentSession target, TurnClaim claim,
-			const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
-			return send(tid, target, claim, blocks, meta, nonce, (TaskData* task) {
-				foreach (block; blocks)
-					observePump(tid, block.text);
-				commit(task);
-			});
-		};
+		auto event = TranslatedEvent(json, null);
+		event.toolStartRequiresAdmission = requiresAdmission;
+		runner.observeTestOutput(tid, event);
 	}
 
-	int pick(size_t n) { return cast(int) uniform(0, n, rng); }
-
-	bool blocked(int tid)
+	private void markContinued(int tid)
 	{
-		return rounds[tid].any!(receipt => !receipt.returned);
+		foreach (call; agents[tid].calls)
+			if (!call.returned && !call.continued && call.announced && call.step < agents[tid].step)
+			{
+				call.continued = true;
+				++continuations;
+				++activeOverrides;
+			}
 	}
 
-	Receipt* dispatch(int tid, Action action)
+	private void emit(int tid)
 	{
-		auto receipt = new Receipt(action, new ToolCallCancellation, new RecordingEnricher);
-		rounds[tid] ~= receipt;
-		trace ~= format("%s %s %s", tid, action.kind, action.subject);
+		auto agent = &agents[tid];
+		auto output = agent.stream[0];
+		agent.stream = agent.stream[1 .. $];
+		final switch (output.type)
+		{
+		case Output.Type.announce:
+			trace ~= format("%s announce %s %s", tid, output.tool, output.item);
+			agent.openAnnouncements[output.item] = output.tool;
+			if (output.call !is null)
+			{
+				output.call.announced = true;
+				output.call.step = agent.step;
+			}
+			observe(tid, toJson(ItemStartedEvent(item_id: output.item, item_type: "tool_use",
+				name: output.tool, tool_server: "cydo")));
+			break;
+		case Output.Type.nativeStart:
+			const gated = agent.harness == Harness.gated;
+			if (!gated)
+				markContinued(tid);
+			observe(tid, toJson(ItemStartedEvent(item_id: output.item, item_type: "tool_use",
+				name: "Bash")), gated);
+			break;
+		case Output.Type.stop:
+			++agent.step;
+			observe(tid, toJson(TurnStopEvent()));
+			break;
+		case Output.Type.work:
+			trace ~= format("%s works", tid);
+			markContinued(tid);
+			observe(tid, toJson(ItemStartedEvent(item_id: output.item, item_type: "text")));
+			break;
+		case Output.Type.result:
+			agent.openAnnouncements.remove(output.item);
+			observe(tid, `{"type":"item/result","item_id":"` ~ output.item ~ `","content":""}`);
+			break;
+		}
+	}
+
+	private string nextItem(int tid)
+	{
+		return format("t%s-%s", tid, ++agents[tid].items);
+	}
+
+	// ---- CyDo calls ----
+
+	private static string toolName(Kind kind)
+	{
+		final switch (kind)
+		{
+		case Kind.answer: return "Answer";
+		case Kind.ask: return "Ask";
+		case Kind.task: return "Task";
+		}
+	}
+
+	private Call newCall(int tid, Action action)
+	{
+		auto call = new Call;
+		call.action = action;
+		call.tool = toolName(action.kind);
+		call.item = nextItem(tid);
+		call.token = new ToolCallCancellation;
+		return call;
+	}
+
+	void dispatch(int tid, Call c)
+	{
+		auto agent = &agents[tid];
+		const action = c.action;
+		c.call = agent.correlated ? cast(ToolCallEnricher) liveCalls.register(tid, c.item, c.token)
+			: cast(ToolCallEnricher) new RecordingEnricher;
+		c.dispatched = true;
+		trace ~= format("%s %s %s (%s)", tid, action.kind, action.subject, c.item);
+		const held = runner.worktreeLock.holder(lockKey(&v.f.tasks[tid])) == tid;
+		const holdsNote = held ? "yes" : "";
 		auto owed = action.kind == Kind.ask ? v.b.presentedQuestionFor(tid, action.subject) : 0;
+		agent.calls ~= c;
+		history[tid] ~= c;
 		Promise!McpResult pending;
-		bool[int] existingQuestions;
+		bool[int] existing;
 		final switch (action.kind)
 		{
 		case Kind.ask:
 			++asks[tid];
 			foreach (qid; v.b.questions_.keys)
-				existingQuestions[qid] = true;
-			pending = v.b.handleAsk(tid.to!string, receipt.call, "explorer question", action.subject, receipt.token);
+				existing[qid] = true;
+			pending = v.b.handleAsk(tid.to!string, c.call, "explorer question", action.subject, c.token);
 			foreach (qid; v.b.questions_.keys)
-				if (qid !in existingQuestions)
+				if (qid !in existing)
 					expectedQuestions[qid] = QuestionDelivery(tid, action.subject);
 			break;
 		case Kind.answer:
-			pending = v.b.handleAnswer(tid.to!string, receipt.call, action.subject,
-				format("reply-%s:", action.subject), receipt.token);
+			pending = v.b.handleAnswer(tid.to!string, c.call, action.subject,
+				format("reply-%s:", action.subject), c.token);
 			break;
 		case Kind.task:
-			started[action.subject] = true;
-			v.f.tasks[action.subject].parentTid = tid;
-			expectedParents[action.subject] = tid;
-			pending = v.b.registerBatchAndAwait(tid.to!string, receipt.call,
-				[LaunchedTask(action.subject)], receipt.token);
+			auto child = action.subject;
+			auto refusal = v.b.backgroundTaskRefusal(tid.to!string, c.call, writer(tid) && child != 4);
+			if (refusal.isError)
+			{
+				pending = resolve(refusal);
+				break;
+			}
+			started[child] = true;
+			auto task = &v.f.tasks[child];
+			task.parentTid = tid;
+			task.worktreeTid = child == 4 ? 0 : key;
+			// Before the task turns pending: installing activates an accepted one.
+			installProductionSession(child);
+			task.status = TaskStatus.pending;
+			expectedParents[child] = tid;
+			const shares = writer(child) && writer(tid);
+			submitStart(child);
+			pending = v.b.registerBatchAndAwait(tid.to!string, c.call, [LaunchedTask(child)], c.token);
+			if (agent.harness == Harness.nonblocking && shares)
+			{
+				if (held)
+				{
+					if (task.status != TaskStatus.pending)
+						violate(format("writer child %s of holding non-blocking task %s was not deferred", child, tid));
+					deferred[child] = Deferred(tid, v.f.tasks[tid].turns.generation);
+					++deferredChildren;
+				}
+				else
+					++uncoveredUnadmittedChildren;
+			}
 			break;
 		}
 		pending.then((McpResult result) {
-			receipt.returned = true;
+			c.returned = true;
+			trace ~= format("%s got (holder %s) %s %s", tid, holder, c.item, result.text);
+			const nonblocking = result.text.canFind("NB holds=");
 			if (owed)
 			{
-				assert(result.isError && result.text.canFind("Answer that question first."), trace.join("\n"));
+				assert(result.isError && (result.text.canFind("Answer that question first.")
+					|| result.text.canFind("BACKGROUND")), trace.join("\n"));
 				++refusedOwed;
 			}
-			observeCarrier(tid, result);
+			if (nonblocking)
+			{
+				if (!result.text.canFind("holds=" ~ holdsNote ~ " "))
+					violate(format("non-blocking note of %s disagrees with the grant: %s", tid, result.text));
+				++nonblockingReturns;
+				agent.mustEnd = true;
+				agent.further = pick(3);
+			}
+			bool events = observeCarrier(tid, result);
+			// The agent goes on once every call of its message has returned.
+			// Until then a later call may block it again and pass the grant on.
+			if (events && !terminal[tid])
+			{
+				if (!blocked(tid))
+					requireGrant(tid, "blocked delivery");
+				agent.delivered = true;
+			}
+			if (result.isError && !events)
+				agent.delivered = false;
+			if (turnOpen(tid))
+				agent.stream ~= Output(Output.Type.result, c.item);
 			v.b.onToolCallDelivered(tid.to!string, result);
 		}).ignoreResult();
-		return receipt;
 	}
 
-	void observe(MailboxEvent.Kind kind, int id, int recipient)
+	void observeEvent(MailboxEvent.Kind kind, int id, int recipient)
 	{
 		++delivered[kind].require(id)[recipient];
 	}
 
-	void observeCarrier(int recipient, McpResult result)
+	bool observeCarrier(int recipient, McpResult result)
 	{
 		import std.json : parseJSON;
 
 		if (!result.structuredContent)
-			return;
+			return false;
 		auto payload = parseJSON(result.structuredContent.json);
 		auto events = "events" in payload.object;
 		if (events is null)
-			return;
+			return false;
+		bool any;
 		foreach (event; events.array)
 		{
+			any = true;
 			if (auto tasks = "tasks" in event)
 			{
 				foreach (child; tasks.array)
-					observe(MailboxEvent.Kind.batch, cast(int) child["tid"].integer, recipient);
+					observeEvent(MailboxEvent.Kind.batch, cast(int) child["tid"].integer, recipient);
 				continue;
 			}
 			auto status = event["status"].str;
@@ -19166,8 +19990,9 @@ version (unittest) private final class MailboxSchedule
 			case "failed": kind = MailboxEvent.Kind.failed; break;
 			default: assert(false, status);
 			}
-			observe(kind, cast(int) event["qid"].integer, recipient);
+			observeEvent(kind, cast(int) event["qid"].integer, recipient);
 		}
+		return any;
 	}
 
 	void observePump(int recipient, string body)
@@ -19177,253 +20002,1298 @@ version (unittest) private final class MailboxSchedule
 		// The explorer issues fixed text, so these tokens identify deliveries
 		// even when several occurrences share a single content block.
 		foreach (hit; body.matchAll(ctRegex!(r"(?:Question from task [0-9]+|Follow-up question from parent task) \(qid=([0-9]+)\)")))
-			observe(MailboxEvent.Kind.question, hit[1].to!int, recipient);
+			observeEvent(MailboxEvent.Kind.question, hit[1].to!int, recipient);
 		foreach (hit; body.matchAll(ctRegex!(r"reply-([0-9]+):")))
-			observe(MailboxEvent.Kind.answer, hit[1].to!int, recipient);
+			observeEvent(MailboxEvent.Kind.answer, hit[1].to!int, recipient);
 		foreach (hit; body.matchAll(ctRegex!(r"Question ([0-9]+): Session ended")))
-			observe(MailboxEvent.Kind.failed, hit[1].to!int, recipient);
+			observeEvent(MailboxEvent.Kind.failed, hit[1].to!int, recipient);
 		foreach (hit; body.matchAll(ctRegex!(r"child-([0-9]+):")))
-			observe(MailboxEvent.Kind.batch, hit[1].to!int, recipient);
+			observeEvent(MailboxEvent.Kind.batch, hit[1].to!int, recipient);
 	}
 
-	bool intervene()
+	// ---- native tools ----
+
+	private Native newNative(int tid)
 	{
-		int[] endings;
-		Receipt*[] pending;
-		int[] pendingTids;
-		foreach (tid; 1 .. 5)
+		auto native = new Native;
+		native.item = nextItem(tid);
+		return native;
+	}
+
+	void requestAdmission(int tid, Native native)
+	{
+		auto agent = &agents[tid];
+		agent.natives ~= native;
+		native.cancellation = new ToolAdmissionCancellation;
+		trace ~= format("%s requests tool %s", tid, native.item);
+		agent.session.admitTool(ToolAdmissionRequest(native.item, null, native.cancellation)).then(() {
+			native.admitted = true;
+			++gatedAdmissions;
+			trace ~= format("%s tool %s admitted", tid, native.item);
+			requireGrant(tid, "gated admission");
+			native.snapshot = native.waitFor ? outputs[native.waitFor] : 0;
+		}, (Exception error) {
+			native.done = true;
+		}).ignoreResult();
+		if (!native.admitted)
+			++heldAdmissions;
+	}
+
+	/// Native work on a session without a gate.
+	void runUngated(int tid)
+	{
+		trace ~= format("%s runs an ungated tool", tid);
+		if (writer(tid) && holder != tid)
 		{
-			if (!started[tid] || terminal[tid])
-				continue;
-			if (tid != 1 && v.b.questions_.byValue.any!(q =>
-				q.askerTid == tid && q.state == QuestionState.open))
-				endings ~= tid;
-			foreach (receipt; rounds[tid])
-				if (!receipt.returned && !receipt.token.cancelled)
-					if (v.b.carriers_.get(tid, null).any!(carrier => carrier.call is receipt.call))
-					{
-						pending ~= receipt;
-						pendingTids ~= tid;
-					}
+			if (agents[tid].harness == Harness.sequential && agents[tid].delivered)
+				violate(format("sequential sibling of %s ran without the grant after a delivery", tid));
+			++uncoveredUngatedTools;
 		}
-		auto choice = pick(1 + endings.length + 3 * pending.length);
-		if (!choice)
-			return false;
-		if (choice > endings.length)
-		{
-			auto index = choice - endings.length - 1;
-			if (index < pending.length)
-			{
-				trace ~= format("%s cancel pending call", pendingTids[index]);
-				pending[index].token.cancel();
-				++abandonments;
-			}
-			else if (index < 2 * pending.length)
-			{
-				index -= pending.length;
-				trace ~= format("%s background pending call", pendingTids[index]);
-				assert(v.b.backgroundCarrier(pendingTids[index], pending[index].call) is null);
-				++backgrounds;
-			}
-			else
-			{
-				auto tid = pendingTids[index - 2 * pending.length];
-				trace ~= format("%s interrupt", tid);
-				foreach (receipt; rounds[tid])
-					if (!receipt.returned)
-						receipt.token.cancel();
-				v.f.tasks[tid].closeTurnForTest();
-				if (!v.b.pump(tid) && v.b.presentedQuestionFor(tid))
-				{
-					trace ~= format("%s resume after interruption with delivered questions", tid);
-					v.f.tasks[tid].observeTurn();
-				}
-				++interrupts;
-			}
-			return true;
-		}
-		auto tid = endings[choice - 1];
-		trace ~= format("%s end with outgoing question", tid);
+		++outputs[tid];
+	}
+
+	private bool stuckOnSomething(int tid)
+	{
+		return blocked(tid) || queued(tid) || agents[tid].asking || turnOpen(tid)
+			|| !v.b.mailbox(tid).empty || agents[tid].natives.any!(n => !n.done);
+	}
+
+	/// What another task's native tool or job waits for has happened.
+	private bool producedBy(int producer, ulong snapshot)
+	{
+		return !producer || outputs[producer] > snapshot || !stuckOnSomething(producer);
+	}
+
+	private bool nativeReady(Native native)
+	{
+		return native.waitForCompletion
+			? terminal[native.waitFor] && !exitRunning(native.waitFor)
+			: producedBy(native.waitFor, native.snapshot);
+	}
+
+	private void finishNative(int tid, Native native)
+	{
+		native.done = true;
+		native.admitted = false;
+		++outputs[tid];
+		trace ~= format("%s tool %s finished", tid, native.item);
+		observe(tid, `{"type":"item/result","item_id":"` ~ native.item ~ `","content":""}`);
+	}
+
+	// ---- turns ----
+
+	private bool idleCalls(int tid)
+	{
+		return !agents[tid].calls.any!(call => !call.returned);
+	}
+
+	private bool nativesDone(int tid)
+	{
+		return !agents[tid].natives.any!(native => !native.done);
+	}
+
+	private bool mayEnd(int tid)
+	{
+		auto agent = &agents[tid];
+		return turnOpen(tid) && !terminal[tid] && !agent.planned.length && !agent.stream.length
+			&& idleCalls(tid) && nativesDone(tid) && !agent.sequentialPending && !agent.asking;
+	}
+
+	private void closeTurn(int tid, bool interrupted = false)
+	{
+		if (turnOpen(tid))
+			v.f.tasks[tid].recordTurnResult(TurnResult.init, interrupted);
+		clearTurnState(tid);
+	}
+
+	private void clearTurnState(int tid)
+	{
+		auto agent = &agents[tid];
+		agent.planned = null;
+		agent.stream = null;
+		agent.sequentialPending = 0;
+		agent.natives = null;
+		agent.openAnnouncements = null;
+		agent.step = 0;
+		agent.further = 0;
+		agent.mustEnd = agent.delivered = false;
+		agent.calls = agent.calls.filter!(call => !call.returned).array;
+		foreach (call; agent.calls)
+			call.announced = false;
+	}
+
+	/// A job CyDo cannot see keeps nothing open.
+	private bool observableJob(int tid)
+	{
+		return agents[tid].job && agents[tid].session.observesBackgroundWork;
+	}
+
+	private bool mayFinish(int tid)
+	{
+		return v.f.tasks[tid].parentTid && !v.b.hasOutstandingWork(tid)
+			&& v.b.presentedQuestionFor(tid) == 0 && !observableJob(tid);
+	}
+
+	private void finishChildTask(int tid)
+	{
+		trace ~= format("%s finish child", tid);
+		++outputs[tid];
+		agents[tid].job = false;
+		agents[tid].session.runningBackgroundWork = null;
 		terminal[tid] = true;
-		++ends;
-		ended[tid] = true;
-
+		if (agents[tid].production && turnOpen(tid))
+		{
+			// The process stays until exitProcess, then its checks until settleScan.
+			clearTurnState(tid);
+			agents[tid].finishing = true;
+			// The token that counts a delivery must occur once in the result. A
+			// fix-up turn's result is appended to the earlier one. The model's
+			// earlier turns emit no result, and a delivery turn keeps the old
+			// one, so it is seeded here.
+			const appended = v.f.tasks[tid].turns.resultPurpose == TurnPurpose.gate;
+			if (!appended)
+				v.f.tasks[tid].resultText = format("child-%s:", tid);
+			agents[tid].session.result(false, appended ? "fixed up" : format("child-%s:", tid));
+			return;
+		}
 		v.f.tasks[tid].resultText = format("child-%s:", tid);
-		v.f.tasks[tid].status = TaskStatus.completed;
-		v.f.tasks[tid].closeTurnForTest();
-		v.b.onTaskTerminal(tid);
-		if (v.f.tasks[tid].parentTid)
-			assert(v.b.recordChildTerminal(tid));
-		return true;
+		closeTurn(tid);
+		assert(v.b.finalizeCompletedSubTask(tid), trace.join("\n"));
 	}
 
-	bool step(bool generate)
+	/// A Task child's final result, process exit and passing exit checks.
+	void completeChild(int tid)
 	{
-		if (generate && pick(6) == 0 && intervene())
+		finishChildTask(tid);
+		settle();
+		exitProcess(tid);
+		settle();
+		settleScan(tid, Scan.pass);
+		settle();
+	}
+
+	private void endTurn(int tid)
+	{
+		if (mayFinish(tid))
+			finishChildTask(tid);
+		else
 		{
-			drainNextTicks();
-			return true;
+			trace ~= format("%s yield", tid);
+			closeTurn(tid);
+			if (v.b.pump(tid))
+				++pumped;
 		}
-		int[] choices;
-		foreach (tid; 1 .. 5)
-			if (started[tid] && !terminal[tid] && !blocked(tid)
-				&& v.f.tasks[tid].turns.busy)
-				choices ~= tid;
-		if (!choices.length)
-			return false;
-		auto tid = choices[pick(choices.length)];
-		if (rounds[tid].length)
-			++reentries;
-		rounds[tid] = null;
+	}
+
+	private Action[] requiredAnswers(int tid)
+	{
 		Action[] actions;
-		foreach (qid, q; v.b.questions_)
-			if (q.answererTid == tid && q.state == QuestionState.open && q.presented)
+		foreach (qid; v.b.questions_.keys.sort)
+		{
+			auto q = v.b.questions_[qid];
+			if (q.answererTid == tid && q.state == QuestionState.open && q.presented
+				&& !agents[tid].calls.any!(c => c.action == Action(Kind.answer, qid)))
 				actions ~= Action(Kind.answer, qid);
-		auto answers = actions;
-		if (generate && canDefer && answers.length && pick(3) == 0)
+		}
+		return actions;
+	}
+
+	/// Plan one assistant message: CyDo calls and native tools.
+	private bool planRound(int tid)
+	{
+		auto agent = &agents[tid];
+		if (agent.calls.any!(call => !call.returned && !call.continued))
+			return false;
+		auto actions = requiredAnswers(tid);
+		auto answers = actions.dup;
+		if (generating && canDefer && answers.length && pick(3) == 0)
 			actions = null;
-		if (generate && (canDefer || !actions.length) && pick(4) != 0)
+		if (generating && !agent.mustEnd && (canDefer || !actions.length) && pick(4) != 0)
 		{
 			auto limit = 1 + pick(3);
 			while (actions.length < limit)
 			{
-				Action[] choicesForCall;
+				Action[] choices;
 				foreach (peer; 1 .. 5)
 				{
 					if (!started[peer] && !actions.canFind(Action(Kind.task, peer)))
-						choicesForCall ~= Action(Kind.task, peer);
+						choices ~= Action(Kind.task, peer);
 					else if (peer != tid && started[peer] && !terminal[peer]
 						&& asks[tid] + actions.count!(a => a.kind == Kind.ask) < 2)
-						choicesForCall ~= Action(Kind.ask, peer);
+						choices ~= Action(Kind.ask, peer);
 				}
-				if (!choicesForCall.length)
+				if (!choices.length)
 					break;
-				actions ~= choicesForCall[pick(choicesForCall.length)];
+				actions ~= choices[pick(choices.length)];
 			}
 		}
 		if (!actions.length)
 			actions = answers;
-		if (actions.length)
-		{
-			actions.sort!((a, b) => a.kind != b.kind ? a.kind < b.kind : a.subject < b.subject);
-			if (canDefer || !actions.any!(action => action.kind == Kind.answer))
-				foreach (i; 0 .. actions.length)
-					swap(actions[i], actions[i + pick(actions.length - i)]);
-			foreach (action; actions[0 .. min(actions.length, 3)])
+		const natives = generating && !agent.mustEnd && pick(3) == 0 ? 1 + pick(2) : 0;
+		if (!actions.length && !natives)
+			return false;
+
+		actions.sort!((a, b) => a.kind != b.kind ? a.kind < b.kind : a.subject < b.subject);
+		if (canDefer || !actions.any!(action => action.kind == Kind.answer))
+			foreach (i; 0 .. actions.length)
 			{
-				// Interventions can end a target after the round was planned.
-				// This explorer does not model new conversations with ended peers.
-				if (action.kind == Kind.ask && terminal[action.subject])
-					continue;
-				dispatch(tid, action);
-				if (!canDefer && action.kind == Kind.answer)
-					drainNextTicks();
-				if (generate && pick(7) == 0)
-					intervene();
-				if (terminal[tid] || !v.f.tasks[tid].turns.busy)
-					break;
-				if (pick(2))
-					drainNextTicks();
+				import std.algorithm : swap;
+				swap(actions[i], actions[i + pick(actions.length - i)]);
 			}
-		}
-		else if (!v.b.hasOutstandingWork(tid) && v.f.tasks[tid].parentTid)
+		if (actions.length > 3)
+			actions = actions[0 .. 3];
+		++reentries;
+		foreach (action; actions)
 		{
-			trace ~= format("%s finish child", tid);
-			v.f.tasks[tid].resultText = format("child-%s:", tid);
-			assert(v.b.finalizeCompletedSubTask(tid));
-			terminal[tid] = true;
+			auto call = newCall(tid, action);
+			agent.planned ~= Planned(call);
+			agent.stream ~= Output(Output.Type.announce, call.item, call.tool, call);
 		}
-		else
+		foreach (i; 0 .. natives)
 		{
-			trace ~= format("%s yield", tid);
-			v.f.tasks[tid].closeTurnForTest();
-			if (v.b.pump(tid))
-				++pumped;
+			auto native = newNative(tid);
+			if (agent.harness == Harness.sequential)
+			{
+				++agent.sequentialPending;
+				agent.stream ~= Output(Output.Type.nativeStart, native.item);
+				continue;
+			}
+			// Only a writer's admitted tool can hold the worktree, so only its
+			// wait can be the foreground mixed wait.
+			if (agent.harness == Harness.gated && writer(tid) && pick(3) == 0)
+			{
+				int[] peers;
+				foreach (peer; 1 .. 5)
+					if (peer != tid && started[peer] && !terminal[peer])
+						peers ~= peer;
+				if (peers.length)
+				{
+					native.waitFor = peers[pick(peers.length)];
+					native.waitForCompletion = agents[native.waitFor].production && pick(4) == 0;
+					++l6Tools;
+				}
+			}
+			agent.planned ~= Planned(null, native);
+			agent.stream ~= Output(Output.Type.nativeStart, native.item);
 		}
-		drainNextTicks();
+		agent.stream ~= Output(Output.Type.stop);
 		return true;
 	}
 
+	private void dispatchPlanned(int tid)
+	{
+		auto agent = &agents[tid];
+		// A message's calls and tools start in any order, except that an
+		// answer-first agent sends its answers before anything that blocks.
+		size_t index;
+		if (canDefer || !agent.planned.any!(p => p.call !is null && p.call.action.kind == Kind.answer))
+			index = pick(agent.planned.length);
+		auto planned = agent.planned[index];
+		agent.planned = agent.planned.remove(index);
+		if (planned.call !is null)
+		{
+			// This explorer does not model new conversations with ended peers,
+			// and another message may have launched this child meanwhile.
+			const action = planned.call.action;
+			if ((action.kind == Kind.ask && terminal[action.subject])
+				|| (action.kind == Kind.task && started[action.subject]))
+				agent.stream ~= Output(Output.Type.result, planned.call.item);
+			else
+				dispatch(tid, planned.call);
+		}
+		else if (agent.harness == Harness.gated)
+			requestAdmission(tid, planned.native);
+		else
+			runUngated(tid);
+	}
+
+	private void openNativeTurn(int tid)
+	{
+		v.f.tasks[tid].observeTurn();
+	}
+
+	private void userMessage(int tid)
+	{
+		trace ~= format("%s user message", tid);
+		// A message to a child that has not finished continues its task, as in
+		// app.d's reopensForUser; it does not take the task over from its batch.
+		auto claim = runner.claimTurn(tid,
+			agents[tid].production ? TurnPurpose.mainWork : TurnPurpose.userWork);
+		v.f.tasks[tid].acceptTurn(claim);
+		++humanOverrides;
+	}
+
+	private void interrupt(int tid)
+	{
+		auto agent = &agents[tid];
+		trace ~= format("%s interrupt", tid);
+		runner.interruptTask(tid);
+		foreach (call; agent.calls)
+			if (!call.returned)
+				call.token.cancel();
+		drainNextTicks();
+		foreach (native; agent.natives)
+			if (native.admitted && !native.done)
+				finishNative(tid, native);
+		agent.asking = false;
+		v.f.tasks[tid].hasPendingQuestion = false;
+		closeTurn(tid, true);
+		++interrupts;
+		if (!v.b.pump(tid) && v.b.presentedQuestionFor(tid))
+		{
+			trace ~= format("%s resume after interruption with delivered questions", tid);
+			openNativeTurn(tid);
+		}
+	}
+
+	private void endWithQuestion(int tid)
+	{
+		trace ~= format("%s end with outgoing question", tid);
+		terminal[tid] = true;
+		ended[tid] = true;
+		++ends;
+		runner.cancelWorktreeAdmission(tid, "end");
+		// An allow already sent is answered by its result row, as at exit.
+		drainNextTicks();
+		auto agent = &agents[tid];
+		agent.asking = agent.job = false;
+		agent.session.runningBackgroundWork = null;
+		v.f.tasks[tid].hasPendingQuestion = false;
+		foreach (native; agent.natives)
+			if (native.admitted && !native.done)
+				finishNative(tid, native);
+		v.f.tasks[tid].resultText = format("child-%s:", tid);
+		v.f.tasks[tid].status = TaskStatus.completed;
+		closeTurn(tid);
+		v.b.onTaskTerminal(tid);
+		if (v.f.tasks[tid].parentTid)
+			assert(v.b.recordChildTerminal(tid));
+	}
+
+	// Drive the lifecycle edges separately from random message delivery, so
+	// every seed policy exercises them without relying on an eligible draw.
+	void reviewEnd(bool kill)
+	{
+		begin();
+		requireGrant(1, "initial turn");
+		runner.requestTaskEnd(1);
+		settle();
+		requireGrant(1, "plain End while the turn is open");
+		if (kill)
+			assert(!runner.killTask(1, true).length);
+		else
+			runner.requestTaskEnd(1);
+		settle();
+		requireGrant(1, "requested termination before process exit");
+		// Confirming exit, even with an open ledger, ends this process's work.
+		v.f.tasks[1].detachTurn();
+		runner.unmapTestSession(1);
+		settle();
+		requireGrant(2, "launch after the peer's process exits");
+	}
+
+	void reviewPause()
+	{
+		begin();
+		auto task = &v.f.tasks[2];
+		task.status = TaskStatus.active;
+		runner.unmapTestSession(2);
+		assert(runner.pauseTask(2) is null);
+		closeTurn(1);
+		settle();
+		if (!queued(2) || holder == 2 || turnOpen(2))
+			violate("paused launch did not remain deferred");
+		assert(runner.unpauseTask(2) is null);
+		runner.mapTestSession(2, agents[2].session);
+		settle();
+		requireGrant(2, "launch following Unpause");
+	}
+
+	void reviewFixup()
+	{
+		begin([1]);
+		auto task = &v.f.tasks[2];
+		task.status = TaskStatus.active;
+		task.requestTurnEnd();
+		runner.retryTestYieldGate(2);
+		settle();
+		if (!queued(2) || turnOpen(2))
+			violate("End fix-up did not wait for admission");
+		closeTurn(1);
+		settle();
+		if (holder != 2 || !turnOpen(2))
+			violate("End fix-up did not start after admission");
+	}
+
+	// ---- scheduler ----
+
+	private void delegate()[] progress()
+	{
+		void delegate()[] options;
+		void add(void delegate(int) act, int tid) { options ~= () { act(tid); }; }
+		foreach (tid; 1 .. 5)
+		{
+			if (!started[tid])
+				continue;
+			auto agent = &agents[tid];
+			if (mayExit(tid))
+				add(&exitProcess, tid);
+			if (agent.probe !is null)
+			{
+				add((int t) { settleScan(t, Scan.pass); }, tid);
+				add((int t) { settleScan(t, Scan.fail); }, tid);
+				if (!v.f.tasks[tid].naggedYieldGates.contains(outputsGate))
+					add((int t) { settleScan(t, Scan.fixup); }, tid);
+			}
+			if (terminal[tid])
+			{
+				// The child's mail waits until its exit is over.
+				if (exitRunning(tid))
+					continue;
+				if (!v.b.mailbox(tid).empty && !queued(tid) && !turnOpen(tid)
+					&& !v.f.tasks[tid].turns.submissionPending)
+					add((int t) { if (v.b.pump(t)) ++pumped; }, tid);
+				else if (turnOpen(tid))
+					add((int t) { closeTurn(t); }, tid);
+				continue;
+			}
+			if (agent.stream.length && turnOpen(tid))
+				add(&emit, tid);
+			if (agent.planned.length)
+				add(&dispatchPlanned, tid);
+			foreach (native; agent.natives)
+				if (native.admitted && !native.done && nativeReady(native))
+					options ~= ((int t, Native n) => () { finishNative(t, n); })(tid, native);
+			if (agent.sequentialPending && !agent.planned.length && idleCalls(tid) && turnOpen(tid))
+				add((int t) { --agents[t].sequentialPending; runUngated(t); }, tid);
+			if (agent.asking && !agent.askForever)
+				add((int t) {
+					trace ~= format("%s user answered", t);
+					agents[t].asking = false;
+					v.f.tasks[t].hasPendingQuestion = false;
+					agents[t].stream ~= Output(Output.Type.result, format("t%s-ask", t));
+				}, tid);
+			if (agent.job && producedBy(agent.jobWait, agent.jobSnapshot))
+				add((int t) {
+					trace ~= format("%s background job ended", t);
+					auto a = &agents[t];
+					a.job = false;
+					a.session.runningBackgroundWork = null;
+					// Its writes happened before the job reported.
+					if (!a.session.observesBackgroundWork && writer(t) && holder != t)
+						++uncoveredBackgroundJobs;
+					++outputs[t];
+					runner.host_.catalogChanged(t);
+					if (!turnOpen(t) && !v.f.tasks[t].turns.submissionPending)
+						openNativeTurn(t); // the harness wakes the agent
+				}, tid);
+			// A harness that went on past its calls ends its turn some time,
+			// which abandons them.
+			foreach (call; agent.calls)
+				if (!call.returned && call.continued && !call.token.cancelled)
+					options ~= ((Call c) => () {
+						trace ~= format("drops backgrounded %s", c.item);
+						c.token.cancel();
+					})(call);
+			if (turnOpen(tid) && !agent.asking && !agent.planned.length && nativesDone(tid)
+				&& !agent.sequentialPending && !agent.stream.length)
+			{
+				const canPlan = !agent.calls.any!(c => !c.returned && !c.continued)
+					&& (requiredAnswers(tid).length || (generating && !agent.mustEnd));
+				if (agent.mustEnd && agent.further)
+					add((int t) {
+						--agents[t].further;
+						if (agents[t].harness == Harness.gated)
+						{
+							auto native = newNative(t);
+							agents[t].stream ~= Output(Output.Type.nativeStart, native.item);
+							agents[t].planned ~= Planned(null, native);
+						}
+						else
+							runUngated(t);
+					}, tid);
+				else
+				{
+					if (canPlan)
+						add((int t) { if (!planRound(t) && mayEnd(t)) endTurn(t); }, tid);
+					if (mayEnd(tid) && !requiredAnswers(tid).length)
+						add(&endTurn, tid);
+				}
+			}
+			if (!turnOpen(tid) && !v.f.tasks[tid].turns.submissionPending && !queued(tid))
+			{
+				if (!v.b.mailbox(tid).empty && !v.b.mailbox(tid).parked)
+				{
+					// A pump refuses while the user is asked; do not offer it.
+					if (!v.f.tasks[tid].hasPendingQuestion && idleCalls(tid))
+						add((int t) { if (v.b.pump(t)) ++pumped; }, tid);
+				}
+				// An interrupted child has nothing left to do: it settles.
+				else if (idleCalls(tid) && mayFinish(tid)
+					&& v.f.tasks[tid].status != TaskStatus.pending)
+					add(&finishChildTask, tid);
+				else if (v.b.presentedQuestionFor(tid) && !agent.job && idleCalls(tid))
+					add((int t) {
+						trace ~= format("%s reminded of a delivered question", t);
+						openNativeTurn(t);
+					}, tid);
+			}
+		}
+		return options;
+	}
+
+	private void delegate()[] interventions()
+	{
+		void delegate()[] options;
+		void add(void delegate(int) act, int tid) { options ~= () { act(tid); }; }
+		foreach (tid; 1 .. 5)
+		{
+			if (!started[tid] || terminal[tid])
+				continue;
+			auto agent = &agents[tid];
+			auto task = &v.f.tasks[tid];
+			if (tid != 1 && v.b.questions_.byValue.any!(q =>
+				q.askerTid == tid && q.state == QuestionState.open) && task.status != TaskStatus.pending)
+				add(&endWithQuestion, tid);
+			foreach (call; agent.calls)
+				if (!call.returned && !call.token.cancelled
+					&& v.b.carriers_.get(tid, null).any!(carrier => carrier.call is call.call))
+				{
+					options ~= ((int t, Call c) => () {
+						trace ~= format("%s abandons %s", t, c.item);
+						c.token.cancel();
+						++abandonments;
+						++activeOverrides;
+						agents[t].delivered = false;
+					})(tid, call);
+					options ~= ((int t, Call c) => () {
+						trace ~= format("%s background %s", t, c.item);
+						assert(v.b.backgroundCarrier(t, c.call) is null);
+						++backgrounds;
+						agents[t].delivered = false;
+					})(tid, call);
+				}
+			if (turnOpen(tid) && (!idleCalls(tid) || !nativesDone(tid) || agent.asking))
+				add(&interrupt, tid);
+			// A harness cannot work past a message whose calls it has not sent.
+			if (turnOpen(tid) && !agent.planned.length
+				&& agent.calls.any!(c => !c.returned && c.announced && !c.continued))
+				add((int t) {
+					trace ~= format("%s harness backgrounds its calls", t);
+					agents[t].stream ~= Output(Output.Type.stop);
+					agents[t].stream ~= Output(Output.Type.work, nextItem(t));
+				}, tid);
+			if (!turnOpen(tid) && !task.turns.submissionPending && idleCalls(tid)
+				&& task.status != TaskStatus.pending && !task.hasPendingQuestion)
+				add(&userMessage, tid);
+			if (turnOpen(tid) && !agent.asking && idleCalls(tid) && !agent.planned.length && writer(tid))
+				add((int t) {
+					trace ~= format("%s asks the user", t);
+					agents[t].asking = true;
+					agents[t].askForever = pick(4) == 0;
+					v.f.tasks[t].hasPendingQuestion = true;
+					agents[t].stream ~= Output(Output.Type.announce, format("t%s-ask", t), "AskUserQuestion");
+					++askHolds;
+				}, tid);
+			// A job starts from a native tool, which no harness runs while its
+			// message waits on a call: a sequential one runs it after the call,
+			// and a gated one has its permission held.
+			if (turnOpen(tid) && !agent.job && holder == tid && idleCalls(tid))
+				add((int t) {
+					int[] peers;
+					foreach (peer; 1 .. 5)
+						if (peer != t && started[peer] && !terminal[peer])
+							peers ~= peer;
+					auto a = &agents[t];
+					a.job = true;
+					a.jobWait = peers.length && pick(2) ? peers[pick(peers.length)] : 0;
+					a.jobSnapshot = a.jobWait ? outputs[a.jobWait] : 0;
+					a.session.runningBackgroundWork = [BackgroundWork(id: "job", description: "explorer job")];
+					trace ~= format("%s starts a background job waiting for %s", t, a.jobWait);
+					runner.host_.catalogChanged(t);
+					++jobs;
+				}, tid);
+		}
+		return options;
+	}
+
+	/// Returns false when the action bound is exceeded.
 	bool run()
 	{
-		foreach (stepNumber; 0 .. 64)
+		begin();
+		foreach (stepNumber; 0 .. 600)
 		{
-			// A terminal task can still receive a previously launched child's
-			// result. Model the recipient yielding again after each such turn.
-			foreach (tid; 1 .. 5)
-				if (terminal[tid] && !v.b.mailbox(tid).empty)
+			generating = stepNumber < 60;
+			auto options = generating && pick(8) == 0 ? interventions() : progress();
+			if (!options.length)
+				options = progress();
+			if (!options.length)
+			{
+				settle();
+				if (!progress().length)
 				{
-					v.f.tasks[tid].closeTurnForTest();
-					if (v.b.pump(tid))
-						++pumped;
+					if (!generating)
+						return true;
+					auto late = interventions();
+					if (late.length)
+					{
+						late[pick(late.length)]();
+						settle();
+					}
 				}
-			drainNextTicks();
-			if (step(stepNumber < 16))
 				continue;
-			auto before = pumped;
-			foreach (tid; 1 .. 5)
-				if (started[tid] && !blocked(tid) && v.b.pump(tid))
-					++pumped;
-			drainNextTicks();
-			if (pumped == before && !step(false))
+			}
+			options[pick(options.length)]();
+			boundary();
+			if (pick(3))
+				settle();
+		}
+		settle();
+		return false;
+	}
+
+	// ---- classification of what is left ----
+
+	/// Every wait that cannot make progress at quiescence, by task.
+	private int[] waitsOn(int tid)
+	{
+		int[] result;
+		auto agent = &agents[tid];
+		const heldTool = agent.natives.any!(n => !n.done && !n.admitted);
+		if ((queued(tid) || heldTool) && holder && holder != tid)
+			result ~= holder;
+		if (blocked(tid))
+			result ~= targets(tid);
+		else if (!turnOpen(tid))
+			result ~= outstandingTargets(tid);
+		foreach (native; agent.natives)
+			if (native.admitted && !native.done && native.waitFor)
+				result ~= native.waitFor;
+		if (observableJob(tid) && agent.jobWait)
+			result ~= agent.jobWait;
+		return result;
+	}
+
+	private bool reaches(int from, int goal)
+	{
+		bool[5] seen;
+		int[] work = waitsOn(from);
+		while (work.length)
+		{
+			auto next = work[0];
+			work = work[1 .. $];
+			if (next == goal)
 				return true;
+			if (seen[next])
+				continue;
+			seen[next] = true;
+			work ~= waitsOn(next);
 		}
 		return false;
+	}
+
+	/// The exact L6 case in which completing the child needs the holder's grant.
+	bool exitCompletionWait(int owner, Native native)
+	{
+		const child = native.waitFor;
+		return native.admitted && !native.done && native.waitForCompletion && holder == owner
+			&& writer(child) && exitRunning(child) && runner.sessionForTask(child) is null
+			&& runner.worktreeLock.queued(child, AdmissionOrigin.exitChecks);
+	}
+
+	enum Limit { l1, l4, l5, l6, l6ExitChecks }
+
+	bool isRoot(Limit limit, int tid)
+	{
+		auto agent = &agents[tid];
+		if (terminal[tid] || !started[tid])
+			return false;
+		final switch (limit)
+		{
+		case Limit.l1:
+			return l1(tid, tid, null);
+		case Limit.l4:
+			return holder == tid && !turnOpen(tid) && agent.job && agent.session.observesBackgroundWork
+				&& agent.jobWait && reaches(agent.jobWait, tid);
+		case Limit.l5:
+			return agent.asking && agent.askForever;
+		case Limit.l6:
+			return holder == tid && agent.natives.any!(n => n.admitted && !n.done && n.waitFor
+				&& !exitCompletionWait(tid, n) && reaches(n.waitFor, tid));
+		case Limit.l6ExitChecks:
+			return agent.natives.any!(n => exitCompletionWait(tid, n));
+		}
+	}
+
+	/// Whether the task waits, directly or through others, on a documented limit.
+	bool limited(int tid, bool[5]* roots = null, bool includeExitChecks = true)
+	{
+		bool[5] seen;
+		int[] work = [tid];
+		bool found;
+		while (work.length)
+		{
+			auto next = work[0];
+			work = work[1 .. $];
+			if (seen[next])
+				continue;
+			seen[next] = true;
+			foreach (limit; [Limit.l1, Limit.l4, Limit.l5, Limit.l6, Limit.l6ExitChecks])
+				if ((includeExitChecks || limit != Limit.l6ExitChecks) && isRoot(limit, next))
+				{
+					found = true;
+					if (roots !is null)
+						(*roots)[limit] = true;
+				}
+			work ~= waitsOn(next);
+		}
+		return found;
+	}
+
+	bool stuck(int tid)
+	{
+		if (!started[tid])
+			return false;
+		auto agent = &agents[tid];
+		if (terminal[tid])
+			return !v.b.mailbox(tid).empty || queued(tid) || turnOpen(tid) || exitRunning(tid);
+		return blocked(tid) || queued(tid) || turnOpen(tid) || observableJob(tid)
+			|| !v.b.mailbox(tid).empty || v.f.tasks[tid].status == TaskStatus.pending;
+	}
+
+	string snapshot()
+	{
+		string result = format("holder=%s", holder);
+		foreach (tid; 1 .. 5)
+		{
+			auto task = &v.f.tasks[tid];
+			auto a = &agents[tid];
+			result ~= format("\n%s %s started=%s terminal=%s status=%s open=%s queued=%s blocked=%s asking=%s job=%s/%s "
+				~ "natives=%s inbox=%s waits=%s", tid, a.harness, started[tid], terminal[tid], task.status,
+				turnOpen(tid), queued(tid), blocked(tid), a.asking, a.job, a.jobWait,
+				a.natives.count!(n => !n.done), v.b.mailbox(tid).events.length, waitsOn(tid));
+		}
+		return result;
+	}
+}
+
+/// The explorer's real runner, backend and lock, driven by hand: every task is
+/// a sequential harness, so only CyDo calls and turns move the grant.
+version (unittest) private MailboxSchedule handDrivenSchedule(string root,
+	imported!"cydo.domain.task_types.catalog".TaskTypeCatalog catalog,
+	MailboxSchedule.Harness first = MailboxSchedule.Harness.sequential)
+{
+	with (MailboxSchedule.Harness)
+		return new MailboxSchedule(root, catalog, 0, false, [first, sequential, sequential, sequential]);
+}
+
+@("A Task and a Bash announced in one message leave the caller inactive and grant the child")
+unittest
+{
+	auto scratch = TestDir("lock-sequential");
+	auto catalog = explorerTaskTypeCatalog(scratch.path);
+	foreach (dispatchBeforeStop; [false, true])
+	{
+		auto m = handDrivenSchedule(scratch.path, catalog);
+		m.begin([1]);
+		auto call = m.newCall(1, MailboxSchedule.Action(MailboxSchedule.Kind.task, 2));
+		auto announce = MailboxSchedule.Output(MailboxSchedule.Output.Type.announce,
+			call.item, call.tool, call);
+		auto bash = MailboxSchedule.Output(MailboxSchedule.Output.Type.nativeStart, m.nextItem(1));
+		auto stop = MailboxSchedule.Output(MailboxSchedule.Output.Type.stop);
+		auto emit = (MailboxSchedule.Output output) {
+			m.agents[1].stream ~= output;
+			m.emit(1);
+			m.settle();
+		};
+		emit(announce);
+		if (dispatchBeforeStop)
+			m.dispatch(1, call);
+		m.settle();
+		emit(bash);
+		emit(stop);
+		if (!dispatchBeforeStop)
+			m.dispatch(1, call);
+		m.settle();
+
+		assert(!call.returned && m.turnOpen(1) && m.turnOpen(2));
+		assert(m.holder == 2 && !m.queued(1));
+		assert(m.v.f.tasks[1].turns.waitingLockCarrier);
+		assert(!m.v.f.tasks[1].turns.continuedWork, "the Bash start counted as work after the call");
+		assert(!m.violations.length, m.violations.join("\n"));
+	}
+}
+
+@("A mode switch releases, takes or keeps the worktree according to the new type")
+unittest
+{
+	auto scratch = TestDir("lock-mode-switch");
+	auto catalog = explorerTaskTypeCatalog(scratch.path,
+		"  reader:\n    model_class: large\n    read_only: true\n");
+
+	enum Scenario { writerToReader, writerToWriter, readerToWriterFree, readerToWriterOccupied }
+	foreach (scenario; [Scenario.writerToReader, Scenario.writerToWriter,
+		Scenario.readerToWriterFree, Scenario.readerToWriterOccupied])
+	{
+		auto m = handDrivenSchedule(scratch.path, catalog);
+		// Task 2 writes another task's worktree, so its type decides whether it writes.
+		const reads = scenario == Scenario.readerToWriterFree || scenario == Scenario.readerToWriterOccupied;
+		auto readerType = m.v.f.taskTypes[1];
+		readerType.name = "reader";
+		readerType.read_only = true;
+		m.v.f.taskTypes ~= readerType;
+		ContinuationDef toReader, toWriter;
+		toReader.task_type = "reader";
+		toReader.keep_context = true;
+		toWriter.task_type = "child";
+		toWriter.keep_context = true;
+		foreach (ref type; m.v.f.taskTypes)
+			if (type.name != "parent")
+				type.continuations = ["to-reader": toReader, "to-writer": toWriter];
+		if (reads)
+		{
+			m.v.f.tasks[2].taskType = "reader";
+			m.runner.mapTestSession(2, m.agents[2].session, readOnly: true);
+		}
+
+		final switch (scenario)
+		{
+		case Scenario.writerToReader:
+		case Scenario.writerToWriter:
+			m.begin([2, 1]);
+			assert(m.holder == 2 && m.queued(1));
+			break;
+		case Scenario.readerToWriterFree:
+			m.begin([2]);
+			assert(m.holder == 0 && m.turnOpen(2));
+			break;
+		case Scenario.readerToWriterOccupied:
+			m.begin([1, 2]);
+			assert(m.holder == 1 && !m.queued(2) && m.turnOpen(2));
+			break;
+		}
+
+		const mode = scenario == Scenario.writerToReader ? "to-reader" : "to-writer";
+		m.v.b.host_.correctAbortedToolCall = (int tid, AgentSession target, string correction) => resolve();
+		assert(!m.v.b.handleSwitchMode("2", mode).isError);
+		m.v.f.tasks[2].closeTurnForTest();
+		const sends = m.v.f.sendCalls;
+		// The runner spawns the continuation only after the old session exits.
+		m.runner.unmapTestSession(2);
+		m.v.b.spawnContinuation(2);
+		drainNextTicks();
+
+		final switch (scenario)
+		{
+		case Scenario.writerToReader:
+			assert(m.v.f.tasks[2].taskType == "reader" && m.turnOpen(2));
+			assert(m.holder == 1 && !m.queued(1) && m.turnOpen(1));
+			break;
+		case Scenario.writerToWriter:
+			assert(m.turnOpen(2) && m.holder == 2 && m.queued(1) && !m.turnOpen(1));
+			break;
+		case Scenario.readerToWriterFree:
+			assert(m.holder == 2 && !m.queued(2) && m.turnOpen(2));
+			assert(m.v.f.sendCalls == sends + 1);
+			break;
+		case Scenario.readerToWriterOccupied:
+			assert(m.holder == 1 && m.queued(2));
+			assert(!m.turnOpen(2) && !m.v.f.tasks[2].turns.submissionPending);
+			assert(m.v.f.sendCalls == sends);
+			m.closeTurn(1);
+			drainNextTicks();
+			assert(m.holder == 2 && !m.queued(2) && m.turnOpen(2));
+			assert(m.v.f.sendCalls == sends + 1);
+			break;
+		}
+	}
+}
+
+@("An Ask from another tree reaches a parent blocked in Task only after its grant")
+unittest
+{
+	import std.algorithm : count;
+
+	auto scratch = TestDir("lock-cross-tree-ask");
+	auto m = handDrivenSchedule(scratch.path, explorerTaskTypeCatalog(scratch.path),
+		MailboxSchedule.Harness.gated);
+	// Task 4 is a root of its own, outside the worktree.
+	m.v.f.tasks[4].parentTid = 0;
+	m.begin([1, 4]);
+	auto first = m.newCall(1, MailboxSchedule.Action(MailboxSchedule.Kind.task, 3));
+	auto second = m.newCall(1, MailboxSchedule.Action(MailboxSchedule.Kind.task, 2));
+	foreach (call; [first, second])
+	{
+		m.agents[1].stream ~= MailboxSchedule.Output(MailboxSchedule.Output.Type.announce,
+			call.item, call.tool, call);
+		m.emit(1);
+	}
+	m.dispatch(1, first);
+	m.dispatch(1, second);
+	m.settle();
+	assert(m.holder == 3 && m.queued(2) && !first.returned && !second.returned);
+
+	McpResult asked, answered;
+	m.v.track(4, m.v.b.handleAsk("4", new RecordingEnricher, "cross-tree question", 1,
+		new ToolCallCancellation), asked);
+	m.settle();
+	const qid = m.v.b.questions_.keys[0];
+	assert(m.queued(1) && m.holder == 3);
+	assert(!m.v.b.questions_[qid].presented && !first.returned && !second.returned && asked.text is null);
+
+	// The other child is ahead in the queue; the parent gets the grant after it.
+	m.closeTurn(3);
+	m.settle();
+	assert(m.holder == 2 && m.queued(1) && !first.returned && !second.returned);
+	m.closeTurn(2);
+	m.settle();
+	assert(m.holder == 1 && first.returned && second.returned);
+	assert(m.v.b.questions_[qid].presented && m.v.b.presentedQuestionFor(1, 4) == qid);
+	assert(m.delivered[MailboxEvent.Kind.question].get(qid, MailboxSchedule.DeliveryCounts.init)[1] == 1);
+
+	m.v.answer(1, qid, answered);
+	m.settle();
+	auto reply = asked.text.jsonParse!CarrierResult;
+	assert(reply.events.length == 1 && reply.events[0].json.canFind("reply"));
+	assert(!m.violations.length, m.violations.join("\n"));
+}
+
+@("An AskUserQuestion holder keeps the worktree until it moves on after the answer")
+unittest
+{
+	auto scratch = TestDir("lock-ask-user");
+	auto m = handDrivenSchedule(scratch.path, explorerTaskTypeCatalog(scratch.path));
+	m.v.f.entryPointsByProject[m.v.f.projectPath] = [UserEntryPointDef("chat", "parent")];
+	auto read = m.v.b.host_.readPromptFile;
+	m.v.b.host_.readPromptFile = (string path, string project, string[string] vars) =>
+		path == "prompts/ask_user_question_answered.md" ? "" : read(path, project, vars);
+	m.begin([1, 2]);
+	assert(m.holder == 1 && m.queued(2));
+
+	auto item = m.nextItem(1);
+	m.agents[1].stream = [
+		MailboxSchedule.Output(MailboxSchedule.Output.Type.announce, item, "AskUserQuestion"),
+		MailboxSchedule.Output(MailboxSchedule.Output.Type.stop),
+	];
+	m.emit(1);
+	m.emit(1);
+	McpResult answer;
+	m.v.b.handleAskUserQuestion("1", [
+		imported!"cydo.protocol".AskQuestion("Region", "Which?",
+			[imported!"cydo.protocol".AskOption("East"), imported!"cydo.protocol".AskOption("West")], false),
+	]).then((McpResult result) { answer = result; }).ignoreResult();
+	m.settle();
+	assert(answer.text is null && m.v.f.tasks[1].hasPendingQuestion);
+	assert(m.holder == 1 && m.queued(2) && !m.turnOpen(2));
+
+	WsMessage response;
+	response.type = imported!"cydo.protocol".WsRequestType.ask_user_response;
+	response.tid = 1;
+	response.tool_use_id = m.v.b.pendingAskUserQuestions_[1].toolUseId;
+	response.content = JSONFragment(toJson(`{"answers":[{"selectedOptions":["East"]}]}`));
+	assert(m.v.b.handleAskUserResponse(response) is null);
+	drainNextTicks();
+	// The answer returns under the grant already held, without queueing.
+	assert(answer.text !is null && !answer.isError);
+	assert(m.holder == 1 && !m.queued(1) && m.queued(2));
+
+	m.agents[1].stream = [
+		MailboxSchedule.Output(MailboxSchedule.Output.Type.result, item),
+		MailboxSchedule.Output(MailboxSchedule.Output.Type.work, m.nextItem(1)),
+	];
+	m.emit(1);
+	m.emit(1);
+	m.settle();
+	assert(m.holder == 1 && m.queued(2));
+	m.closeTurn(1);
+	m.settle();
+	assert(m.holder == 2 && m.turnOpen(2));
+	assert(!m.violations.length, m.violations.join("\n"));
+}
+
+/// The explorer's catalog and the repository that finishing a child in the
+/// shared worktree probes.
+version (unittest) private auto explorerProject(string root)
+{
+	import std.file : mkdir;
+
+	auto gitEnv = testGitEnvironment();
+	mkdir(root ~ "/project");
+	initTestRepo(gitEnv, root ~ "/project");
+	return explorerTaskTypeCatalog(root);
+}
+
+/// Task 1 calls Task, which the runner launches with its own session callbacks.
+version (unittest) private void launchChild(MailboxSchedule m, int child)
+{
+	auto call = m.newCall(1, MailboxSchedule.Action(MailboxSchedule.Kind.task, child));
+	m.agents[1].stream ~= MailboxSchedule.Output(MailboxSchedule.Output.Type.announce,
+		call.item, call.tool, call);
+	m.emit(1);
+	m.dispatch(1, call);
+	m.settle();
+}
+
+@("A peer queued during a child's exit checks starts once they settle")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.array : join;
+	import std.format : format;
+
+	string[] failures;
+	foreach (outcome; [MailboxSchedule.Scan.pass, MailboxSchedule.Scan.fail, MailboxSchedule.Scan.discard])
+	{
+		auto scratch = TestDir("explorer-exit-scan");
+		auto m = handDrivenSchedule(scratch.path, explorerProject(scratch.path));
+		// The parent works in another checkout: none of its changes sweeps the
+		// children's key.
+		m.v.f.tasks[1].worktreeTid = MailboxSchedule.key - 1;
+		m.begin([1]);
+		launchChild(m, 2);
+		assert(m.holder == 2 && m.turnOpen(2), m.trace.join("\n"));
+		m.finishChildTask(2);
+		m.settle();
+		m.exitProcess(2);
+		m.settle();
+		assert(m.agents[2].probe !is null, m.trace.join("\n"));
+		launchChild(m, 3);
+		assert(m.queued(3) && !m.turnOpen(3), m.trace.join("\n"));
+		m.settleScan(2, outcome);
+		m.settle();
+		// A release before the checks end is the fix-up schedule's subject.
+		foreach (violation; m.violations)
+			if (!violation.canFind("between its final result"))
+				failures ~= format("%s: %s", outcome, violation);
+		if (m.holder != 3 || !m.turnOpen(3))
+			failures ~= format("%s: the peer never started, task %s holds the worktree", outcome, m.holder);
+	}
+	assert(!failures.length, failures.join("\n"));
+}
+
+@("A batch child keeps the worktree from its result through its exit checks into the fix-up")
+unittest
+{
+	import std.array : join;
+	import std.format : format;
+
+	string[] failures;
+	foreach (end; [false, true])
+	{
+		auto scratch = TestDir("explorer-exit-fixup");
+		auto m = handDrivenSchedule(scratch.path, explorerProject(scratch.path));
+		const variant = end ? "End" : "no End";
+		/// Returns whether the grant has stayed with the child so far.
+		bool kept(string when)
+		{
+			m.settle();
+			if (!m.violations.length && m.holder == 2 && m.queued(3) && !m.turnOpen(3))
+				return true;
+			failures ~= format("%s, %s: task %s holds the worktree; %s", variant, when, m.holder,
+				m.violations.join("; "));
+			return false;
+		}
+		m.begin([1]);
+		launchChild(m, 2);
+		launchChild(m, 3);
+		assert(m.holder == 2 && m.queued(3), m.trace.join("\n"));
+		if (end)
+			m.runner.requestTaskEnd(2);
+		m.finishChildTask(2);
+		if (!kept("after the result, before the exit"))
+			continue;
+		m.exitProcess(2);
+		if (!kept("during the exit checks"))
+			continue;
+		m.settleScan(2, MailboxSchedule.Scan.fixup);
+		if (!kept("in the fix-up"))
+			continue;
+		if (!m.turnOpen(2))
+		{
+			failures ~= format("%s: the fix-up did not start", variant);
+			continue;
+		}
+		m.finishChildTask(2);
+		if (!kept("after the fix-up's result"))
+			continue;
+		m.exitProcess(2);
+		if (!kept("during the fix-up's checks"))
+			continue;
+		m.settleScan(2, MailboxSchedule.Scan.pass);
+		m.settle();
+		assert(!m.violations.length, m.violations.join("\n"));
+		if (m.holder != 3 || !m.turnOpen(3))
+			failures ~= format("%s: the peer did not start after the fix-up", variant);
+	}
+	assert(!failures.length, failures.join("\n"));
+}
+
+@("A tool waiting for exit checks can time out and unblock its child's batch")
+unittest
+{
+	foreach (waitForCompletion; [false, true])
+	{
+		auto scratch = TestDir("completion-wait-lock");
+		alias Harness = MailboxSchedule.Harness;
+		auto m = new MailboxSchedule(scratch.path, explorerProject(scratch.path), 0, false,
+			[Harness.sequential, Harness.gated, Harness.sequential, Harness.sequential]);
+		m.v.f.tasks[1].worktreeTid = MailboxSchedule.key - 1;
+		m.begin([1]);
+		launchChild(m, 3);
+		m.closeTurn(3);
+		m.settle();
+		m.begin([2]);
+		assert(m.holder == 2);
+		m.userMessage(3);
+		auto native = m.newNative(2);
+		native.waitFor = 3;
+		native.waitForCompletion = waitForCompletion;
+		m.requestAdmission(2, native);
+		m.settle();
+		assert(native.admitted && !m.nativeReady(native));
+		m.finishChildTask(3);
+		m.settle();
+		m.exitProcess(3);
+		m.settle();
+		assert(m.queued(3) && m.agents[3].probe is null, m.trace.join("\n"));
+		assert(m.nativeReady(native) == !waitForCompletion);
+		assert(m.exitCompletionWait(2, native) == waitForCompletion);
+		// In the completion case, the native timeout produces its tool result.
+		m.finishNative(2, native);
+		m.closeTurn(2);
+		m.settle();
+		assert(m.agents[3].probe !is null && m.holder == 3, m.trace.join("\n"));
+		m.settleScan(3, MailboxSchedule.Scan.pass);
+		m.settle();
+		assert(m.delivered[MailboxEvent.Kind.batch][3][1] == 1, m.trace.join("\n"));
+		assert(!m.violations.length, m.trace.join("\n"));
 	}
 }
 
 @("Seeded mailbox schedules preserve every result")
 unittest
 {
+	import core.memory : GC;
 	import core.runtime : Runtime;
-	import std.algorithm : sort, startsWith;
+	import std.algorithm : canFind, sort, startsWith;
 	import std.array : join;
 	import std.conv : to;
+	import std.logger : LogLevel, sharedLog;
+	import std.file : mkdir;
 	import std.stdio : writefln;
 
 	uint schedules = 512;
 	foreach (arg; Runtime.args[1 .. $])
 		if (arg.startsWith("--inbox-seeds="))
 			schedules = arg["--inbox-seeds=".length .. $].to!uint;
+	auto oldLevel = (cast() sharedLog).logLevel;
+	(cast() sharedLog).logLevel = LogLevel.warning;
+	scope (exit) (cast() sharedLog).logLevel = oldLevel;
 	auto scratch = TestDir("inbox-explorer");
+	auto catalog = explorerTaskTypeCatalog(scratch.path);
+	// Finishing a child in an owned worktree probes its repository.
+	auto gitEnv = testGitEnvironment();
+	mkdir(scratch.path ~ "/project");
+	initTestRepo(gitEnv, scratch.path ~ "/project");
 	foreach (canDefer; [false, true])
 	{
-		size_t l1, stuck, missing, duplicates, reciprocal, misrouted;
-		size_t endedQuestions, endedReplies, l1Batches, l1Questions, l1Replies;
-		uint owed, interrupts, abandonments, backgrounds, ends, reentries;
+		alias Model = MailboxSchedule;
+		foreach (action; ["end-now", "kill", "pause", "fix-up"])
+		{
+			auto lifecycle = new Model(scratch.path, catalog, 0, canDefer);
+			if (action == "pause")
+				lifecycle.reviewPause();
+			else if (action == "fix-up")
+				lifecycle.reviewFixup();
+			else
+				lifecycle.reviewEnd(action == "kill");
+			assert(lifecycle.violations.length == 0, lifecycle.trace.join("\n"));
+		}
+		size_t violating, unexplained, missing, duplicates, misrouted, bounded;
+		size_t endedQuestions, endedReplies, limitedBatches, limitedQuestions, limitedReplies, uncoveredSchedules;
+		size_t[5] limits;
+		size_t exitLimitedBatches, recoveredExitBatches;
+		ulong owed, interrupts, abandonments, backgrounds, ends, reentries, human, active, uncovered,
+			nonblocking, deferredChildren, admitted, held, l6Tools, jobs, askHolds, continuations, pumped;
+		ulong uncoveredUngatedTools, uncoveredBackgroundJobs, uncoveredUnadmittedChildren;
 		string firstFailure;
+		uint failures;
+		uint[] failingSeeds;
+		ulong exitScans, exitPasses, exitFailures, exitFixups;
+		// The two ways a child's exit can lose or strand the worktree.
+		uint releasedInExit, stranded;
+		long firstReleasedInExit = -1, firstStranded = -1;
 		foreach (seed; 0 .. schedules)
 		{
-			auto model = new MailboxSchedule(scratch.path, seed, canDefer);
-			bool badSchedule = !model.run();
+			auto model = new Model(scratch.path, catalog, seed, canDefer);
+			bool failed;
+			if (!model.run())
+			{
+				++bounded;
+				failed = true;
+				model.trace ~= "action bound exceeded";
+			}
 			owed += model.refusedOwed;
 			interrupts += model.interrupts;
 			abandonments += model.abandonments;
 			backgrounds += model.backgrounds;
 			ends += model.ends;
 			reentries += model.reentries;
-			bool l1Schedule, reciprocalSchedule;
-			foreach (tid; 1 .. 5)
+			human += model.humanOverrides;
+			active += model.activeOverrides;
+			uncovered += model.uncovered;
+			uncoveredSchedules += model.uncovered != 0;
+			uncoveredUngatedTools += model.uncoveredUngatedTools;
+			uncoveredBackgroundJobs += model.uncoveredBackgroundJobs;
+			uncoveredUnadmittedChildren += model.uncoveredUnadmittedChildren;
+			nonblocking += model.nonblockingReturns;
+			deferredChildren += model.deferredChildren;
+			admitted += model.gatedAdmissions;
+			held += model.heldAdmissions;
+			l6Tools += model.l6Tools;
+			jobs += model.jobs;
+			askHolds += model.askHolds;
+			continuations += model.continuations;
+			pumped += model.pumped;
+			exitScans += model.exitScans;
+			exitPasses += model.exitPasses;
+			exitFailures += model.exitFailures;
+			exitFixups += model.exitFixups;
+			if (model.violations.any!(what => what.canFind("end of its exit checks")))
 			{
-				if (!model.blocked(tid))
-					continue;
-				if (model.l1(tid, tid, null))
-					l1Schedule = true;
-				else
-					badSchedule = true;
-				foreach (peer; model.targets(tid))
-					if (model.targets(peer).canFind(tid)
-						&& (model.v.b.presentedQuestionFor(tid, peer) || model.v.b.presentedQuestionFor(peer, tid)))
-						reciprocalSchedule = true;
+				++releasedInExit;
+				if (firstReleasedInExit < 0)
+					firstReleasedInExit = seed;
 			}
-			l1 += l1Schedule;
-			stuck += badSchedule;
-			reciprocal += reciprocalSchedule;
-			bool failed = badSchedule || reciprocalSchedule;
+			if (model.violations.any!(what => what.canFind("worktree stranded")))
+			{
+				++stranded;
+				if (firstStranded < 0)
+					firstStranded = seed;
+			}
+
+			if (model.violations.length)
+			{
+				++violating;
+				failed = true;
+			}
+			bool[5] roots;
+			bool stuckOutside;
+			foreach (tid; 1 .. 5)
+				if (model.stuck(tid) && !model.limited(tid, &roots))
+				{
+					stuckOutside = true;
+					model.trace ~= format("UNEXPLAINED task %s", tid);
+				}
+			unexplained += stuckOutside;
+			failed |= stuckOutside;
+			foreach (i, root; roots)
+				limits[i] += root;
+
 			alias Event = MailboxEvent.Kind;
-			alias Counts = MailboxSchedule.DeliveryCounts;
+			alias Counts = Model.DeliveryCounts;
 			void checkDelivery(Event kind, int id, int expected, const Counts receipts,
-				size_t* endedExemption, size_t* l1Exemption)
+				size_t* endedExemption, size_t* limitExemption)
 			{
 				size_t total;
 				foreach (recipient, received; receipts)
@@ -19438,57 +21308,801 @@ unittest
 					}
 				}
 				duplicates += total > 1;
-				failed |= total > 1;
+				if (total > 1)
+				{
+					failed = true;
+					model.trace ~= format("%s %s delivered %s times", kind, id, total);
+				}
 				if (receipts[expected])
 					return;
 				if (endedExemption !is null)
 					++*endedExemption;
-				else if (l1Exemption !is null)
-					++*l1Exemption;
+				else if (limitExemption !is null)
+					++*limitExemption;
 				else
 				{
 					++missing;
 					failed = true;
+					model.trace ~= format("%s %s never reached task %s", kind, id, expected);
 				}
 			}
+			// A result is owed only once its producer can finish: a producer or
+			// a recipient waiting on a documented limit explains its absence.
+			bool explains(int producer, int recipient)
+			{
+				return (!model.terminal[producer] && model.limited(producer, null, false))
+					|| (!model.v.b.mailbox(recipient).empty && model.limited(recipient, null, false));
+			}
+			int[int] exitBlockedBatches;
 			foreach (child, parent; model.expectedParents)
 			{
-				auto waitingInL1 = !model.terminal[child] && model.l1(child, child, null);
-				checkDelivery(Event.batch, child, parent, model.delivered[Event.batch].get(child, Counts.init),
-					null, waitingInL1 ? &l1Batches : null);
+				auto receipts = model.delivered[Event.batch].get(child, Counts.init);
+				auto owner = model.holder;
+				BatchHandle handle;
+				size_t slot;
+				const exitWait = receipts == Counts.init && owner
+					&& model.agents[owner].natives.any!(n => n.waitFor == child && model.exitCompletionWait(owner, n))
+					&& model.v.b.batchRegistry_.findOwnerOfChild(child, handle, slot)
+					&& handle.parentTid == parent && model.v.b.batchRegistry_.children(handle) == [child];
+				checkDelivery(Event.batch, child, parent, receipts, null,
+					exitWait ? &exitLimitedBatches : explains(child, parent) ? &limitedBatches : null);
+				if (exitWait)
+					exitBlockedBatches[child] = parent;
 			}
 			foreach (qid; model.expectedQuestions.keys.sort)
 			{
 				auto question = model.expectedQuestions[qid];
-				auto stillOpen = qid in model.v.b.questions_;
-				bool waitingInL1 = stillOpen !is null && stillOpen.state == QuestionState.open
-					&& model.l1(question.answerer, question.answerer, null);
 				checkDelivery(Event.question, qid, question.answerer,
 					model.delivered[Event.question].get(qid, Counts.init),
 					model.ended[question.asker] || model.ended[question.answerer] ? &endedQuestions : null,
-					waitingInL1 ? &l1Questions : null);
+					explains(question.answerer, question.answerer) ? &limitedQuestions : null);
 				auto replies = model.delivered[Event.answer].get(qid, Counts.init);
-				auto failures = model.delivered[Event.failed].get(qid, Counts.init);
-				replies[] += failures[];
+				auto failureReplies = model.delivered[Event.failed].get(qid, Counts.init);
+				replies[] += failureReplies[];
 				checkDelivery(Event.answer, qid, question.asker, replies,
-					model.ended[question.asker] ? &endedReplies : null, waitingInL1 ? &l1Replies : null);
+					model.ended[question.asker] ? &endedReplies : null,
+					explains(question.answerer, question.asker) ? &limitedReplies : null);
 			}
 			foreach (kind, counts; model.delivered)
 				foreach (id, receipts; counts)
 					if (kind == Event.batch ? id !in model.expectedParents : id !in model.expectedQuestions)
 						checkDelivery(cast(Event) kind, id, 0, receipts, null, null);
-			if (failed && firstFailure is null)
-				firstFailure = " at seed " ~ seed.to!string ~ "\n" ~ model.trace.join("\n");
+			if (exitBlockedBatches.length)
+			{
+				const owner = model.holder;
+				foreach (native; model.agents[owner].natives)
+					if ((native.waitFor in exitBlockedBatches) && model.exitCompletionWait(owner, native))
+					{
+						model.trace ~= "completion-wait tool times out";
+						model.finishNative(owner, native);
+					}
+				model.generating = false;
+				foreach (_; 0 .. 600)
+				{
+					model.settle();
+					auto options = model.progress();
+					if (!options.length)
+						break;
+					options[0]();
+				}
+				foreach (child, parent; exitBlockedBatches)
+				{
+					auto receipts = model.delivered[Event.batch].get(child, Counts.init);
+					Counts expected;
+					expected[parent] = 1;
+					if (receipts == expected && !model.exitRunning(child) && !model.queued(child))
+						++recoveredExitBatches;
+					else
+					{
+						model.trace ~= format("batch %s did not settle once after the completion-wait tool timed out", child);
+						failed = true;
+					}
+				}
+				failed |= model.violations.length != 0;
+			}
+
+			if (failed)
+			{
+				++failures;
+				if (failingSeeds.length < 20)
+					failingSeeds ~= seed;
+				if (firstFailure is null)
+					firstFailure = format(" at seed %s\n%s\n%s", seed, model.trace.join("\n"), model.snapshot());
+			}
+			if (seed % 64 == 63)
+				GC.collect();
 		}
-		writefln("INBOX EXPLORER policy=%s seeds=%s L1=%s stuck=%s missing=%s duplicates=%s reciprocal=%s misrouted=%s "
-			~ "owed_refusals=%s interrupts=%s abandonments=%s backgrounds=%s ends=%s reentries=%s "
-			~ "exempt_ended_questions=%s exempt_ended_replies=%s exempt_l1_batches=%s exempt_l1_questions=%s exempt_l1_replies=%s",
-			canDefer ? "can-defer" : "answer-first", schedules, l1, stuck, missing, duplicates, reciprocal, misrouted,
-			owed, interrupts, abandonments, backgrounds, ends, reentries,
-			endedQuestions, endedReplies, l1Batches, l1Questions, l1Replies);
+		const policy = canDefer ? "can-defer" : "answer-first";
+		writefln("INBOX EXPLORER policy=%s seeds=%s violations=%s unexplained_stuck=%s missing=%s duplicates=%s "
+			~ "misrouted=%s action_bound=%s L1=%s L4=%s L5=%s L6=%s uncovered_schedules=%s uncovered_events=%s",
+			policy, schedules, violating, unexplained, missing, duplicates, misrouted, bounded,
+			limits[0], limits[1], limits[2], limits[3], uncoveredSchedules, uncovered);
+		writefln("INBOX EXPLORER policy=%s uncovered: ungated_tools=%s background_jobs=%s unadmitted_children=%s",
+			policy, uncoveredUngatedTools, uncoveredBackgroundJobs, uncoveredUnadmittedChildren);
+		writefln("INBOX EXPLORER policy=%s actions: owed_refusals=%s interrupts=%s abandonments=%s backgrounds=%s "
+			~ "human_overrides=%s active_overrides=%s continued_calls=%s ends=%s rounds=%s pumps=%s "
+			~ "nonblocking_returns=%s deferred_children=%s gated_admissions=%s held_admissions=%s "
+			~ "l6_tools=%s jobs=%s ask_holds=%s",
+			policy, owed, interrupts, abandonments, backgrounds, human, active, continuations, ends, reentries,
+			pumped, nonblocking, deferredChildren, admitted, held, l6Tools, jobs, askHolds);
+		writefln("INBOX EXPLORER policy=%s exempt: ended_questions=%s ended_replies=%s limit_batches=%s "
+			~ "limit_questions=%s limit_replies=%s failures=%s first_failing_seeds=%s",
+			policy, endedQuestions, endedReplies, limitedBatches, limitedQuestions, limitedReplies, failures,
+			failingSeeds);
+		writefln("INBOX EXPLORER policy=%s exits: scans=%s passed=%s failed=%s fixups=%s "
+			~ "released_in_exit=%s first_seed=%s stranded=%s first_seed=%s",
+			policy, exitScans, exitPasses, exitFailures, exitFixups,
+			releasedInExit, firstReleasedInExit, stranded, firstStranded);
+		writefln("INBOX EXPLORER policy=%s L6-exit-checks roots=%s batches=%s recovered=%s",
+			policy, limits[4], exitLimitedBatches, recoveredExitBatches);
 		assert(firstFailure is null, firstFailure);
 		if (canDefer)
 			assert(owed > 0, "can-defer never tried an Ask back to a delivered creditor");
+		assert(exitScans && exitPasses && exitFailures && exitFixups, "the schedules no longer reach every exit");
+		assert(nonblocking && deferredChildren && admitted && held && continuations,
+			"the schedules no longer reach every behaviour");
+	}
+}
+
+/// A scripted schedule on the explorer's fixture, for counterexamples the
+/// generator no longer reaches by a known seed.
+version (unittest) private struct MailboxScript
+{
+	alias Model = MailboxSchedule;
+
+	TestDir scratch;
+	Model m;
+
+	this(Model.Harness harness, bool correlated)
+	{
+		import std.file : mkdir;
+
+		scratch = TestDir("inbox-script");
+		mkdir(scratch.path ~ "/project");
+		auto gitEnv = testGitEnvironment();
+		initTestRepo(gitEnv, scratch.path ~ "/project");
+		m = new Model(scratch.path, explorerTaskTypeCatalog(scratch.path), 0, false,
+			[harness, harness, harness, harness]);
+		foreach (tid; 1 .. 5)
+			m.agents[tid].correlated = correlated;
+	}
+
+	Model.Call announce(int tid, Model.Kind kind, int subject)
+	{
+		auto call = m.newCall(tid, Model.Action(kind, subject));
+		m.agents[tid].stream ~= Model.Output(Model.Output.Type.announce, call.item, call.tool, call);
+		m.emit(tid);
+		return call;
+	}
+
+	Model.Call call(int tid, Model.Kind kind, int subject)
+	{
+		auto call = announce(tid, kind, subject);
+		m.dispatch(tid, call);
+		m.settle();
+		return call;
+	}
+
+	Model.Native tool(int tid)
+	{
+		auto native = m.newNative(tid);
+		m.requestAdmission(tid, native);
+		m.settle();
+		return native;
+	}
+
+	void check()
+	{
+		import std.array : join;
+		assert(!m.violations.length, m.trace.join("\n"));
+	}
+}
+
+/// Non-blocking caller 2 with the shipped note template. Task 3 writes the
+/// caller's worktree, task 1 only reads it and task 4 has a worktree of its own.
+version (unittest) private struct NonblockingNotes
+{
+	import cydo.domain.task_types.definition : substituteVars;
+	import cydo.foundation.testing : repositoryTestPath;
+	import std.file : readText;
+	import std.string : strip;
+
+	alias Model = MailboxSchedule;
+
+	MailboxScript script;
+	WorkflowToolsBackend b;
+	bool holds;
+
+	this(bool holds)
+	{
+		this.holds = holds;
+		script = MailboxScript(Model.Harness.nonblocking, true);
+		auto m = script.m;
+		b = m.v.b;
+		foreach (tid; 1 .. 5)
+			m.agents[tid].session.observesBackgroundWork = true;
+		m.v.f.tasks[1].overrides = TaskOverrides(read_only: nullable(true));
+		m.runner.mapTestSession(1, m.agents[1].session, readOnly: true);
+		m.v.f.tasks[4].worktreeTid = 4;
+		auto read = b.host_.readPromptFile;
+		b.host_.readPromptFile = (string path, string project, string[string] vars) {
+			if (path == "prompts/nonblocking_call.md")
+				return substituteVars(readText(repositoryTestPath("defs/" ~ path)), vars);
+			return read(path, project, vars);
+		};
+		if (holds)
+			m.begin([2]);
+		else
+			startTurnBehindTaskOne();
+		assert(m.holder == (holds ? 2 : 1));
+	}
+
+	/// A user-driven turn of task 2 while another task writes the worktree.
+	void startTurnBehindTaskOne()
+	{
+		auto m = script.m;
+		m.v.f.tasks[1].overrides = TaskOverrides.init;
+		m.runner.mapTestSession(1, m.agents[1].session);
+		m.begin([1]);
+		m.v.f.tasks[2].observeTurn();
+		m.settle();
+		assert(m.holder && m.holder != 2);
+	}
+
+	string when() const
+	{
+		return holds ? "only after you end your turn" : "when the worktree is free";
+	}
+
+	string note(string parts) const
+	{
+		return "This call did not wait. End your turn now, and do not start other work until "
+			~ "results arrive.\n\n" ~ parts
+			~ "Results, replies and questions arrive as a message after you end your turn.";
+	}
+
+	static McpResult ready(Promise!McpResult pending)
+	{
+		McpResult[] results;
+		pending.then((McpResult result) { results ~= result; }).ignoreResult();
+		drainNextTicks();
+		assert(results.length == 1, "a non-blocking call waited");
+		return results[0];
+	}
+
+	CallOutcome outcome(Promise!McpResult pending)
+	{
+		auto result = ready(pending);
+		assert(!result.isError, result.text);
+		auto envelope = result.text.jsonParse!CarrierResult;
+		assert(envelope.events.length == 0 && b.carriers_.get(2, null).length == 0);
+		return envelope.result.get;
+	}
+
+	Promise!McpResult task(int[] children)
+	{
+		LaunchedTask[] launched;
+		foreach (child; children)
+		{
+			auto task = &script.m.v.f.tasks[child];
+			task.closeTurnForTest();
+			task.parentTid = 2;
+			task.status = TaskStatus.pending;
+			b.submitInitialTaskMessage(child, KnownSystemMessageKind.taskPrompt, "prompt", "subject",
+				null, (Exception error) { assert(false, error.msg); });
+			launched ~= LaunchedTask(child);
+		}
+		return b.registerBatchAndAwait("2", new RecordingEnricher, launched, new ToolCallCancellation);
+	}
+
+	Promise!McpResult ask(int from, int to)
+	{
+		import std.conv : to_ = to;
+		return b.handleAsk(from.to_!string, new RecordingEnricher, "question", to,
+			new ToolCallCancellation);
+	}
+
+	/// Deliver `from`'s question to task 2 and return its qid.
+	int presentQuestionFrom(int from)
+	{
+		ready(ask(from, 2));
+		McpResult question;
+		b.awaitEvent(2, new RecordingEnricher).then((McpResult result) { question = result; }).ignoreResult();
+		drainNextTicks();
+		b.onToolCallDelivered("2", question);
+		return parseMailboxIncomingEvent!QuestionResult(question).qid;
+	}
+}
+
+@("A non-blocking Task note lists the children that started and those that wait for the worktree")
+unittest
+{
+	struct Row { int[] children; string started, deferred; }
+	foreach (holds; [true, false])
+		foreach (row; [
+			Row([1], "1", null),
+			Row([4], "4", null),
+			Row([3], null, "3"),
+			Row([3, 4, 1], "4 and 1", "3"),
+		])
+		{
+			auto fixture = NonblockingNotes(holds);
+			auto outcome = fixture.outcome(fixture.task(row.children));
+			assert(outcome.tasks == row.children && outcome.status == "in_progress");
+			auto parts = (row.started.length ? "Tasks " ~ row.started ~ " have started.\n" : "")
+				~ (row.deferred.length ? "Tasks " ~ row.deferred ~ " work in your worktree and start "
+					~ fixture.when ~ ". They are not running yet.\n" : "");
+			assert(outcome.note.strip == fixture.note(parts), outcome.note);
+		}
+}
+
+@("A non-blocking Ask or Request note names a target that shares the worktree")
+unittest
+{
+	import cydo.domain.task_types.definition : SingletonAudience;
+	import std.conv : to;
+
+	struct Row { string tool; int target; bool shares; }
+	foreach (holds; [true, false])
+		foreach (row; [
+			Row("Ask", 3, true), Row("Ask", 4, false), Row("Ask", 1, false),
+			Row("Request", 3, true), Row("Request", 4, false),
+		])
+		{
+			// Task 1 writes the shared worktree while it holds it for the caller.
+			if (!holds && row.target == 1)
+				continue;
+			auto fixture = NonblockingNotes(holds);
+			auto b = fixture.b;
+			fixture.script.m.v.f.singletons =
+				[SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
+			b.host_.singletonForTask = (int tid, string name, Exception delegate() beforeWrite) =>
+				resolve(row.target);
+			// A task type is not offered the singleton that runs as its own type.
+			if (row.tool == "Request")
+				fixture.script.m.v.f.tasks[2].taskType = "parent";
+			auto outcome = fixture.outcome(row.tool == "Ask" ? fixture.ask(2, row.target)
+				: b.handleRequest("2", new RecordingEnricher, "integrator", "question",
+					new ToolCallCancellation));
+			assert(outcome.status == "in_progress" && outcome.tid == row.target);
+			auto parts = "Your question qid=" ~ outcome.qid.to!string ~ " is recorded.\n";
+			if (row.shares)
+				parts ~= "Task 3 works in your worktree and can act on it " ~ fixture.when ~ ".\n";
+			assert(outcome.note.strip == fixture.note(parts), outcome.note);
+		}
+}
+
+@("A non-blocking Answer that would wait says so, and one that would not is unchanged")
+unittest
+{
+	foreach (holds; [true, false])
+		foreach (asker; [3, 4])
+		{
+			// Task 2 receives the questions while it holds the worktree.
+			auto fixture = NonblockingNotes(true);
+			fixture.holds = holds;
+			auto b = fixture.b;
+			// Task 2's own open question is the work a blocking Answer would wait for.
+			auto first = fixture.presentQuestionFrom(asker);
+			auto delivered = fixture.ready(b.handleAnswer("2", new RecordingEnricher, first, "reply"));
+			assert(!delivered.isError, delivered.text);
+			auto unchanged = delivered.text.jsonParse!AnswerResult;
+			assert(unchanged.status == "delivered" && unchanged.note.length == 0, delivered.text);
+
+			fixture.outcome(fixture.ask(2, asker == 3 ? 4 : 3));
+			auto second = fixture.presentQuestionFrom(asker);
+			if (!holds)
+			{
+				fixture.script.m.closeTurn(2);
+				fixture.script.m.settle();
+				fixture.startTurnBehindTaskOne();
+			}
+			auto outcome = fixture.outcome(b.handleAnswer("2", new RecordingEnricher, second, "reply"));
+			assert(outcome.status == "complete" && outcome.qid == second && outcome.tid == asker);
+			auto parts = asker == 3
+				? "Task 3 works in your worktree and can act on it " ~ fixture.when ~ ".\n" : "";
+			assert(outcome.note.strip == fixture.note(parts), outcome.note);
+		}
+}
+
+@("A read-only non-blocking caller is told its sharing writer targets wait")
+unittest
+{
+	import cydo.domain.task_types.definition : SingletonAudience;
+	import std.conv : to;
+
+	string[] failures;
+	foreach (tool; ["Task", "Ask", "Request", "Answer"])
+	{
+		// Task 1 writes and holds the worktree; caller 2 only reads it.
+		auto fixture = NonblockingNotes(false);
+		auto b = fixture.b;
+		auto m = fixture.script.m;
+		m.v.f.tasks[2].overrides = TaskOverrides(read_only: nullable(true));
+		m.runner.mapTestSession(2, m.agents[2].session, readOnly: true);
+		m.v.f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
+		b.host_.singletonForTask = (int tid, string name, Exception delegate() beforeWrite) => resolve(3);
+		m.v.f.tasks[2].taskType = tool == "Request" ? "parent" : m.v.f.tasks[2].taskType;
+
+		string expected;
+		CallOutcome outcome;
+		if (tool == "Task")
+		{
+			outcome = fixture.outcome(fixture.task([3]));
+			assert(b.host_.taskSessionRunner().worktreeLock.queued(3));
+			expected = "Tasks 3 work in your worktree and start when the worktree is free. "
+				~ "They are not running yet.\n";
+		}
+		else if (tool == "Answer")
+		{
+			auto first = fixture.presentQuestionFrom(3);
+			fixture.ready(b.handleAnswer("2", new RecordingEnricher, first, "reply"));
+			fixture.outcome(fixture.ask(2, 4));
+			auto second = fixture.presentQuestionFrom(3);
+			outcome = fixture.outcome(b.handleAnswer("2", new RecordingEnricher, second, "reply"));
+			expected = "Task 3 works in your worktree and can act on it when the worktree is free.\n";
+		}
+		else
+		{
+			outcome = fixture.outcome(tool == "Ask" ? fixture.ask(2, 3)
+				: b.handleRequest("2", new RecordingEnricher, "integrator", "question",
+					new ToolCallCancellation));
+			expected = "Your question qid=" ~ outcome.qid.to!string ~ " is recorded.\n"
+				~ "Task 3 works in your worktree and can act on it when the worktree is free.\n";
+		}
+		if (outcome.note.strip != fixture.note(expected))
+			failures ~= tool ~ " note:\n" ~ outcome.note;
+	}
+	assert(!failures.length, failures.join("\n"));
+}
+
+@("The background and owed-question refusals still apply to non-blocking calls")
+unittest
+{
+	auto fixture = NonblockingNotes(true);
+	auto b = fixture.b;
+	auto m = fixture.script.m;
+	auto qid = fixture.presentQuestionFrom(3);
+	const persisted = m.v.f.persistence.loadQuestions();
+
+	auto owed = fixture.ready(fixture.ask(2, 3));
+	assert(owed.isError && owed.text.canFind("Answer that question first."), owed.text);
+
+	m.agents[2].session.runningBackgroundWork = [BackgroundWork("job", "build")];
+	foreach (refused; [
+		fixture.ready(fixture.ask(2, 4)),
+		fixture.ready(b.handleAnswer("2", new RecordingEnricher, qid, "reply")),
+		b.backgroundTaskRefusal("2", new RecordingEnricher, true),
+	])
+		assert(refused.isError && refused.text.canFind("BACKGROUND"), refused.text);
+	assert(m.v.f.persistence.loadQuestions() == persisted);
+}
+
+@("A wait-task request does not release the active worktree holder")
+unittest
+{
+	import cydo.workflow.tools.task_waits : TaskWaits;
+
+	alias Model = MailboxSchedule;
+	auto script = MailboxScript(Model.Harness.sequential, true);
+	auto model = script.m;
+	model.begin([1, 2]);
+	assert(model.holder == 1 && model.queued(2));
+	auto waits = new TaskWaits(tid => tid in model.v.f.tasks);
+	auto cancellation = new ToolCallCancellation;
+	bool replied;
+	waits.wait(2, cancellation).then((McpResult) { replied = true; }).ignoreResult();
+	model.settle();
+	assert(!replied && model.holder == 1 && model.queued(2));
+	cancellation.cancel();
+}
+
+@("Lock, carrier and gate log lines keep their format and carry no prompt or message text")
+unittest
+{
+	import cydo.agent.process : DiagnosticTestLogger;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+	import std.algorithm : canFind, startsWith;
+	import std.conv : to;
+	import std.regex : matchFirst, regex;
+
+	alias Model = MailboxSchedule;
+	enum secret = "do-not-log-this-text";
+
+	auto log = new DiagnosticTestLogger(LogLevel.info);
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	stdThreadLocalLog = log;
+
+	{
+		auto script = MailboxScript(Model.Harness.gated, true);
+		auto m = script.m;
+		auto b = m.v.b;
+
+		void launch(int tid)
+		{
+			m.started[tid] = true;
+			m.v.f.tasks[tid].status = TaskStatus.pending;
+			b.submitInitialTaskMessage(tid, KnownSystemMessageKind.taskPrompt, secret ~ " prompt",
+				secret ~ " subject", null, (Exception error) { assert(false, error.msg); });
+		}
+
+		// Announce one call of `tid` on its stream and hand it to the backend.
+		Model.Call start(int tid, Model.Kind kind, int subject,
+			Promise!McpResult delegate(Model.Call) invoke)
+		{
+			auto call = script.announce(tid, kind, subject);
+			call.call = m.liveCalls.register(tid, call.item, call.token);
+			invoke(call).then((McpResult result) { b.onToolCallDelivered(to!string(tid), result); })
+				.ignoreResult();
+			m.settle();
+			return call;
+		}
+
+		Model.Call ask(int tid, int target)
+		{
+			return start(tid, Model.Kind.ask, target, call => b.handleAsk(to!string(tid), call.call,
+				secret ~ " question", target, call.token));
+		}
+
+		void work(int tid)
+		{
+			m.agents[tid].stream ~= Model.Output(Model.Output.Type.stop);
+			m.agents[tid].stream ~= Model.Output(Model.Output.Type.work, m.nextItem(tid));
+			while (m.agents[tid].stream.length)
+				m.emit(tid);
+			m.settle();
+		}
+
+		// Grant and queue; an admitted tool and its result; a withdrawn held tool.
+		launch(2);
+		launch(1);
+		m.settle();
+		auto admitted = script.tool(2);
+		m.finishNative(2, admitted);
+		auto held = script.tool(1);
+		assert(!held.admitted);
+		held.cancellation.cancel();
+		m.settle();
+
+		// Task and a parallel Ask block 2; 3's question returns both.
+		start(2, Model.Kind.task, 3, (call) {
+			launch(3);
+			return b.registerBatchAndAwait("2", call.call, [LaunchedTask(3)], call.token);
+		});
+		ask(2, 4);
+		m.closeTurn(1);
+		m.settle();
+		ask(3, 2);
+		const qid = b.presentedQuestionFor(2, 3);
+		auto answer = start(2, Model.Kind.answer, qid, call => b.handleAnswer("2", call.call, qid,
+			secret ~ " answer"));
+
+		// A call whose caller goes on in a later step, then Background.
+		auto continued = ask(3, 4);
+		work(3);
+		assert(b.backgroundCarrier(3, continued.call) is null);
+		m.settle();
+		// Distinguish a harness disconnect from abandonment by the driver.
+		auto dropped = ask(3, 1);
+		dropped.token.cancel();
+		m.settle();
+		ask(3, 4);
+		m.liveCalls.abandonToolCalls(3);
+		m.settle();
+		ask(3, 4);
+		b.releaseTaskCarriers(3, new Exception(WorkflowToolsBackend.sessionEnded));
+		m.settle();
+
+		// A user's turn is adopted when the worktree is free; a second one is not.
+		foreach (tid; 1 .. 5)
+			m.closeTurn(tid);
+		m.settle();
+		foreach (tid; [3, 1])
+		{
+			m.v.f.tasks[tid].reopenTurnForUser();
+			m.v.f.tasks[tid].observeTurn();
+			m.settle();
+		}
+	}
+	{
+		auto fixture = NonblockingNotes(true);
+		auto qid = fixture.presentQuestionFrom(3);
+		fixture.ready(fixture.ask(2, 3));
+		fixture.ready(fixture.ask(2, 4));
+		fixture.script.m.agents[2].session.runningBackgroundWork = [BackgroundWork("job", "build")];
+		fixture.ready(fixture.ask(2, 4));
+	}
+	stdThreadLocalLog = previousLog;
+
+	enum tid = `[0-9]+`;
+	enum origin = `(child|singleton|continuation|successor|delivery|pump|tool-gate|restart|oom|wait|disk-cleanup|gate-retry)`;
+	enum tool = `(Task|Ask|Answer|Request)`;
+	enum ids = `((question|answer|batch|failed):[0-9]+(,(question|answer|batch|failed):[0-9]+)*)?`;
+	auto formats = [
+		"queue": `worktree-lock queue k=[0-9]+ tid=` ~ tid ~ ` origin=` ~ origin ~ ` depth=[1-9][0-9]*`,
+		"grant": `worktree-lock grant k=[0-9]+ tid=` ~ tid ~ ` origin=` ~ origin ~ ` waited_ms=[0-9]+`,
+		"adopt": `worktree-lock adopt k=[0-9]+ tid=` ~ tid ~ ` cause=(user|native|continued)`,
+		"release": `worktree-lock release k=[0-9]+ tid=` ~ tid ~ ` held_ms=[0-9]+ reason=(blocked|idle|terminal|mode)`,
+		"drop": `worktree-lock drop k=[0-9]+ tid=` ~ tid ~ ` origin=` ~ origin ~ ` reason=[a-z-]+`,
+		"unadmitted": `worktree-lock unadmitted tid=` ~ tid ~ ` k=[0-9]+ holder=` ~ tid ~ ` cause=(user|native|continued)`,
+		"carrier": `carrier tid=` ~ tid ~ ` tool=` ~ tool ~ ` item=[^ ]* outcome=(events|pending|closing|abandoned`
+			~ `|backgrounded|refused-background|refused-owed|returned-unbounded-false) events=` ~ ids
+			~ ` waited_ms=[0-9]+`,
+		"waiting": `carrier waiting tid=` ~ tid ~ ` tool=` ~ tool ~ ` item=[^ ]+ announce_ms=[0-9]+`,
+		"released": `carrier released tid=` ~ tid ~ ` tool=` ~ tool ~ ` source=(disconnect|driver|continued)`,
+		"gate": `tool-gate tid=[0-9]* owner=` ~ tid ~ ` item=[^ ]+ (held|admitted|settled|denied)`
+			~ ` waited_ms=[0-9]+ held_ms=[0-9]+`,
+	];
+	string[] lines;
+	bool[string] seen;
+	foreach (message; log.messages)
+	{
+		assert(!message.canFind(secret), message);
+		if (!message.startsWith("worktree-lock ") && !message.startsWith("carrier ")
+			&& !message.startsWith("tool-gate "))
+			continue;
+		lines ~= message;
+		size_t matches;
+		foreach (name, pattern; formats)
+			if (auto match = message.matchFirst(regex("^" ~ pattern ~ "$")))
+			{
+				++matches;
+				seen[name] = true;
+				if (name == "gate")
+					seen["gate " ~ match[1]] = true;
+				if (name == "carrier")
+					seen["outcome " ~ match[2]] = true;
+				if (name == "released")
+					seen["source " ~ match[2]] = true;
+				if (name == "adopt")
+					seen["adopt " ~ match[1]] = true;
+			}
+		assert(matches == 1, "unexpected log line: " ~ message);
+	}
+	foreach (required; ["queue", "grant", "adopt", "adopt user", "release", "drop", "unadmitted",
+		"carrier", "waiting", "released", "gate held", "gate admitted", "gate settled", "gate denied",
+		"source disconnect", "source driver", "source continued", "outcome events", "outcome pending", "outcome closing",
+		"outcome abandoned", "outcome backgrounded", "outcome refused-background",
+		"outcome refused-owed", "outcome returned-unbounded-false"])
+		assert(required in seen, format!"no `%s` line in:\n%-(%s\n%)"(required, lines));
+}
+
+@("Restart fails a successor or batch child that was still queued and leaves drafts pending")
+unittest
+{
+	auto scratch = TestDir("restart-queued");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].status = TaskStatus.alive;
+	foreach (tid; 3 .. 6)
+	{
+		f.tasks[tid] = TaskData(tid, "local", f.projectPath);
+		f.tasks[tid].status = TaskStatus.pending;
+	}
+	// 3 is a batch child, 4 a successor without a waiting parent, 5 a draft.
+	f.tasks[3].parentTid = 1;
+	f.tasks[4].relationType = "continuation";
+	auto b = f.makeBackend();
+	f.createHeldBatch(b, 1, [3]);
+
+	b.finishStartupRecovery(f.tasks);
+	drainNextTicks();
+
+	foreach (tid; [3, 4])
+		assert(f.tasks[tid].status == TaskStatus.failed
+			&& f.tasks[tid].failureText.canFind("You may create it again."), f.tasks[tid].failureText);
+	assert(f.tasks[5].status == TaskStatus.pending);
+	// The waiting parent receives the failed slot.
+	assert(f.sentTids == [1] && f.sentBodies[0].canFind("You may create it again."));
+	assert(!b.batchRegistry_.hasBatches(1));
+}
+
+// Prototype seed 1362: a task's last carrier is cancelled before the inbox can
+// resume it, so its turn stays open without a call.
+@("Cancelling the last carrier before delivery leaves a task that gets the grant and its reply")
+unittest
+{
+	alias Model = MailboxSchedule;
+	auto script = MailboxScript(Model.Harness.gated, true);
+	auto m = script.m;
+	m.begin([2]);
+	auto batch = script.call(2, Model.Kind.task, 3);
+	assert(m.holder == 3 && m.turnOpen(3));
+	auto ask = script.call(3, Model.Kind.ask, 2);
+	assert(m.holder == 2 && batch.returned);
+	const qid = m.v.b.presentedQuestionFor(2, 3);
+
+	// The answer is offered to task 3 while task 2 still holds the worktree.
+	auto answer = m.newCall(2, Model.Action(Model.Kind.answer, qid));
+	m.dispatch(2, answer);
+	m.settle();
+	assert(!answer.returned && !ask.returned && m.queued(3) && m.holder == 2);
+	ask.token.cancel();
+	m.settle();
+	assert(ask.returned && m.turnOpen(3) && m.holder == 2);
+	m.agents[2].stream ~= Model.Output(Model.Output.Type.announce, answer.item, answer.tool, answer);
+	while (m.agents[2].stream.length)
+		m.emit(2);
+	m.settle();
+	assert(m.holder == 3 && !answer.returned);
+	auto native = script.tool(3);
+	assert(native.admitted);
+	m.finishNative(3, native);
+	while (m.agents[3].stream.length)
+		m.emit(3);
+	m.endTurn(3);
+	m.settle();
+	assert(m.turnOpen(3) && !m.terminal[3]);
+	assert(m.delivered[MailboxEvent.Kind.answer][qid][3] == 1);
+	m.completeChild(3);
+	assert(answer.returned && m.delivered[MailboxEvent.Kind.batch][3][2] == 1);
+	assert(m.holder == 2);
+	script.check();
+}
+
+// Prototype seed 2462: one of two calls is backgrounded and the other
+// cancelled, so a second writer's turn is open beside the holder's.
+@("Backgrounding one call and cancelling the other leaves the task's tools waiting for the holder")
+unittest
+{
+	alias Model = MailboxSchedule;
+	auto script = MailboxScript(Model.Harness.gated, true);
+	auto m = script.m;
+	m.begin([2, 1]);
+	assert(m.holder == 2 && m.queued(1));
+	auto first = script.announce(2, Model.Kind.task, 3);
+	auto second = script.announce(2, Model.Kind.task, 4);
+	m.dispatch(2, first);
+	m.dispatch(2, second);
+	m.settle();
+	assert(m.holder == 1 && m.turnOpen(1) && m.queued(3));
+	assert(m.v.b.backgroundCarrier(2, second.call) is null);
+	m.settle();
+	first.token.cancel();
+	m.settle();
+	assert(first.returned && second.returned && m.turnOpen(2));
+	auto native = script.tool(2);
+	assert(!native.admitted && m.holder == 1);
+	m.endTurn(1);
+	m.settle();
+	assert(!native.admitted && m.holder == 3);
+	m.completeChild(3);
+	assert(native.admitted && m.holder == 2);
+	m.finishNative(2, native);
+	m.settle();
+	script.check();
+}
+
+// Without MCP IDs, the call that arrives first borrows its sibling's
+// announcement and has to give it back.
+@("An uncorrelated sibling keeps waiting after the call that borrowed its announcement leaves")
+unittest
+{
+	alias Model = MailboxSchedule;
+	foreach (background; [false, true])
+	{
+		auto script = MailboxScript(Model.Harness.gated, false);
+		auto m = script.m;
+		m.begin([2, 1]);
+		auto first = script.announce(2, Model.Kind.ask, 1);
+		auto second = script.announce(2, Model.Kind.ask, 1);
+		m.dispatch(2, second);
+		m.settle();
+		assert(m.holder == 1);
+		if (background)
+			assert(m.v.b.backgroundCarrier(2, second.call) is null);
+		else
+			second.token.cancel();
+		m.settle();
+		assert(second.returned && !m.v.f.tasks[2].turns.waitingLockCarrier);
+		m.dispatch(2, first);
+		m.settle();
+		assert(!first.returned);
+		while (m.agents[2].stream.length)
+			m.emit(2);
+		m.settle();
+		assert(m.v.f.tasks[2].turns.waitingLockCarrier);
+		script.check();
 	}
 }
 

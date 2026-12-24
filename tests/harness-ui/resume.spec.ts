@@ -2,7 +2,13 @@ import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import { getCydoTaskResultItems } from "../../web/src/toolResultFields";
 import type { ToolResultContent } from "../../web/src/types";
 import { requestPromptReader } from "../lib/outbox-requests";
-import type { TaskUpdatedMessage, TaskCatalogRow, TaskEventEnvelope, AgnosticEvent, ItemResultEvent } from "../../web/src/protocol";
+import type {
+  TaskUpdatedMessage,
+  TaskCatalogRow,
+  TaskEventEnvelope,
+  AgnosticEvent,
+  ItemResultEvent,
+} from "../../web/src/protocol";
 import type { Locator, Page } from "@playwright/test";
 import { execFileSync, execSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -16,7 +22,11 @@ import {
   queryLiveBackendDb,
   sendMessage,
   steerMessage,
+  observeDeliveredOutcomes,
+  resultsDivider,
+  waitForDeliveredOutcome,
 } from "./fixtures";
+import { waitsForCydoCalls } from "../lib/agent";
 import { readBackendLog } from "../lib/backend";
 
 const delayedSubmissionTest = test.extend({
@@ -373,7 +383,12 @@ test(
   },
 );
 
-test("MCP tools work after backend restart", async ({ page, backend }) => {
+test("MCP tools work after backend restart", async ({
+  page,
+  backend,
+  agentType,
+}) => {
+  const outcomes = observeDeliveredOutcomes(page);
   // Create a task and let it become idle
   await page.goto("/");
   await page.locator('a[title="New task"]').first().click();
@@ -393,7 +408,9 @@ test("MCP tools work after backend restart", async ({ page, backend }) => {
   await page.goto("/");
   await waitForSidebarTask(page, "mcp-ready");
   await page
-    .locator(".welcome-page .sidebar-item .sidebar-label", { hasText: "mcp-ready" })
+    .locator(".welcome-page .sidebar-item .sidebar-label", {
+      hasText: "mcp-ready",
+    })
     .click();
 
   // Send a message that triggers an MCP tool call (Task tool).
@@ -408,11 +425,19 @@ test("MCP tools work after backend restart", async ({ page, backend }) => {
   // The sub-task should be created and complete. Its result ("sub-task-done")
   // appears in the tool result display, proving the MCP socket works.
   // Scope to the tool result section to avoid matching duplicates elsewhere.
-  await expect(
-    page
-      .locator("[data-testid='tool-result']")
-      .getByText("sub-task-done", { exact: true }),
-  ).toBeVisible();
+  if (waitsForCydoCalls(agentType))
+    await expect(
+      page
+        .locator("[data-testid='tool-result']")
+        .getByText("sub-task-done", { exact: true }),
+    ).toBeVisible();
+  else {
+    await waitForDeliveredOutcome(outcomes, {
+      status: "success",
+      summary: "sub-task-done",
+    });
+    await expect(resultsDivider(page)).toBeVisible();
+  }
   await expect(
     page.locator('[style*="display: contents"] .system-user-message', {
       hasText: "Restart nudge",
@@ -437,9 +462,16 @@ test(
     page.on("websocket", (ws) => {
       ws.on("framereceived", (frame) => {
         try {
-          const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskUpdatedMessage, "type"> & Pick<TaskEventEnvelope, "tid">> & {
-            event?: Partial<Pick<AgnosticEvent, "type"> & Pick<ItemResultEvent, "is_error" | "content" | "tool_result">>;
-            task?: Partial<Pick<TaskCatalogRow, "tid" | "status" | "isProcessing">>;
+          const data = JSON.parse(frame.payload.toString()) as Partial<
+            Pick<TaskUpdatedMessage, "type"> & Pick<TaskEventEnvelope, "tid">
+          > & {
+            event?: Partial<
+              Pick<AgnosticEvent, "type"> &
+                Pick<ItemResultEvent, "is_error" | "content" | "tool_result">
+            >;
+            task?: Partial<
+              Pick<TaskCatalogRow, "tid" | "status" | "isProcessing">
+            >;
           };
           if (data.tid === 1 && data.event?.type === "turn/result") {
             ++parentTurnResults;
@@ -459,16 +491,19 @@ test(
                 content: data.event.content as ToolResultContent,
                 toolResult: data.event.tool_result,
               });
-              if (items?.some((item) => {
-                const result = item as Record<string, unknown>;
-                return result.status === "success" && result.tid === 2;
-              })) {
+              if (
+                items?.some((item) => {
+                  const result = item as Record<string, unknown>;
+                  return result.status === "success" && result.tid === 2;
+                })
+              ) {
                 answerSuccessAt = parentTurnResults;
               }
             }
           }
           if (
-            (data.type === "task_updated" || data.type === "task_catalog_updated") &&
+            (data.type === "task_updated" ||
+              data.type === "task_catalog_updated") &&
             data.task?.tid === 1 &&
             typeof data.task.status === "string"
           ) {
@@ -509,18 +544,24 @@ test(
     await expect(page.locator('.sidebar-item[data-tid="2"]')).toBeVisible();
     await page.locator('.sidebar-item[data-tid="1"]').click();
 
-    const parentMessages = page.locator('[style*="display: contents"] .message-list');
+    const parentMessages = page.locator(
+      '[style*="display: contents"] .message-list',
+    );
     const questionRow = '.system-user-message:has-text("Question from task")';
     await expect(parentMessages.locator(questionRow)).toHaveCount(1);
     // The reply after the restored question anchors the recovery turn.
     await expect(
       parentMessages
-        .locator(`.message-wrapper:has(${questionRow}) ~ .message-wrapper [data-testid="assistant-text"]`)
+        .locator(
+          `.message-wrapper:has(${questionRow}) ~ .message-wrapper [data-testid="assistant-text"]`,
+        )
         .getByText("Done.", { exact: true }),
     ).toBeVisible();
     await expect(activeStatusBand(page)).toHaveAttribute("data-status", "idle");
     await expect(
-      parentMessages.locator(".system-user-message", { hasText: "Restart nudge" }),
+      parentMessages.locator(".system-user-message", {
+        hasText: "Restart nudge",
+      }),
     ).toHaveCount(0);
 
     // The restored question is presented to the parent and must be answered
@@ -528,7 +569,9 @@ test(
     await sendMessage(page, "call ask 2 restart-follow-up");
     // Wait for the parent's turn result after the Ask refusal.
     await expect
-      .poll(() => askRefusalAt !== undefined && parentTurnResults > askRefusalAt)
+      .poll(
+        () => askRefusalAt !== undefined && parentTurnResults > askRefusalAt,
+      )
       .toBe(true);
     await sendMessage(page, `call answer ${refusedQuestionId} restart-reply`);
     const child = page.locator('.sidebar-item[data-tid="2"]');
@@ -539,7 +582,10 @@ test(
 
     // Wait for the parent's turn result after the Answer carries the child's outcome.
     await expect
-      .poll(() => answerSuccessAt !== undefined && parentTurnResults > answerSuccessAt)
+      .poll(
+        () =>
+          answerSuccessAt !== undefined && parentTurnResults > answerSuccessAt,
+      )
       .toBe(true);
 
     const updateStart = parentTaskUpdates.length;
@@ -619,7 +665,10 @@ gracefulRestartTest(
     const fifo = `${backend.workDir}/graceful-restart.fifo`;
     execFileSync("mkfifo", [fifo]);
     const childCommand = `read -r line < ${fifo}`;
-    await sendMessage(page, `call 2 tasks research run command ${childCommand}`);
+    await sendMessage(
+      page,
+      `call 2 tasks research run command ${childCommand}`,
+    );
 
     const taskItems = page.locator(".sidebar-item:not(.sidebar-new-task)");
     await expect(taskItems).toHaveCount(3);
@@ -792,7 +841,7 @@ gracefulRestartTest(
         (element, batch) =>
           Boolean(
             batch.compareDocumentPosition(element) &
-              Node.DOCUMENT_POSITION_FOLLOWING,
+            Node.DOCUMENT_POSITION_FOLLOWING,
           ),
         batchElement,
       ),

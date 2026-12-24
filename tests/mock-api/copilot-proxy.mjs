@@ -11,7 +11,7 @@ import { TLSSocket } from "node:tls";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { conversationPrompt, holdHistoryResume, matchAuxiliaryPattern, matchCopilotSubagent, matchPattern, matchesContext, messageTextBlocks, stallBeforeHeaders } from "./patterns.mjs";
+import { conversationPrompt, holdHistoryResume, matchAuxiliaryPattern, matchCopilotSubagent, matchPattern, matchesContext, messageTextBlocks, respondUnlessHeld, stallBeforeHeaders } from "./patterns.mjs";
 import { monitorEventLoop } from "./loop-monitor.mjs";
 
 function log(message) {
@@ -245,7 +245,9 @@ function handleChatCompletions(socket, body) {
     gate.release.promise.then(() => respondToIntent(socket, intent, parsed, userText));
     return;
   }
-  respondToIntent(socket, intent, parsed, userText);
+  respondUnlessHeld(socket, intent, () =>
+    respondToIntent(socket, intent, parsed, userText),
+  );
 }
 
 function respondToIntent(socket, intent, parsed, userText) {
@@ -349,6 +351,26 @@ function respondToIntent(socket, intent, parsed, userText) {
     sendSse(socket, [
       { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: null, tool_calls: [{ index: 0, id: callId, type: "function", function: { name: intent.name, arguments: "" } }] }, finish_reason: null }] },
       { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: JSON.stringify(intent.input) } }] }, finish_reason: null }] },
+      { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+      "[DONE]",
+    ]);
+  } else if (intent.type === "mixed_calls") {
+    // One response with several calls, in the fixture's order.
+    const tool_calls = intent.tool_calls.map(({ name, input, writes }, index) => {
+      // CyDo does not translate every event of Copilot's native shell, so
+      // write through the create tool.
+      const call = writes
+        ? { name: "create", input: { path: writes, file_text: "written\n" } }
+        : { name: name.replace(/^mcp__cydo__/, "cydo-"), input };
+      return {
+        index,
+        id: `call_mock_${String(++callIdCounter).padStart(3, "0")}`,
+        type: "function",
+        function: { name: call.name, arguments: JSON.stringify(call.input) },
+      };
+    });
+    sendSse(socket, [
+      { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", tool_calls }, finish_reason: null }] },
       { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
       "[DONE]",
     ]);

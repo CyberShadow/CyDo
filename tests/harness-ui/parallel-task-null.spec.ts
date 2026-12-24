@@ -1,8 +1,18 @@
-import { test, expect, enterSession, sendMessage } from "./fixtures";
+import {
+  test,
+  expect,
+  enterSession,
+  sendMessage,
+  observeDeliveredOutcomes,
+  resultsDivider,
+} from "./fixtures";
+import { waitsForCydoCalls } from "../lib/agent";
 
 test("parallel Task results keep request order and never render null", async ({
   page,
+  agentType,
 }) => {
+  const outcomes = observeDeliveredOutcomes(page);
   await enterSession(page);
 
   // Create 2 parallel sub-tasks that each reply with a known marker.
@@ -30,6 +40,19 @@ test("parallel Task results keep request order and never render null", async ({
   await expect(
     msgList.getByText("Done.", { exact: true }).or(firstSpec).first(),
   ).toBeVisible();
+
+  if (!waitsForCydoCalls(agentType)) {
+    // agy's Task returned at once; one system message carries both results.
+    await expect(resultsDivider(page)).toBeVisible();
+    expect(outcomes).toHaveLength(1);
+    expect(
+      outcomes[0]!.map((item) => [item["tid"], item["summary"]]),
+    ).toEqual([
+      [2, "parallel-ok"],
+      [3, "parallel-ok"],
+    ]);
+    return;
+  }
 
   // Scope to the tool result container inside the Task tool call.
   // The .tool-result-container holds result items, while .cydo-task-spec also

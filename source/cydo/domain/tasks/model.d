@@ -2532,6 +2532,179 @@ struct TurnResult
 
 struct TurnLedger
 {
+	import core.time : MonoTime;
+	import std.logger : infof;
+
+	private struct Announcement
+	{
+		string itemId, tool;
+		ulong step;
+		ulong carrier;
+		bool correlated, resulted;
+
+		bool available() const { return !carrier && !resulted; }
+	}
+
+	private struct LockCarrier
+	{
+		string itemId;
+		int tid;
+		string tool;
+		MonoTime started;
+		size_t announcement;
+		bool continued;
+	}
+
+	private Announcement[] announcements_;
+	private LockCarrier[ulong] lockCarriers_;
+	private ulong nextLockCarrier_, modelStep_, lastWorkStep_;
+	private struct AdmittedLockTool
+	{
+		MonoTime start;
+		string caller;
+	}
+	private AdmittedLockTool[string] admittedTools_;
+	private bool continued_;
+
+	bool waitingLockCarrier() const
+	{
+		foreach (ref carrier; lockCarriers_)
+			if (carrier.announcement && !carrier.continued
+				&& !announcements_[carrier.announcement - 1].resulted)
+				return true;
+		return false;
+	}
+
+	bool admittedTool() const { return admittedTools_.length != 0; }
+	bool continuedWork() const { return continued_; }
+
+	private ulong addLockCarrier(int tid, string itemId, string tool)
+	{
+		auto id = ++nextLockCarrier_;
+		lockCarriers_[id] = LockCarrier(itemId, tid, tool, MonoTime.currTime);
+		reconcileLockCarriers();
+		return id;
+	}
+
+	private void removeLockCarrier(ulong id, bool continued)
+	{
+		continued_ |= continued && id in lockCarriers_;
+		if (lockCarriers_.remove(id))
+			reconcileLockCarriers();
+	}
+
+	private void matchLockCarrier(ulong id, ref LockCarrier carrier)
+	{
+		foreach (i, ref announcement; announcements_)
+			if (announcement.available
+				&& (carrier.itemId.length ? announcement.itemId == carrier.itemId : announcement.tool == carrier.tool))
+			{
+				carrier.announcement = i + 1;
+				carrier.continued = lastWorkStep_ > announcement.step;
+				announcement.carrier = id;
+				announcement.correlated = carrier.itemId.length != 0;
+				if (!carrier.continued)
+					infof("carrier waiting tid=%d tool=%s item=%s announce_ms=%d",
+						carrier.tid, carrier.tool, announcement.itemId,
+						(MonoTime.currTime - carrier.started).total!"msecs");
+				return;
+			}
+	}
+
+	private void observeLockAnnouncement(string itemId, string tool)
+	{
+		announcements_ ~= Announcement(itemId, tool, modelStep_);
+		reconcileLockCarriers();
+	}
+
+	/// An uncorrelated carrier must never stay unmatched while an eligible
+	/// announcement of its tool is available.
+	private void reconcileLockCarriers()
+	{
+		import std.algorithm : sort;
+
+		foreach (ref announcement; announcements_)
+		{
+			if (announcement.correlated || !announcement.carrier)
+				continue;
+			auto carrier = announcement.carrier in lockCarriers_;
+			if (carrier is null || announcement.resulted)
+			{
+				announcement.carrier = 0;
+				if (carrier !is null)
+				{
+					carrier.announcement = 0;
+					carrier.continued = false;
+				}
+			}
+		}
+		foreach (id, ref carrier; lockCarriers_)
+			if (!carrier.announcement && carrier.itemId.length)
+				matchLockCarrier(id, carrier);
+		foreach (id; lockCarriers_.keys.sort)
+		{
+			auto carrier = &lockCarriers_[id];
+			if (!carrier.announcement && !carrier.itemId.length)
+				matchLockCarrier(id, *carrier);
+		}
+	}
+
+	version (unittest) bool lockCarrierMatchesComplete() const
+	{
+		foreach (ref carrier; lockCarriers_)
+			if (!carrier.announcement && !carrier.itemId.length)
+				foreach (ref announcement; announcements_)
+					if (announcement.available && announcement.tool == carrier.tool)
+						return false;
+		return true;
+	}
+
+	private void observeLockStepStop() { ++modelStep_; }
+
+	private bool observeLockWork()
+	{
+		bool changed;
+		lastWorkStep_ = modelStep_;
+		foreach (ref carrier; lockCarriers_)
+			if (!carrier.continued && carrier.announcement
+				&& announcements_[carrier.announcement - 1].step < modelStep_)
+			{
+				carrier.continued = true;
+				changed = continued_ = true;
+				infof("carrier released tid=%d tool=%s source=continued", carrier.tid, carrier.tool);
+			}
+		return changed;
+	}
+
+	private void admitLockTool(string itemId, string caller)
+		{ admittedTools_.require(itemId, AdmittedLockTool(MonoTime.currTime, caller)); }
+
+	private void settleLockTool(int tid, string itemId)
+	{
+		if (auto admitted = itemId in admittedTools_)
+		{
+			infof("tool-gate tid=%s owner=%d item=%s settled waited_ms=0 held_ms=%d",
+				admitted.caller, tid, itemId, (MonoTime.currTime - admitted.start).total!"msecs");
+			admittedTools_.remove(itemId);
+		}
+		foreach (ref announcement; announcements_)
+			if (announcement.itemId == itemId)
+			{
+				announcement.resulted = true;
+				reconcileLockCarriers();
+				break;
+			}
+	}
+
+	private void clearLockObservations()
+	{
+		announcements_ = null;
+		lockCarriers_ = null;
+		modelStep_ = lastWorkStep_ = 0;
+		continued_ = false;
+		reconcileLockCarriers();
+	}
+
 	private size_t pending_;
 	private ulong generation_;
 	private bool idleWaitingOnCydo_;
@@ -2553,6 +2726,11 @@ struct TurnLedger
 	@property bool failed() const { return failureReason_.length > 0; }
 
 	@property bool interrupted() const { return interrupted_; }
+
+	/// The user interrupted the open turn and its result is still to come.
+	private bool interrupting_;
+	@property bool interrupting() const { return interrupting_; }
+	void interrupt() { interrupting_ = turnOpen_; }
 
 	void resetOutcome()
 	{
@@ -2667,7 +2845,9 @@ struct TurnLedger
 		else if (owed_.isNull)
 			owed_ = IdleEffects(false, result.batchWaiting);
 		turnOpen_ = false;
+		interrupting_ = false;
 		questionDelivered_ = false;
+		clearLockObservations();
 		return purpose;
 	}
 
@@ -2707,9 +2887,12 @@ struct TurnLedger
 		if (endGateClaim_ !is null) release(endGateClaim_);
 		bool wasOpen = turnOpen_;
 		turnOpen_ = false;
+		interrupting_ = false;
 		questionDelivered_ = false;
 		owed_.nullify();
 		remindedBackgroundWork_ = null;
+		clearLockObservations();
+		admittedTools_ = null;
 		endRequested_ = false;
 		setIdleWaitingOnCydo(false);
 		return wasOpen;
@@ -2725,6 +2908,115 @@ struct TurnLedger
 		}
 		return anyNew;
 	}
+}
+
+@("Worktree carriers need an observed announcement and remain waiting through same-step work")
+unittest
+{
+	TurnLedger ledger;
+	const exact = ledger.addLockCarrier(1, "task-call", "Task");
+	assert(!ledger.waitingLockCarrier);
+	ledger.observeLockAnnouncement("task-call", "Task");
+	assert(ledger.waitingLockCarrier);
+	assert(!ledger.observeLockWork());
+	assert(ledger.waitingLockCarrier);
+	ledger.observeLockStepStop();
+	assert(ledger.waitingLockCarrier);
+	assert(ledger.observeLockWork());
+	assert(!ledger.waitingLockCarrier);
+	ledger.removeLockCarrier(exact, false);
+
+	ledger.observeLockAnnouncement("already-settled", "Ask");
+	ledger.settleLockTool(1, "already-settled");
+	ledger.observeLockAnnouncement("oldest", "Ask");
+	ledger.observeLockAnnouncement("next", "Ask");
+	const uncorrelated = ledger.addLockCarrier(1, "", "Ask");
+	assert(ledger.waitingLockCarrier);
+	ledger.settleLockTool(1, "oldest");
+	assert(ledger.waitingLockCarrier);
+	ledger.settleLockTool(1, "next");
+	assert(!ledger.waitingLockCarrier);
+	ledger.removeLockCarrier(uncorrelated, false);
+	const second = ledger.addLockCarrier(1, "", "Request");
+	ledger.observeLockAnnouncement("request", "Request");
+	assert(ledger.waitingLockCarrier);
+	ledger.removeLockCarrier(second, true);
+	assert(!ledger.waitingLockCarrier && ledger.continuedWork);
+}
+
+// Harnesses without MCP call IDs announce every CyDo call of a message, but
+// only some of those calls hold a carrier.
+@("An uncorrelated carrier still waits after an earlier carrierless CyDo call settles")
+unittest
+{
+	TurnLedger ledger;
+	// One message: Answer (returns "delivered", no carrier), then Task.
+	ledger.observeLockAnnouncement("answer", "Answer");
+	ledger.observeLockAnnouncement("task", "Task");
+	ledger.addLockCarrier(1, "", "Task");
+	ledger.settleLockTool(1, "answer");
+	assert(ledger.waitingLockCarrier,
+		"the Task carrier was bound to the carrierless Answer announcement");
+}
+
+// Concurrent calls of one message can reach CyDo in another order than they
+// were announced, so a carrier can borrow a sibling's announcement.
+@("An uncorrelated carrier still waits after a sibling borrowed its announcement and returned")
+unittest
+{
+	foreach (continued; [false, true])
+	{
+		TurnLedger ledger;
+		ledger.observeLockAnnouncement("first", "Ask");
+		ledger.observeLockAnnouncement("second", "Ask");
+		// The second call arrives first and is delivered or withdrawn.
+		const second = ledger.addLockCarrier(1, "", "Ask");
+		ledger.removeLockCarrier(second, continued);
+		ledger.addLockCarrier(1, "", "Ask");
+		ledger.settleLockTool(1, "second");
+		assert(ledger.waitingLockCarrier && ledger.lockCarrierMatchesComplete,
+			"the announcement of the waiting call stayed bound to its removed sibling");
+	}
+}
+
+@("Uncorrelated same-tool carriers rematch after refusal in both announcement orders")
+unittest
+{
+	foreach (resultFirst; [false, true])
+	{
+		TurnLedger ledger;
+		ledger.observeLockAnnouncement("refused", "Task");
+		auto waiting = ledger.addLockCarrier(1, "", "Task");
+		assert(ledger.waitingLockCarrier);
+		ledger.observeLockStepStop();
+		ledger.observeLockWork();
+		assert(!ledger.waitingLockCarrier);
+		if (!resultFirst)
+			ledger.observeLockAnnouncement("waiting", "Task");
+		ledger.settleLockTool(1, "refused");
+		assert(ledger.waitingLockCarrier == !resultFirst);
+		if (resultFirst)
+			ledger.observeLockAnnouncement("waiting", "Task");
+		assert(ledger.waitingLockCarrier);
+		ledger.removeLockCarrier(waiting, false);
+		assert(!ledger.waitingLockCarrier);
+	}
+}
+
+@("Two uncorrelated same-tool carriers are removed together before their result rows")
+unittest
+{
+	TurnLedger ledger;
+	ledger.observeLockAnnouncement("second-request", "Ask");
+	auto first = ledger.addLockCarrier(1, "", "Ask");
+	auto second = ledger.addLockCarrier(1, "", "Ask");
+	ledger.observeLockAnnouncement("first-request", "Ask");
+	assert(ledger.waitingLockCarrier);
+	ledger.removeLockCarrier(first, false);
+	ledger.removeLockCarrier(second, false);
+	ledger.settleLockTool(1, "first-request");
+	ledger.settleLockTool(1, "second-request");
+	assert(!ledger.waitingLockCarrier);
 }
 
 @("Idle waiting changes publish once and belong to the current attachment")
@@ -3351,9 +3643,13 @@ struct TaskData
 		const busy = turns_.busy;
 		const endRequested = turns_.endRequested;
 		const submissionPending = turns_.submissionPending;
+		const waitingLockCarrier = turns_.waitingLockCarrier;
+		const admittedTool = turns_.admittedTool;
 		scope (exit)
 			if (busy != turns_.busy || endRequested != turns_.endRequested
-				|| submissionPending != turns_.submissionPending)
+				|| submissionPending != turns_.submissionPending
+				|| waitingLockCarrier != turns_.waitingLockCarrier
+				|| admittedTool != turns_.admittedTool)
 				catalogChanged();
 		return __traits(getMember, turns_, method)(args);
 	}
@@ -3364,6 +3660,13 @@ struct TaskData
 	}
 	void setIdleWaitingOnCydo(bool waiting) { turns_.setIdleWaitingOnCydo(waiting); }
 	void observeIdleWaitChanges(void delegate() callback) { turns_.onIdleWaitChanged = callback; }
+	ulong addLockCarrier(string itemId, string tool) { return mutateTurns!"addLockCarrier"(tid, itemId, tool); }
+	void removeLockCarrier(ulong id, bool continued = false) { mutateTurns!"removeLockCarrier"(id, continued); }
+	void observeLockAnnouncement(string itemId, string tool) { mutateTurns!"observeLockAnnouncement"(itemId, tool); }
+	void observeLockStepStop() { turns_.observeLockStepStop(); }
+	void observeLockWork() { mutateTurns!"observeLockWork"(); }
+	void admitLockTool(string itemId, string caller) { mutateTurns!"admitLockTool"(itemId, caller); }
+	void settleLockTool(string itemId) { mutateTurns!"settleLockTool"(tid, itemId); }
 	auto acceptTurn(TurnClaim claim) { return mutateTurns!"accept"(claim); }
 	auto releaseTurn(TurnClaim claim) { return mutateTurns!"release"(claim); }
 	auto observeTurn() { return mutateTurns!"observeTurn"(); }
@@ -3373,6 +3676,7 @@ struct TaskData
 	auto resetTurnOutcome() { return mutateTurns!"resetOutcome"(); }
 	auto detachTurn() { return mutateTurns!"detach"(); }
 	auto remindTurnBackgroundWork(const(BackgroundWork)[] running) { return mutateTurns!"remindBackgroundWork"(running); }
+	void interruptTurn() { turns_.interrupt(); }
 	auto requestTurnEnd() { return mutateTurns!"requestEnd"(); }
 	auto endTurnUserOwnership() { return mutateTurns!"endUserOwnership"(); }
 	auto reopenTurnForUser() { return mutateTurns!"reopenForUser"(); }
@@ -3577,20 +3881,28 @@ struct TaskData
 	bool sendingReceiptAccepted;
 	OutboxLifecycle outboxLifecycle;
 	RecordedImageRefusal recordedImageRefusal;
-	private bool sessionStartClaimed;
+	private enum SessionStartOwner { none, browser, workflow }
+	private SessionStartOwner sessionStartOwner_;
 
-	bool claimSessionStart()
+	@property bool workflowStartPending() const { return sessionStartOwner_ == SessionStartOwner.workflow; }
+
+	bool claimSessionStart(bool workflow = false)
 	{
-		if (firstSubmissionAccepted || sessionStartClaimed)
+		if (sessionStartOwner_ != SessionStartOwner.none || (firstSubmissionAccepted && !workflow))
 			return false;
-		sessionStartClaimed = true;
+		sessionStartOwner_ = workflow ? SessionStartOwner.workflow : SessionStartOwner.browser;
+		if (workflow)
+			catalogChanged();
 		return true;
 	}
 
 	void releaseSessionStart()
 	{
-		assert(sessionStartClaimed);
-		sessionStartClaimed = false;
+		assert(sessionStartOwner_ != SessionStartOwner.none);
+		const changed = workflowStartPending;
+		sessionStartOwner_ = SessionStartOwner.none;
+		if (changed)
+			catalogChanged();
 	}
 	bool[string] drainedOutboxIds;
 	AgentSession nativeIdOnStartOwner;

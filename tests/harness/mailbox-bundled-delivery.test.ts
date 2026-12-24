@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
+import { type AgentType, waitsForCydoCalls } from "../lib/agent";
+import { waitForNonblockingReturn, waitForOutcome } from "../lib/cydo-outcome";
 import { harnessTest } from "../lib/harness";
 import { currentMessageList } from "../lib/rendered-fixtures";
 import { taskFrames } from "./history-actions";
@@ -36,7 +38,7 @@ function userStarts(events: ReturnType<typeof receiverEvents>) {
 
 async function askWhileHeld(
   client: HarnessClient,
-  agentType: string,
+  agentType: AgentType,
   receiver: number,
   question: string
 ) {
@@ -44,12 +46,14 @@ async function askWhileHeld(
     agentType,
     `call ask ${receiver} ${question}`
   );
-  await client.waitFor(
-    `task ${asker} is waiting on Ask`,
-    () =>
-      client.tasks.get(asker)?.status === "waiting" &&
-      client.toolBlocks(asker, "cydo:Ask").some((block) => !block.result)
-  );
+  if (waitsForCydoCalls(agentType))
+    await client.waitFor(
+      `task ${asker} is waiting on Ask`,
+      () =>
+        client.tasks.get(asker)?.status === "waiting" &&
+        client.toolBlocks(asker, "cydo:Ask").some((block) => !block.result),
+    );
+  else await waitForNonblockingReturn(client, asker, "cydo:Ask");
   return asker;
 }
 
@@ -169,9 +173,15 @@ harnessTest(
         `call answer ${match[0]} bundled replay answer`
       );
       await waitForTurnResult(client, receiver, answerCursor);
-      await client.waitFor(`task ${asker} receives its answer`, () =>
-        client.toolBlocks(asker, "cydo:Ask").some((block) => block.result)
-      );
+      if (waitsForCydoCalls(agentType))
+        await client.waitFor(`task ${asker} receives its answer`, () =>
+          client.toolBlocks(asker, "cydo:Ask").some((block) => block.result),
+        );
+      else
+        await waitForOutcome(client, agentType, asker, "cydo:Ask", {
+          status: "answered",
+          message: "bundled replay answer",
+        });
       await client.waitForTurnIdle(asker);
     }
 

@@ -42,6 +42,8 @@ private struct LocalMcp
 	string[] command;
 	string[string] environment;
 	bool codemode = false;
+	static struct Timeout { uint execution = int.max; }
+	Timeout timeout;
 }
 
 private struct OneShotAgent
@@ -53,8 +55,10 @@ private struct OneShotAgent
 private struct OpenCodeConfig
 {
 	@JSONOptional string[] instructions;
-	@JSONOptional LocalMcp[string] mcp;
+	static struct Mcp { @JSONOptional LocalMcp[string] servers; }
+	@JSONOptional Mcp mcp;
 	@JSONOptional PermissionRule[] permissions;
+	@JSONOptional PermissionRule[] policies;
 	@JSONOptional OneShotAgent[string] agents;
 	string update = "disable";
 }
@@ -64,7 +68,7 @@ private OpenCodeConfig sessionConfig(int tid, const ref SessionConfig config, st
 	OpenCodeConfig generated;
 	generated.instructions = [instructions];
 	// tool/mcp.ts and tool/runtime.ts join the server and tool names with "_".
-	generated.mcp = [cydoMcpName: LocalMcp(command: [cydoBinaryPath, "mcp-server"], environment: [
+	generated.mcp.servers = [cydoMcpName: LocalMcp(command: [cydoBinaryPath, "mcp-server"], environment: [
 		"CYDO_TID": tid.to!string,
 		"CYDO_SOCKET": config.mcpSocketPath,
 		"CYDO_TOOL_PLACEHOLDERS": toJson(config.toolPlaceholders),
@@ -72,10 +76,11 @@ private OpenCodeConfig sessionConfig(int tid, const ref SessionConfig config, st
 		"CYDO_MCP_ALLOW_EMPTY_CALL_ID": "1",
 	])];
 	generated.permissions = [
-		PermissionRule("*", "*", config.permissions.policy == "allow" ? "allow" : "ask"),
+		PermissionRule("*", "*", "ask"),
 		PermissionRule("mcp__cydo__*", "*", "allow"),
 		PermissionRule("question", "*", "deny"),
 	];
+	generated.policies = [PermissionRule("experimental.permission.save", "*", "deny")];
 	if (!config.allowNativeSubagents)
 		generated.permissions ~= PermissionRule("subagent", "*", "deny");
 	return generated;
@@ -640,6 +645,8 @@ package mixin template OpencodeRouteIo()
 	import ae.utils.vec : Vec;
 
 	private string[string] permissions_;
+	private ToolAdmissionCancellation[string] permitting_;
+	private ToolAdmission toolAdmission_;
 	private void delegate(string) withdraw_;
 	private Promise!string delegate(PermissionPrompt, PermissionEscalation) requestPermission_;
 	private ToolCallRuling delegate(ToolPermissionRequest) preTool_;
@@ -751,14 +758,30 @@ package mixin template OpencodeRouteIo()
 		auto tool = fold_.openTool(callId);
 		enforce(tool !is null, "OpenCode permission refers to an unknown tool " ~ callId);
 		auto ruling = preTool_(ToolPermissionRequest(callId, tool.name, JSONFragment(tool.input.json)));
+		const cydoTool = tool.toolServer == "cydo";
 		void reply(bool allow)
 		{
 			resolve().then({
 				if (id !in permissions_)
 					return resolve();
-				struct Reply { string decision; }
-				return client.request("POST", path ~ "/permission/" ~ id ~ "/reply",
-					toJson(Reply(allow ? "once" : "reject"))).then((HttpJsonResponse) {});
+				if (!allow || cydoTool || toolAdmission_ is null)
+					return sendPermissionReply(id, allow);
+				auto cancellation = new ToolAdmissionCancellation;
+				permitting_[id] = cancellation;
+				return admitTool(ToolAdmissionRequest(callId, null, cancellation)).then({
+					if (id !in permissions_)
+						return resolve();
+					permitting_.remove(id);
+					if (inputClosed || !cancellation.maySend())
+					{
+						cancellation.cancel();
+						return sendPermissionReply(id, false);
+					}
+					return sendPermissionReply(id, true);
+				}, (Exception) {
+					permitting_.remove(id);
+					return id in permissions_ ? sendPermissionReply(id, false) : resolve();
+				});
 			}).except((Exception error) {
 				if (isStaleSettlement!PermissionNotFound(error, 404, "PermissionNotFoundError", id))
 					withdrawPermission(id);
@@ -790,12 +813,25 @@ package mixin template OpencodeRouteIo()
 		}
 	}
 
+	private Promise!void sendPermissionReply(string id, bool allow)
+	{
+		struct Reply { string decision; }
+		return client.request("POST", path ~ "/permission/" ~ id ~ "/reply",
+			toJson(Reply(allow ? "once" : "reject"))).then((HttpJsonResponse) {});
+	}
+
 	private void withdrawPermission(string id)
 	{
 		if (auto callId = id in permissions_)
 		{
 			auto toolUseId = *callId;
 			permissions_.remove(id);
+			if (auto admitting = id in permitting_)
+			{
+				auto request = *admitting;
+				permitting_.remove(id);
+				request.cancel();
+			}
 			if (withdraw_)
 				withdraw_(toolUseId);
 		}
@@ -807,6 +843,21 @@ package mixin template OpencodeRouteIo()
 	}
 	@property void onToolPermissionRequestWithdrawn(void delegate(string) callback) { withdraw_ = callback; }
 	@property void onPreToolUse(ToolCallRuling delegate(ToolPermissionRequest) callback) { preTool_ = callback; }
+	@property void onToolAdmission(ToolAdmission callback) { toolAdmission_ = callback; }
+	Promise!void admitTool(ToolAdmissionRequest request)
+	{
+		return toolAdmission_ is null ? resolve() : toolAdmission_(request);
+	}
+
+	private void markGatedStart(ref TranslatedEvent row)
+	{
+		if (translatedEventHead(row.translated).type == "item/started")
+		{
+			auto item = translatedEventAs!ItemStartedEvent(row.translated);
+			row.toolStartRequiresAdmission = item.item_type == "tool_use"
+				&& item.tool_server != "cydo" && item.name != "cd";
+		}
+	}
 }
 
 @JSONPartial private struct ContextUsageResponse
@@ -863,7 +914,7 @@ private McpStatusReply parseMcpStatus(string raw)
 	return reply;
 }
 
-final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, DeferredProcessSession, PermissionPromptSession, ReceiptDecisionSession, LiveSwitchSession
+final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, DeferredProcessSession, PermissionPromptSession, ReceiptDecisionSession, LiveSwitchSession, ToolAdmissionSession
 {
 	mixin OpenedModelReport;
 
@@ -1424,8 +1475,13 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 
 	private void handleEvent(string raw, EventScopeEnvelope event)
 	{
+		const backgroundChanged = event.type.startsWith("shell.")
+			|| event.type == "experimental.job.updated" || event.type == "session.execution.started"
+			|| executionTerminal(event.type);
 		scope (exit)
 		{
+			if (backgroundChanged)
+				state_.announce(inputState, modelChangeAdmissible());
 			notifyNativeIdle();
 			if (draining_)
 				output_.whenIdle(&onOutputIdle);
@@ -1571,7 +1627,10 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 
 		notifyNativeIdle();
 		foreach (row; rows)
+		{
+			markGatedStart(row);
 			output_.publish(row);
+		}
 		if (executionTerminal(event.type))
 		{
 			// Native message-updater projects terminals under SessionMessage.ID.fromEvent.
@@ -2082,6 +2141,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	@property bool toolCallsSurviveStdinClose() { return true; }
 	@property bool inputClosed() { return ending_.begun; }
 	@property bool backgroundWorkObservable() { return true; }
+	@property bool toolCallWaitUnbounded() { return true; }
 	@property const(BackgroundWork)[] backgroundWork()
 	{
 		auto running = fold_ ? fold_.backgroundWork() : null;
@@ -2111,7 +2171,9 @@ unittest
 	auto decoded = jsonParse!OpenCodeConfig(toJson(generated));
 	assert(decoded.instructions == ["/tmp/instructions"]);
 	assert(decoded.permissions == generated.permissions);
-	assert(!decoded.mcp["mcp__cydo_"].codemode);
+	assert(!decoded.mcp.servers["mcp__cydo_"].codemode);
+	assert(decoded.mcp.servers["mcp__cydo_"].timeout.execution == int.max);
+	assert(decoded.policies == [PermissionRule("experimental.permission.save", "*", "deny")]);
 	assert(decoded.update == "disable");
 
 	config.allowNativeSubagents = true;
@@ -2980,6 +3042,48 @@ unittest // D3, D11–D15
 	}
 }
 
+@("OpenCode process death settles the posted and the queued submission")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+
+	// The server's socket and its exit status are reported independently.
+	foreach (exitFirst; [false, true])
+	{
+		auto session = testSession();
+		size_t rejected, posts;
+		bool exited;
+		LoopbackFixture fixture;
+		auto guard = HangGuard("OpenCode death with a pending prompt",
+			{ session.server_.close(); fixture.stop(); });
+		scope (exit) fixture.stop();
+		session.onExit = (status) {
+			assert(status == 137 && rejected == 2);
+			exited = true;
+			guard.cancel();
+			fixture.stop();
+		};
+		fixture = LoopbackFixture.start((request, conn) {
+			assert(++posts == 1 && request.resource == testSessionPath ~ "/prompt");
+			assert(rejected == 0);
+			if (exitFirst)
+				session.processExited(137);
+			conn.conn.disconnect("server process died", DisconnectType.error);
+			if (!exitFirst)
+				onNextTick(socketManager, { session.processExited(137); });
+		});
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+		session.server_.lease.onReadyError = (reason) {};
+		foreach (text; ["posted", "queued"])
+			session.sendMessage([ContentBlock("text", text)])
+				.then((AgentSubmissionReceipt) { assert(false, "A dead server accepted a prompt"); },
+					(Exception) { ++rejected; }).ignoreResult();
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(posts == 1 && rejected == 2 && exited);
+	}
+}
+
 @("OpenCode resume seeds parked rows silently and displays them upon native delivery")
 unittest
 {
@@ -3321,6 +3425,7 @@ unittest
 {
 	enum permissionFrame = `{"id":"evt_permission","created":2,"type":"permission.asked","data":{"id":"ask","sessionID":"root","action":"shell","resources":["echo hello"],"source":{"type":"tool","messageID":"m1","id":"tool"}}}`;
 	foreach (dropReply; [false, true])
+	foreach (toolName; ["shell", "mcp__cydo__Ask"])
 	{
 		auto session = testSession();
 		session.fold_.onPermissionAsked = &session.askPermission;
@@ -3330,7 +3435,12 @@ unittest
 			return resolve(`{"behavior":"allow"}`);
 		};
 		HttpServerConnection waitConnection;
-		int replies, terminals;
+		int replies, terminals, admissions;
+		session.onToolAdmission = (request) {
+			assert(request.toolUseId == "tool");
+			++admissions;
+			return resolve();
+		};
 		bool lost;
 		session.onEnding = (cause, reason) {
 			if (cause == EndingCause.lost)
@@ -3356,7 +3466,7 @@ unittest
 				waitConnection = conn;
 				frame(session, "session.execution.started", `{"sessionID":"root"}`, 1);
 				frame(session, "session.tool.input.started",
-					`{"sessionID":"root","assistantMessageID":"m1","id":"tool","name":"shell"}`, 2);
+					`{"sessionID":"root","assistantMessageID":"m1","id":"tool","name":` ~ toJson(toolName) ~ "}", 2);
 				frame(session, "session.tool.called",
 					`{"sessionID":"root","assistantMessageID":"m1","id":"tool","input":{"command":"echo hello"},"executed":false}`, 3);
 				session.receiveEvent(permissionFrame);
@@ -3387,6 +3497,73 @@ unittest
 		socketManager.loop();
 		guard.assertNotFired();
 		assert(session.closing_ && session.server_.client.closed && replies == 1 && terminals == (dropReply ? 0 : 1) && lost == dropReply);
+		assert(admissions == (toolName == "shell" ? 1 : 0), "CyDo calls must bypass native admission");
+	}
+}
+
+@("OpenCode admits a native tool only after its policy and user prompt allow it")
+unittest
+{
+	import ae.sys.dataset : joinData;
+
+	enum permissionFrame = `{"id":"evt_permission","created":2,"type":"permission.asked","data":{"id":"ask","sessionID":"root","action":"shell","resources":["echo hello"],"source":{"type":"tool","messageID":"m1","id":"tool"}}}`;
+	struct Case { ToolCallDecision policy; string answer; string[] order; string decision; }
+	foreach (scenario; [
+		Case(ToolCallDecision.deny, null, ["reply"], "reject"),
+		Case(ToolCallDecision.ask, "deny", ["prompt", "answer", "reply"], "reject"),
+		Case(ToolCallDecision.ask, "allow", ["prompt", "answer", "admit", "reply"], "once"),
+		Case(ToolCallDecision.allow, null, ["admit", "reply"], "once"),
+	])
+	{
+		auto session = testSession();
+		session.fold_.onPermissionAsked = &session.askPermission;
+		session.onPreToolUse = (request) => ToolCallRuling(scenario.policy);
+		string[] order;
+		string decision;
+		auto prompt = new Promise!string;
+		session.onToolPermissionRequest = (request, escalation) {
+			order ~= "prompt";
+			// The user answers on a later tick, after the driver has had a chance to admit.
+			onNextTick(socketManager, {
+				onNextTick(socketManager, {
+					order ~= "answer";
+					prompt.fulfill(`{"behavior":"` ~ scenario.answer ~ `"}`);
+				});
+			});
+			return prompt;
+		};
+		session.onToolAdmission = (request) {
+			order ~= "admit";
+			return resolve();
+		};
+		LoopbackFixture fixture;
+		auto guard = HangGuard("OpenCode permission ordering", { session.server_.close(); fixture.stop(); });
+		scope (exit) fixture.stop();
+		fixture = LoopbackFixture.start((request, conn) {
+			@JSONPartial static struct Reply { string decision; }
+			assert(request.resource == testSessionPath ~ "/permission/ask/reply");
+			decision = jsonParse!Reply(cast(string) request.data[].joinData().toGC()).decision;
+			order ~= "reply";
+			auto response = new HttpResponse;
+			response.status = HttpStatusCode.NoContent;
+			conn.sendResponse(response);
+			onNextTick(socketManager, {
+				guard.cancel();
+				session.server_.client.close();
+				fixture.stop();
+			});
+		});
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+		frame(session, "session.execution.started", `{"sessionID":"root"}`, 1);
+		frame(session, "session.tool.input.started",
+			`{"sessionID":"root","assistantMessageID":"m1","id":"tool","name":"shell"}`, 2);
+		frame(session, "session.tool.called",
+			`{"sessionID":"root","assistantMessageID":"m1","id":"tool","input":{"command":"echo hello"},"executed":false}`, 3);
+		session.receiveEvent(permissionFrame);
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(order == scenario.order && decision == scenario.decision,
+			scenario.answer ~ " " ~ decision ~ " " ~ order.length.to!string);
 	}
 }
 

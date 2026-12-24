@@ -19,7 +19,9 @@ implemented changes.
 
 ## Guidelines
 
-- You work on the same tree as the parent implementation task (patch output).
+- You work in the parent implementation task's worktree after it finishes
+  its production changes. Your parent waits while you work. When you ask
+  it something, you wait while it answers and may change code.
 - Match the testing style already used in the project.
 - Write focused tests — each test should verify one behavior.
 - Test behavior, not implementation details. Tests should not break when

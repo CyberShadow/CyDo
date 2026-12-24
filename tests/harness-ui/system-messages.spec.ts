@@ -8,6 +8,7 @@ import {
   assistantText,
   anthropicPromptRequest,
 } from "./fixtures";
+import { waitsForCydoCalls } from "../lib/agent";
 
 // Codex excluded: the original generic UI case was explicitly scheduled on
 // the original default lane (7426e707).
@@ -150,7 +151,10 @@ test("task prompt system message keeps task type label after reload", { tag: "@n
 
   // The parent's reply to the batch result renders after the return hint,
   // even if the parent was still selected before the launch hint applied.
-  await expect(assistantText(page, /^Done\.$/)).toBeVisible();
+  // agy also replied to Task's immediate return.
+  await expect(assistantText(page, /^Done\.$/)).toHaveCount(
+    waitsForCydoCalls(agentType) ? 1 : 2,
+  );
 
   await page.locator(`.sidebar-item[data-tid="${childTid}"]`).waitFor({
     state: "visible",

@@ -22,7 +22,7 @@ harnessTest(
         `call task test_memory_check check context contains ${encoded}`,
       );
 
-      await expectSubtaskResult(client, tid, "context-check-passed");
+      await expectSubtaskResult(client, agentType, tid, "context-check-passed");
     } finally {
       cleanupMemory();
     }
@@ -50,7 +50,7 @@ harnessTest(
         `call task test_memory_check check user text contains ${encoded}`,
       );
 
-      await expectSubtaskResult(client, tid, "context-check-passed");
+      await expectSubtaskResult(client, agentType, tid, "context-check-passed");
     } finally {
       cleanupMemory();
     }
@@ -73,7 +73,7 @@ harnessTest(
         `call task test_memory_check_ro run command touch ${markerFile}`,
       );
 
-      await expectSubtaskResult(client, tid, "Done.");
+      await expectSubtaskResult(client, agentType, tid, "Done.");
       assert.ok(existsSync(markerFile));
     } finally {
       if (existsSync(markerFile)) rmSync(markerFile);
@@ -99,7 +99,7 @@ harnessTest(
         `call task test_memory_write_wt run command touch ${markerFile}`,
       );
 
-      await expectSubtaskResult(client, tid, "Done.");
+      await expectSubtaskResult(client, agentType, tid, "Done.");
       // File must exist in the canonical store, not just in a now-destroyed worktree.
       assert.ok(existsSync(markerFile));
     } finally {

@@ -231,6 +231,8 @@ Playwright e2e specs live in `tests/harness-ui/`, `tests/ui/`, and
 
 ## Architecture
 
+See [Worktree lock](docs/worktree-lock.md) for admission, lifecycle and coverage limits.
+
 To operate the running CyDo server from a task (sign in, list/drive tasks), see `docs/operating-cydo.md`.
 To update the Claude Code pin and review its protocol, see `docs/claude-cli-upgrades.md`.
 Design within the [operating assumptions](docs/assumptions.md). Cases they exclude are out of scope. Fail fast where cheap and add no recovery machinery for them.

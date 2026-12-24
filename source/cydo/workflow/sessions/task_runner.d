@@ -6,8 +6,18 @@ version (unittest) import cydo.runtime.launch.sandbox_renderer : childEnvironmen
 	commandPrefixForTest;
 version (unittest) import cydo.runtime.launch.types : LaunchIsolation, LinuxLaunchRecipe, testLaunch, testLaunchVariant;
 import cydo.workflow.workspace.project_repos : ProjectRepoResolution, probeProjectRepo;
+import cydo.workflow.worktree_lock : AdmissionOrigin, LockTaskState, WorktreeLock,
+	WorktreeLockHost, WorktreeLockObserver, lockKey, writesWorktree;
+version (unittest) import cydo.workflow.worktree_lock : UnpublishedCatalog;
+version (unittest) import cydo.domain.tasks.model : ConditionWaitState;
+import cydo.agent.session : ToolAdmissionRequest, ToolAdmissionSession;
+version (unittest) import cydo.agent.session : ToolAdmission, ToolAdmissionCancellation;
+version (unittest) import cydo.workflow.sessions.condition_waits : ConditionWaitsHost;
+version (unittest) import std.typecons : nullable;
+import cydo.protocol : ItemResultEvent;
+import core.time : MonoTime;
 
-import cydo.domain.tasks.model : HistoryLeaseKind, OwnHistoryLease, TaskTable, TurnLedger;
+import cydo.domain.tasks.model : CatalogObserver, HistoryLeaseKind, OwnHistoryLease, TaskTable, TurnLedger;
 import cydo.domain.tasks.history_operations : HistoryOperation, NativeSessionState;
 import cydo.foundation.platform.process : EnvironmentEntry;
 
@@ -96,6 +106,9 @@ import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline;
 import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 
 version (unittest) import std.exception : assertThrown;
+version (unittest) import std.format : format;
+version (unittest) import std.array : join;
+version (unittest) import std.exception : collectException;
 version (unittest) import cydo.foundation.testing : drainNextTicks;
 version (unittest) import std.process : execute;
 version (unittest) import std.string : strip;
@@ -424,7 +437,7 @@ TaskAction undoAction(bool revertConversation, bool revertFiles) pure
 
 enum Gate
 {
-	paused, sleeping, archived, archiving, archiveRunningWork,
+	paused, sleeping, archived, archiving, archiveRunningWork, workflowStart,
 	historySourceBusy, firstSubmission, launchPrerequisites, resumeSessionId, agentSessionId,
 	nativeUndoBusy, nativeUndoPending, historyLease, liveHistoryOwner,
 	startingDraft, writableSession, nativeUndoDelivery, diskCleanupBusy, cleanupTreeKilled, stopEnding,
@@ -446,13 +459,13 @@ private immutable(Gate)[] gatesFor(TaskAction action, bool virtualTask) pure
 	final switch (action)
 	{
 	case TaskAction.send:
-		return gateRow!(G.paused, G.archived, G.archiving, G.historySourceBusy, G.launchPrerequisites, G.nativeUndoDelivery);
+		return gateRow!(G.paused, G.archived, G.archiving, G.workflowStart, G.historySourceBusy, G.launchPrerequisites, G.nativeUndoDelivery);
 	case TaskAction.interrupt:
 		return virtualTask ? gateRow!(G.paused) : gateRow!(G.paused, G.writableSession);
 	case TaskAction.stop:
 		return gateRow!(G.paused, G.stopEnding);
 	case TaskAction.resume:
-		return gateRow!(G.paused, G.sleeping, G.archived, G.archiving, G.historySourceBusy, G.firstSubmission, G.launchPrerequisites, G.resumeSessionId);
+		return gateRow!(G.paused, G.sleeping, G.archived, G.archiving, G.workflowStart, G.historySourceBusy, G.firstSubmission, G.launchPrerequisites, G.resumeSessionId);
 	case TaskAction.fork:
 		return virtualTask ? gateRow!(G.paused, G.nativeUndoPending)
 			: gateRow!(G.paused, G.agentSessionId, G.nativeUndoPending);
@@ -461,20 +474,22 @@ private immutable(Gate)[] gatesFor(TaskAction action, bool virtualTask) pure
 			: gateRow!(G.paused, G.sleeping, G.agentSessionId, G.nativeUndoBusy, G.nativeUndoPending, G.historyLease);
 	case TaskAction.edit_message, TaskAction.edit_raw_event:
 		return gateRow!(G.paused, G.sleeping, G.agentSessionId, G.historyLease, G.liveHistoryOwner);
-	case TaskAction.unsend, TaskAction.send_now, TaskAction.background_tool_call,
+	case TaskAction.send_now:
+		return gateRow!(G.paused, G.workflowStart, G.writableSession);
+	case TaskAction.unsend, TaskAction.background_tool_call,
 		TaskAction.mcp_status, TaskAction.mcp_reconnect, TaskAction.mcp_toggle:
 		return gateRow!(G.paused, G.writableSession);
 	case TaskAction.disk_cleanup:
-		return gateRow!(G.paused, G.sleeping, G.archived, G.archiving, G.historySourceBusy, G.firstSubmission,
+		return gateRow!(G.paused, G.sleeping, G.archived, G.archiving, G.workflowStart, G.historySourceBusy, G.firstSubmission,
 			G.launchPrerequisites, G.nativeUndoDelivery, G.diskCleanupBusy, G.cleanupTreeKilled);
 	case TaskAction.approve_retry:
-		return gateRow!(G.paused, G.writableSession, G.nativeUndoDelivery);
+		return gateRow!(G.paused, G.workflowStart, G.writableSession, G.nativeUndoDelivery);
 	case TaskAction.archive:
 		return gateRow!(G.paused, G.archiving, G.archiveRunningWork);
 	case TaskAction.overrides:
-		return gateRow!(G.paused, G.startingDraft);
+		return gateRow!(G.paused, G.workflowStart, G.startingDraft);
 	case TaskAction.configure:
-		return gateRow!(G.startingDraft);
+		return gateRow!(G.workflowStart, G.startingDraft);
 	case TaskAction.draft, TaskAction.respond, TaskAction.manage, TaskAction.promote, TaskAction.ask_target:
 		return [];
 	}
@@ -492,6 +507,7 @@ struct UserGate
 	bool writableSessionAlive;
 	bool historyOwned;
 	bool historyMutations;
+	bool workflowStartPending;
 	bool startingDraft;
 	bool virtualTask;
 	bool hasAgentSessionId;
@@ -528,11 +544,20 @@ struct UserGate
 		return archived ? Nullable!TaskRefusal(TaskRefusal(TaskRefusal.Kind.archived)) : Nullable!TaskRefusal.init;
 	}
 
+	private Nullable!TaskRefusal workflowStartRefusal() const pure
+	{
+		return workflowStartPending
+			? Nullable!TaskRefusal(TaskRefusal(TaskRefusal.Kind.destination, "This task hasn't started yet"))
+			: Nullable!TaskRefusal.init;
+	}
+
 	Nullable!TaskRefusal outboxRefusal() const pure
 	{
 		auto refusal = archivedRefusal();
 		if (refusal.isNull)
 			refusal = pauseRefusal(TaskAction.send);
+		if (refusal.isNull)
+			refusal = workflowStartRefusal();
 		return refusal.isNull ? sendHistoryRefusal() : refusal;
 	}
 
@@ -797,6 +822,8 @@ struct TaskAdmission
 		case Gate.liveHistoryOwner:
 			if (gate.historyOwned) return sessionRefusal(S.historyOwned);
 			break;
+		case Gate.workflowStart:
+			return gate.workflowStartRefusal();
 		case Gate.startingDraft:
 			if (gate.startingDraft) return sessionRefusal(S.startingDraft);
 			break;
@@ -926,6 +953,7 @@ package(cydo) enum agentExitWhilePausedDiagnostic = "Agent process exited while 
 private struct Interruption
 {
 	Nullable!MemoryKillNotice memoryKill;
+	const(PendingContinuation)* continuation;
 }
 
 struct LaunchGitProbes
@@ -1014,6 +1042,7 @@ struct TaskSessionRunnerHost
 	void delegate(int tid) publishPauseChange;
 	void delegate(int tid) onTaskTurnCompletedAlive;
 	bool delegate(int tid) pump;
+	bool delegate(int tid) pumpEndSubmission;
 	void delegate(int tid) unparkMailbox;
 	bool delegate(int tid) hasLiveBatchOwner;
 	bool delegate(int tid) hasPendingChildQuestion;
@@ -1345,6 +1374,7 @@ class TaskSessionRunner
 		bool promptSubmitted;
 		bool provisionalWake;
 		LiveModelState liveModel;
+		bool readOnly;
 	}
 	private SessionBinding[int] sessions_;
 	private DailyDiskCleanup dailyDiskCleanup_;
@@ -1375,11 +1405,251 @@ class TaskSessionRunner
 	private Promise!LaunchGitProbes[string] probesInFlight_;
 	private ulong nextGateToken_;
 	private PendingExit[int] pendingExits_;
+	private WorktreeLock worktreeLock_;
+	private void delegate(int, string) failQueuedDelivery_;
+	private ulong[int] unadmittedTurns_;
+
+	void installWorktreeLock(void delegate(int, string) failQueuedDelivery)
+	{
+		assert(worktreeLock_ is null);
+		failQueuedDelivery_ = failQueuedDelivery;
+		worktreeLock_ = new WorktreeLock(WorktreeLockHost(
+			state: &lockTaskState,
+			tasksForKey: (int key) {
+				int[] matches;
+				foreach (tid; host_.snapshotTaskIds())
+					if (auto task = host_.getTask(tid))
+						if (lockKey(task) == key)
+							matches ~= tid;
+				return matches;
+			},
+			onNextTick: (void delegate() callback) { onNextTick(socketManager, callback); },
+			queueChanged: host_.catalogChanged,
+			unadmitted: (int tid, int key, int holder, string cause) {
+				auto task = requireTask(tid, "Unadmitted task must exist");
+				const generation = task.turns.generation;
+				if (auto reported = tid in unadmittedTurns_)
+					if (*reported == generation)
+						return;
+				unadmittedTurns_[tid] = generation;
+				infof("worktree-lock unadmitted tid=%d k=%d holder=%d cause=%s", tid, key, holder, cause);
+			},
+		));
+		host_.conditionWaits().bindWorktreeLock(worktreeLock_, &scheduleWorktreeSweep);
+	}
+
+	@property WorktreeLock worktreeLock() { return worktreeLock_; }
+
+	/// Install the lock with the notifications app.d wires for it.
+	version (unittest) private void installTestWorktreeLock(ref TaskTable tasks)
+	{
+		host_.catalogChanged = &scheduleWorktreeSweep;
+		installWorktreeLock((int tid, string reason) {});
+		tasks.bindObserver(observeWorktrees(new UnpublishedCatalog));
+	}
+
+	/// Every change to a task reaches this. An idle task in a worktree that
+	/// nobody holds or waits for has nothing to settle.
+	void scheduleWorktreeSweep(int tid)
+	{
+		if (worktreeLock_ is null)
+			return;
+		if (auto task = host_.getTask(tid))
+		{
+			const key = lockKey(task);
+			if (worktreeLock_.tracks(key) || (key && working(task)))
+				worktreeLock_.schedule(key);
+		}
+	}
+
+	CatalogObserver observeWorktrees(CatalogObserver next)
+	{
+		return new WorktreeLockObserver(&scheduleWorktreeSweep, next);
+	}
+
+	void admitWorktree(int tid, AdmissionOrigin origin, void delegate() grant, void delegate() cancel)
+	{
+		if (worktreeLock_ is null)
+			grant();
+		else
+			worktreeLock_.acquire(tid, origin, grant, cancel);
+	}
+
+	Promise!SubmissionOutcome admitInitialStart(int tid, lazy Promise!SubmissionOutcome submit)
+	{
+		auto result = new Promise!SubmissionOutcome;
+		admitWorktree(tid, AdmissionOrigin.singleton, {
+			resolve().then(() => submit).then((SubmissionOutcome outcome) { result.fulfill(outcome); },
+				(Exception error) { result.reject(error); }).ignoreResult();
+		}, { result.fulfill(SubmissionOutcome(new SessionSubmissionCancelled("Task start cancelled"))); });
+		return result;
+	}
+
+	void cancelWorktreeAdmission(int tid, string reason)
+	{
+		if (worktreeLock_ !is null)
+			worktreeLock_.cancel(tid, reason);
+	}
+
+	void markArchiveQueued(int tid, bool archived)
+	{
+		auto task = requireTask(tid, "Archive requires a task");
+		task.archiving = true;
+		task.archivingTo = archived;
+	}
+
+	void updateArchiveState(TaskData* task, bool archived, bool archiving)
+	{
+		task.archived = archived;
+		task.archiving = archiving;
+		task.archivingTo = archived;
+		if (worktreeLock_ is null)
+			return;
+		if (archived && archiving)
+			cancelWorktreeAdmission(task.tid, "archive");
+		else if (archived)
+			failQueuedDelivery_(task.tid, "Task was archived");
+		else
+			host_.pump(task.tid);
+	}
+
+	/// Whether the task has work in progress or may start more without a new
+	/// admission. Each input marks the task as changed when it changes.
+	private bool working(TaskData* task)
+	{
+		if (task.turns.busy || task.status == TaskStatus.sleeping
+			|| (host_.conditionWaits !is null && host_.conditionWaits().commandRetiring(task.tid))
+			|| task.tid in endScans_
+			|| (task.tid in pendingExits_ && !worktreeLock_.queued(task.tid, AdmissionOrigin.exitChecks)))
+			return true;
+		auto session = sessionForTask(task.tid);
+		return session !is null && (task.pendingContinuation !is null
+			|| (session.backgroundWorkObservable && observedBackgroundWork(session).length != 0));
+	}
+
+	private LockTaskState lockTaskState(int tid)
+	{
+		auto task = host_.getTask(tid);
+		if (task is null)
+			return LockTaskState.init;
+		return LockTaskState(
+			key: lockKey(task),
+			writer: taskWritesWorktree(task),
+			pausedUnmapped: task.paused && sessionForTask(tid) is null,
+			waitingCarrier: task.turns.waitingLockCarrier,
+			admittedCall: task.turns.admittedTool,
+			working: working(task),
+			pendingClose: task.processQueue !is null && task.sessionEndPending && !exitKeepsStatus(task.status),
+			cause: task.turns.continuedWork ? "continued" : task.turns.userOwned ? "user" : "native",
+			waitStartedAt: task.conditionWait.isNull ? 0 : task.conditionWait.get.startedAt,
+		);
+	}
+
+	private Promise!void admitNativeTool(int tid, int callerTid, AgentSession owner, ToolAdmissionRequest request)
+	{
+		string caller = to!string(callerTid);
+		if (request.nativeResourceId.length)
+		{
+			caller = null;
+			foreach (resourceTid; host_.resourceTids(tid))
+			{
+				auto resource = requireTask(resourceTid, "Indexed resource requires a task").resource;
+				if (resource.id == request.nativeResourceId)
+				{
+					caller = to!string(resourceTid);
+					break;
+				}
+			}
+		}
+		auto result = new Promise!void;
+		auto requestedAt = MonoTime.currTime;
+		bool pinned, denied;
+		void deny()
+		{
+			denied = true;
+			infof("tool-gate tid=%s owner=%d item=%s denied waited_ms=%d held_ms=0",
+				caller, tid, request.toolUseId, (MonoTime.currTime - requestedAt).total!"msecs");
+			result.reject(new SessionSubmissionCancelled("Tool permission was cancelled"));
+		}
+		bool canAdmit()
+		{
+			if (host_.shuttingDown() || !canWrite(tid, owner))
+				return false;
+			auto task = requireTask(tid, "Native tool owner must exist");
+			return !task.treeKilled && !task.turns.interrupting;
+		}
+		if (!canAdmit())
+		{
+			deny();
+			return result;
+		}
+		if (request.cancellation !is null)
+			request.cancellation.canSend = &canAdmit;
+		admitWorktree(tid, AdmissionOrigin.toolGate, {
+			if (!canAdmit())
+			{
+				deny();
+				return;
+			}
+			requireTask(tid, "Native tool owner must exist").admitLockTool(request.toolUseId, caller);
+			pinned = true;
+			infof("tool-gate tid=%s owner=%d item=%s admitted waited_ms=%d held_ms=0",
+				caller, tid, request.toolUseId, (MonoTime.currTime - requestedAt).total!"msecs");
+			result.fulfill();
+		}, &deny);
+		if (!pinned && !denied)
+			infof("tool-gate tid=%s owner=%d item=%s held waited_ms=0 held_ms=0", caller, tid, request.toolUseId);
+		if (request.cancellation !is null)
+			request.cancellation.onCancel = {
+				if (pinned)
+					requireTask(tid, "Native tool owner must exist").settleLockTool(request.toolUseId);
+				else
+					worktreeLock_.cancel(tid, "permission-withdrawn", &deny);
+			};
+		return result;
+	}
+
+	private void observeWorktreeOutput(TaskData* task, TranslatedEvent event, bool assistantWork)
+	{
+		if (worktreeLock_ is null)
+			return;
+		switch (translatedEventHead(event.translated).type)
+		{
+			case "item/started":
+				auto item = translatedEventAs!ItemStartedEvent(event.translated);
+				if (item.item_type == "tool_use" && item.tool_server == "cydo"
+					&& !item.is_replay && !item.is_synthetic)
+					task.observeLockAnnouncement(item.item_id, item.name);
+				break;
+			case "turn/stop":
+				task.observeLockStepStop();
+				break;
+			case "item/result":
+				task.settleLockTool(translatedEventAs!ItemResultEvent(event.translated).item_id);
+				break;
+			default: break;
+		}
+		if (assistantWork && !event.toolStartRequiresAdmission)
+			task.observeLockWork();
+	}
+	/// The seeded mailbox explorer drives the real observation and admission
+	/// paths with fake sessions, without launching an agent process.
+	version (unittest) package(cydo) void observeTestOutput(int tid, TranslatedEvent event)
+	{
+		observeWorktreeOutput(requireTask(tid, "Observed task must exist"), event,
+			isAssistantTurnWork(event));
+	}
+
+	version (unittest) package(cydo) void installTestToolAdmission(int tid, ToolAdmissionSession session)
+	{
+		session.onToolAdmission = request => admitNativeTool(tid, tid, session, request);
+	}
 	private struct EndScan { ulong token; void delegate() ready; }
 	package(cydo) EndScan[int] endScans_;
 
 	private void pauseAvailabilityChanged(int tid)
 	{
+		scheduleWorktreeSweep(tid);
 		if (host_.pauseAvailabilityChanged)
 			host_.pauseAvailabilityChanged(tid);
 	}
@@ -1387,7 +1657,7 @@ class TaskSessionRunner
 	private TaskProcessQueue observeProcessQueue(TaskData* task)
 	{
 		auto queue = task.processQueue;
-		if (host_.pauseAvailabilityChanged)
+		if (host_.pauseAvailabilityChanged || worktreeLock_ !is null)
 		{
 			auto tid = task.tid;
 			queue.observePendingChanges(() => pauseAvailabilityChanged(tid));
@@ -1415,6 +1685,7 @@ class TaskSessionRunner
 		assert(tid !in pendingExits_);
 		pendingExits_[tid] = exit;
 		pauseAvailabilityChanged(tid);
+		host_.catalogChanged(tid);
 	}
 
 	private void removePendingExit(int tid)
@@ -1422,6 +1693,7 @@ class TaskSessionRunner
 		assert(tid in pendingExits_);
 		pendingExits_.remove(tid);
 		pauseAvailabilityChanged(tid);
+		host_.catalogChanged(tid);
 	}
 
 	void discardPendingExit(int tid)
@@ -1555,8 +1827,20 @@ class TaskSessionRunner
 
 	private void refuseYield(int tid, GateFinding finding)
 	{
-		host_.markYieldGateNagged(tid, finding.gate);
-		host_.requestYieldGateRetry(tid, finding);
+		auto owner = sessionForTask(tid);
+		admitWorktree(tid, AdmissionOrigin.gateRetry, {
+			auto task = host_.getTask(tid);
+			if (task is null || task.treeKilled || task.archived || host_.shuttingDown()
+				|| (owner !is null && !canWrite(tid, owner)))
+				return;
+			host_.markYieldGateNagged(tid, finding.gate);
+			host_.requestYieldGateRetry(tid, finding);
+		}, () {});
+	}
+
+	version (unittest) package(cydo) void retryTestYieldGate(int tid)
+	{
+		refuseYield(tid, GateFinding.init);
 	}
 
 	private void removeEndScan(int tid)
@@ -1565,9 +1849,16 @@ class TaskSessionRunner
 			host_.catalogChanged(tid);
 	}
 
+	bool endChecksQueued(int tid)
+	{
+		return worktreeLock_ !is null && worktreeLock_.queued(tid, AdmissionOrigin.endChecks);
+	}
+
 	private void runEndGates(int tid)
 	{
 		auto task = requireTask(tid, "End gates require a live task");
+		if (worktreeLock_ !is null && worktreeLock_.queued(tid, AdmissionOrigin.gateRetry))
+			return;
 		if (!task.firstSubmissionAccepted || task.turns.failed || task.nativeUndoBlocksDelivery)
 			return endTask(tid);
 		if (auto scan = tid in endScans_)
@@ -1579,6 +1870,25 @@ class TaskSessionRunner
 			}
 			return;
 		}
+		if (endChecksQueued(tid))
+			return;
+		auto session = sessionForTask(tid);
+		bool queued;
+		admitWorktree(tid, AdmissionOrigin.endChecks, {
+			if (sessionForTask(tid) !is session || !task.turns.quiescent
+				|| sessionEnding(tid) || task.treeKilled || task.archived || host_.shuttingDown())
+				return;
+			if (queued && host_.pumpEndSubmission !is null && host_.pumpEndSubmission(tid))
+				return;
+			if (!host_.pump(tid))
+				startEndGates(task);
+		}, () {});
+		queued = endChecksQueued(tid);
+	}
+
+	private void startEndGates(TaskData* task)
+	{
+		const tid = task.tid;
 		const token = ++nextGateToken_;
 		const incarnation = task.sessionIncarnation;
 		endScans_[tid] = EndScan(token);
@@ -1753,22 +2063,29 @@ class TaskSessionRunner
 			if (task is null || !dailyDiskCleanupEligible(task, owner)
 				|| !diskCleanupWarranted(evaluation, diskCleanupConfig(task).threshold_bytes))
 				return resolve();
-			string[string] vars;
-			try
-			{
-				auto paths = diskDisplayPaths(tid);
-				vars = diskCleanupVars(evaluation, DiskCleanupTrigger.scheduled, paths.taskDir,
-					paths.temporaryDir, paths.sharedTmpDir, paths.hostTemporaryDir, liveSharedTmpExclusivity(tid));
-			}
-			catch (Exception error)
-			{
-				sendFailed(error);
-				return resolve();
-			}
-			return host_.sendScheduledDiskCleanup(tid, owner, vars).then((SubmissionOutcome outcome) {
-				if (outcome.rejection !is null)
-					sendFailed(outcome.rejection);
-			});
+			admitWorktree(tid, AdmissionOrigin.diskCleanup, {
+				auto current = host_.getTask(tid);
+				if (current is null || !dailyDiskCleanupEligible(current, owner)
+					|| !diskCleanupWarranted(evaluation, diskCleanupConfig(current).threshold_bytes))
+					return;
+				string[string] vars;
+				try
+				{
+					auto paths = diskDisplayPaths(tid);
+					vars = diskCleanupVars(evaluation, DiskCleanupTrigger.scheduled, paths.taskDir,
+						paths.temporaryDir, paths.sharedTmpDir, paths.hostTemporaryDir, liveSharedTmpExclusivity(tid));
+				}
+				catch (Exception error)
+				{
+					sendFailed(error);
+					return;
+				}
+				host_.sendScheduledDiskCleanup(tid, owner, vars).then((SubmissionOutcome outcome) {
+					if (outcome.rejection !is null)
+						sendFailed(outcome.rejection);
+				}).except(&failFast).ignoreResult();
+			}, () {});
+			return resolve();
 		}, (Exception error) {
 			scanFailed(error);
 			return resolve();
@@ -2010,6 +2327,8 @@ class TaskSessionRunner
 		// A requested Dead ends the writable session that owns the idle wait.
 		task.setIdleWaitingOnCydo(false);
 		auto pending = observeProcessQueue(task).requestDead(granted, supersedes, intent, task.sessionIncarnation);
+		if (worktreeLock_ !is null && supersedes)
+			worktreeLock_.cancelHeldTools(task.tid, "session-ending");
 		if (!wasEnding)
 		{
 			// A pending Dead barrier masks readiness before the exit grant.
@@ -2253,6 +2572,7 @@ class TaskSessionRunner
 		assert(own != OwnHistoryLease.mutation || task.historyMutations > 0);
 		assert(own != OwnHistoryLease.preview || task.historyOperations > task.historyMutations);
 		gate.historyMutations = task.historyMutations > (own == OwnHistoryLease.mutation);
+		gate.workflowStartPending = task.workflowStartPending;
 		gate.startingDraft = !task.firstSubmissionAccepted && (task.outbox.length || session !is null);
 		gate.virtualTask = task.resource.isVirtual;
 		gate.nativeHistoryMutation = driver == AgentDriver.codex || driver == AgentDriver.copilot || driver == AgentDriver.agy;
@@ -2542,10 +2862,10 @@ class TaskSessionRunner
 
 	version (unittest) package(cydo) void mapTestSession(int tid, AgentSession session, Agent agent = null,
 		NativeHistoryProfile profile = NativeHistoryProfile.init, SessionConfig sessionConfig = SessionConfig.init,
-		TaskOverrides appliedOverrides = TaskOverrides.init)
+		TaskOverrides appliedOverrides = TaskOverrides.init, bool readOnly = false)
 	{
 		mapSession(tid, SessionBinding(session, agent, profile, sessionConfig,
-			liveModel: LiveModelState(appliedOverrides: appliedOverrides)));
+			readOnly: readOnly, liveModel: LiveModelState(appliedOverrides: appliedOverrides)));
 	}
 
 	version (unittest) package(cydo) void unmapTestSession(int tid)
@@ -2656,6 +2976,7 @@ class TaskSessionRunner
 		detachSessionCallbacks(sessions_[tid].session);
 		sessions_.remove(tid);
 		liveUsageBindings_.remove(tid);
+		scheduleWorktreeSweep(tid);
 		if (!host_.shuttingDown() && host_.getTask(tid) !is null)
 			host_.catalogChanged(tid);
 	}
@@ -2775,6 +3096,10 @@ class TaskSessionRunner
 	void taskDeleted(ref TaskData task)
 	{
 		auto tid = task.tid;
+		assert(host_.conditionWaits is null || !host_.conditionWaits().commandRetiring(tid),
+			"A task with a retiring condition command cannot be deleted");
+		cancelWorktreeAdmission(tid, "delete");
+		unadmittedTurns_.remove(tid);
 		if (!task.resource.isVirtual)
 		{
 			if (auto binding = tid in runHosts_)
@@ -2948,12 +3273,18 @@ class TaskSessionRunner
 			reportedTurn = null;
 			if (acceptsEvents())
 			{
+				if (worktreeLock_ !is null && translatedEventHead(event.translated).type == "item/result")
+					requireTask(owner, "Native tool owner must exist")
+						.settleLockTool(translatedEventAs!ItemResultEvent(event.translated).item_id);
 				host_.appendResourceEvent(tid, event);
 				// A reset between a turn's report and its first event, or one its delivery starts, must not lose the turn.
 				if (turn.length)
 					requireTask(tid, "Live native turn requires its route's task").history.noteLiveNativeTurn(turn);
 			}
 		};
+		if (worktreeLock_ !is null)
+			if (auto gate = cast(ToolAdmissionSession) route)
+				gate.onToolAdmission = request => admitNativeTool(owner, tid, owningSession, request);
 		// The turns a route starts are live in its own task's history.
 		if (auto live = cast(LiveTurnSession) route)
 			live.onLiveTurn = (string id) {
@@ -3130,7 +3461,7 @@ class TaskSessionRunner
 			return KillPlan.init;
 
 		const tid = task.tid;
-		const cancelWake = task.currentUserWakePending
+		const cancelWake = task.currentUserWakePending || (worktreeLock_ !is null && worktreeLock_.queued(tid))
 			? KillAction.cancelQueuedWake : KillAction.none;
 		if (session !is null)
 		{
@@ -3530,6 +3861,9 @@ public:
 	{
 		if (dailyDiskCleanup_ !is null)
 			dailyDiskCleanup_.stop();
+		if (worktreeLock_ !is null)
+			foreach (tid; host_.snapshotTaskIds())
+				cancelWorktreeAdmission(tid, "shutdown");
 		NativeHistorySourceOperation[] operationSnapshot;
 		foreach (operation; forkSourceOperations_)
 			operationSnapshot ~= operation;
@@ -3551,7 +3885,13 @@ public:
 	void interruptTask(int tid)
 	{
 		if (auto session = writableSession(tid))
+		{
+			if (worktreeLock_ !is null)
+				worktreeLock_.cancelHeldTools(tid, "interrupt");
+			// A request the interrupted turn already emitted may still arrive.
+			requireTask(tid, "Interrupt requires a live task").interruptTurn();
 			session.interrupt();
+		}
 	}
 
 	/// Fence queued writes and upgrade a provisional close without creating a second barrier.
@@ -3577,6 +3917,7 @@ public:
 		host_.dropOwedWaitNotice(tid);
 		if (task.status == TaskStatus.sleeping)
 		{
+			cancelWorktreeAdmission(tid, "end");
 			auto session = sessionForTask(tid);
 			if (session !is null)
 				task.exitRequested = true;
@@ -3597,6 +3938,7 @@ public:
 			if (sessionForTask(tid) !is null)
 				task.exitRequested = true;
 			notifyOutboxStop(tid);
+			cancelWorktreeAdmission(tid, "end");
 			requestDead(tid, userEnd: true).ignoreResult();
 			if (task.paused)
 				if (auto reason = unpauseTask(tid))
@@ -3605,6 +3947,7 @@ public:
 		}
 		if (host_.shuttingDown() || task.turns.endRequested)
 		{
+			cancelWorktreeAdmission(tid, "end");
 			endTask(tid);
 			return;
 		}
@@ -3614,7 +3957,9 @@ public:
 		if (session is null)
 		{
 			notifyOutboxStop(tid);
-			if (sessionForTask(tid) !is null && queue.mergePendingDeadIntent(task.sessionIncarnation,
+			if (sessionForTask(tid) is null)
+				cancelWorktreeAdmission(tid, "end");
+			else if (queue.mergePendingDeadIntent(task.sessionIncarnation,
 				TaskProcessQueue.DeadIntent(EndMode.finishTurn, true)))
 				task.exitRequested = true;
 			if (queue.supersedeQueuedUserWakes() && !queue.alivePending)
@@ -3845,6 +4190,8 @@ public:
 		publishMappedSessionHistoryOperations(tid, session);
 		if (session is null)
 		{
+			if (worktreeLock_ !is null && worktreeLock_.queued(tid))
+				return null;
 			if (task.status == TaskStatus.sleeping)
 				host_.conditionWaits().schedule(tid);
 			else if (pauseStatus(task.status))
@@ -3885,6 +4232,7 @@ public:
 			requireTask(tid, "Task tree member must exist").fenceTree();
 		foreach (tid; members)
 		{
+			cancelWorktreeAdmission(tid, "kill");
 			endSessionToolCalls(tid, sessionForTask(tid));
 			host_.abandonTreeWork(tid);
 		}
@@ -3927,6 +4275,8 @@ public:
 			catch (Exception e)
 				return e.msg;
 		}
+		const droppedLockAction = worktreeLock_ !is null && worktreeLock_.queued(tid);
+		cancelWorktreeAdmission(tid, "kill");
 		if (plan.clearsPause)
 			setTaskPaused(task, false);
 		final switch (plan.action)
@@ -3975,6 +4325,9 @@ public:
 			settleFailedOutcome(tid, "Killed by the user", "Task killed");
 			break;
 		case KillAction.cancelQueuedWake:
+			if (droppedLockAction && session is null
+				&& (task.status == TaskStatus.completed || task.status == TaskStatus.failed))
+				failQueuedDelivery_(tid, "Task was killed before it received the question");
 			if (session is null)
 			{
 				requestDead(tid).ignoreResult();
@@ -4002,6 +4355,8 @@ public:
 		auto mapped = tid in sessions_;
 		if (mapped is null || mapped.session !is session)
 			return;
+		if (worktreeLock_ !is null)
+			worktreeLock_.cancelHeldTools(tid, "session-ending");
 		host_.failPendingPermissionPromptOnExit(tid);
 		host_.closeToolCalls(tid);
 	}
@@ -4525,6 +4880,7 @@ public:
 		Rebindable!(immutable(SharedTmpBaseline)) sharedBaseline;
 		SharedTmpRuns.Run sharedTmpRun;
 		Nullable!ClaudeLaunchBaseline claudeBaseline;
+		bool readOnly;
 	}
 
 	version (unittest) package(cydo) void spawnTaskSession(int tid)
@@ -4568,6 +4924,7 @@ public:
 		assert(resume.admitted,
 			"Task must support resume before spawning its session");
 		auto typeDef = inheritedTaskTypeDef(td);
+		const readOnly = effectiveReadOnly(typeDef is null ? TaskTypeDef.init : *typeDef, td.overrides);
 		scope (failure) releaseTaskLaunch(td);
 		auto launch = prepareTaskSessionLaunch(tid, selected, typeDef, gitMetadata);
 		td = requireTask(tid, "Task disappeared before session creation");
@@ -4603,7 +4960,7 @@ public:
 			validateSessionCapabilities(taskAgent, session);
 		}
 		return StartedTaskSession(session, taskAgent, launch, resumeSessionId,
-			rebindable(sharedBaseline), sharedTmpRun, claudeBaseline);
+			rebindable(sharedBaseline), sharedTmpRun, claudeBaseline, readOnly);
 	}
 
 	private static void validateSessionCapabilities(Agent taskAgent, AgentSession session)
@@ -4614,14 +4971,15 @@ public:
 	}
 
 	version (unittest) package(cydo) void installControllableSession(int tid, AgentSession session,
-		Agent agent, NativeHistoryProfile profile, string resumeId)
+		Agent agent, NativeHistoryProfile profile, string resumeId, bool readOnly = false)
 	{
 		prepareHistoryIndexForTest(agent, profile);
 		auto launch = TaskSessionLaunch(testLaunch(profile: profile).launch, SessionConfig.init);
 		auto sharedTmpRun = sharedTmpRuns_.start(launch.processLaunch.sandbox.sharedTmpPath, tid, (int) => 0);
 		scope (failure) sharedTmpRuns_.finish(sharedTmpRun);
 		installTaskSession(tid, StartedTaskSession(session, agent, launch, resumeId, sharedTmpRun: sharedTmpRun,
-			claudeBaseline: claudeLaunchBaseline(agent, profile, resumeId)));
+			claudeBaseline: claudeLaunchBaseline(agent, profile, resumeId),
+			readOnly: readOnly));
 	}
 
 	private void publishNativeSessionOwnershipChange(string sessionId)
@@ -4692,7 +5050,7 @@ public:
 		if (cast(PlanUsageSource) session !is null)
 			liveUsageBindings_[tid] = LiveUsageBinding(td.agentName, taskAgent.driver, launch.sessionConfig.model);
 		mapSession(tid, SessionBinding(session, taskAgent, launch.processLaunch.nativeHistoryProfile,
-			launch.sessionConfig, provisionalWake: provisionalWake,
+			launch.sessionConfig, provisionalWake: provisionalWake, readOnly: started.readOnly,
 			liveModel: LiveModelState(appliedOverrides: td.overrides)));
 		bindRunHost(tid, session.resourceRunHost);
 		if (host_.resourceOwnerBindingChanged !is null && !host_.shuttingDown())
@@ -4789,6 +5147,8 @@ public:
 			if (host_.shuttingDown())
 				return;
 			const assistantWork = isAssistantTurnWork(ev);
+			if (auto task = host_.getTask(tid))
+				observeWorktreeOutput(task, ev, assistantWork);
 			const turnResult = taskAgent.isTurnResult(ev.translated);
 			if (auto task = host_.getTask(tid))
 				assert(!task.paused || (!assistantWork && !turnResult),
@@ -4921,6 +5281,9 @@ public:
 			}
 			settleIdle(tid);
 		};
+		if (worktreeLock_ !is null)
+			if (auto gate = cast(ToolAdmissionSession) session)
+			gate.onToolAdmission = request => admitNativeTool(tid, tid, session, request);
 
 		session.onHeldReaped = {
 			auto task = host_.getTask(tid);
@@ -5115,6 +5478,14 @@ public:
 				enforce((*binding).owner is session,
 					"Exiting session does not own its live history binding");
 			auto current = host_.getTask(tid);
+			// WaitUntil has its own exit handling. A SwitchMode or Handoff
+			// belongs to this session unless the exit path consumes it.
+			auto continuation = current is null || current.hasPendingWait ? null : current.pendingContinuation;
+			scope (exit)
+				if (continuation !is null)
+					if (auto task = host_.getTask(tid))
+						if (task.pendingContinuation is continuation)
+							task.pendingContinuation = null;
 			removeEndScan(tid);
 			if (current !is null)
 			{
@@ -5336,7 +5707,9 @@ public:
 				if (memoryRecovers)
 				{
 					++current.memoryKillResumes;
-					auto interruption = Interruption(Nullable!MemoryKillNotice(notice));
+					auto interruption = Interruption(Nullable!MemoryKillNotice(notice), continuation);
+					if (continuation !is null)
+						current.pendingContinuation = null;
 					resumeInterruptedTask(tid, interruption);
 					return;
 				}
@@ -5364,6 +5737,7 @@ public:
 
 			if (cleanExit && successor && current.pendingContinuation !is null)
 			{
+				continuation = null;
 				if (current.pendingContinuation.kind == PendingContinuation.Kind.waitUntil)
 					host_.conditionWaits().enter(tid);
 				else
@@ -5401,16 +5775,20 @@ public:
 					tracef("Discarding stale exit gate evaluation for tid=%d token=%s", tid, token);
 					return false;
 				}
-				auto context = GateContext(tid, launch.processLaunch.sandbox.isolate_filesystem,
-					started.sharedBaseline.get, () => sharedTmpRun);
-				runYieldGates(endGates(), context, (void delegate() ready) {
-						if (stillCurrent())
-							ready();
-					}, {
-						sharedTmpRuns_.finish(sharedTmpRun);
-						removePendingExit(tid);
-					}, () => finishTaskExit(tid, exitCode, stderr),
-					(Exception e, string subject) => failGateEvaluation(tid, e, subject));
+				admitWorktree(tid, AdmissionOrigin.exitChecks, {
+					if (!stillCurrent())
+						return;
+					auto context = GateContext(tid, launch.processLaunch.sandbox.isolate_filesystem,
+						started.sharedBaseline.get, () => sharedTmpRun);
+					runYieldGates(endGates(), context, (void delegate() ready) {
+							if (stillCurrent())
+								ready();
+						}, {
+							sharedTmpRuns_.finish(sharedTmpRun);
+							removePendingExit(tid);
+						}, () => finishTaskExit(tid, exitCode, stderr),
+						(Exception e, string subject) => failGateEvaluation(tid, e, subject));
+				}, () {});
 				return;
 			}
 			finishTaskExit(tid, exitCode, stderr);
@@ -5611,9 +5989,15 @@ public:
 			return refused;
 
 		immutable(string)[] targets;
+		bool readOnly, heldAtProbe;
 		try
 		{
 			auto td = requireTaskForStart(tid);
+			if (worktreeLock_ !is null)
+			{
+				readOnly = nextLaunchReadOnly(td);
+				heldAtProbe = worktreeLock_.holder(lockKey(td)) == tid;
+			}
 			targets = launchProbeTargets(td);
 		}
 		catch (Exception e)
@@ -5621,14 +6005,36 @@ public:
 
 		auto probed = probeCheckouts(targets);
 
-		Promise!ProcessState finish(LaunchGitProbes probes, Exception probeFailure = null)
+		Promise!ProcessState finish(LaunchGitProbes probes, bool admittedReadOnly, Exception probeFailure = null)
 		{
 			if (auto refused = aliveRefusal(tid))
 				return refused;
 			if (probeFailure !is null)
 				return reject!ProcessState(probeFailure);
 
-			const provisional = requireTask(tid, "Task must exist before spawning session").status == TaskStatus.sleeping;
+			auto task = requireTask(tid, "Task must exist before spawning session");
+			if (worktreeLock_ !is null)
+			{
+				const currentReadOnly = nextLaunchReadOnly(task);
+				// A reload can also release a previously held grant, even if a
+				// second reload restores the original setting before the probe ends.
+				const lostGrant = heldAtProbe && writesWorktree(task, currentReadOnly)
+					&& worktreeLock_.holder(lockKey(task)) != tid;
+				if (currentReadOnly != admittedReadOnly || lostGrant)
+				{
+					auto result = new Promise!ProcessState;
+					admitWorktree(tid, AdmissionOrigin.launch, {
+						finish(probes, currentReadOnly).then(
+							(ProcessState state) { result.fulfill(state); },
+							(Exception failure) { result.reject(failure); }).ignoreResult();
+					}, {
+						result.reject(new SessionSubmissionCancelled("Task start cancelled"));
+					});
+					return result;
+				}
+			}
+
+			const provisional = task.status == TaskStatus.sleeping;
 			StartedTaskSession started;
 			try
 				started = startTaskSession(tid, &probes.grant);
@@ -5641,12 +6047,12 @@ public:
 		}
 
 		if (probed is null)
-			return finish(LaunchGitProbes.init);
+			return finish(LaunchGitProbes.init, readOnly);
 
 		Promise!ProcessState finishAsync(LaunchGitProbes probes, Exception failure)
 		{
 			try
-				return finish(probes, failure);
+				return finish(probes, readOnly, failure);
 			catch (Exception e)
 			{
 				// Fail fast if admission, failure reporting, or installation throws.
@@ -5700,6 +6106,8 @@ public:
 
 	void resumeInFlightTasks(bool noResumeTasks = false)
 	{
+		if (worktreeLock_ !is null)
+			worktreeLock_.rebuildLocks(host_.snapshotTaskIds());
 		int[] toResume;
 		foreach (tid; host_.snapshotTaskIds())
 		{
@@ -5753,7 +6161,16 @@ public:
 
 	private void resumeInterruptedTask(int tid, Interruption interruption)
 	{
-		auto task = requireTask(tid, "Interrupted task must exist");
+		admitWorktree(tid, interruption.memoryKill.isNull ? AdmissionOrigin.restart : AdmissionOrigin.oom,
+			{ resumeAdmittedTask(tid, interruption); }, () {});
+	}
+
+	private void resumeAdmittedTask(int tid, Interruption interruption)
+	{
+		auto task = host_.getTask(tid);
+		if (task is null || task.treeKilled || task.archived || task.archiving
+			|| task.paused || host_.shuttingDown())
+			return;
 		auto status = task.status;
 		// Active tasks can owe restored results after another event released
 		// their carrier. Capture restored work before waking the task.
@@ -5763,12 +6180,14 @@ public:
 		if (status == TaskStatus.active
 			|| (status == TaskStatus.waiting && !restoredWork))
 			resumeActiveTask(tid, !restoredWork, interruption);
+		else if (status == TaskStatus.waiting && restoredWork && interruption.memoryKill.isNull)
+			host_.pump(tid);
 		else if (interruption.memoryKill.isNull)
 			resumeTask(tid).ignoreResult();
 		else
 		{
 			auto notice = interruption.memoryKill.get;
-			wakeInterruptedSession(tid, target => resolve()).then(() {
+			wakeInterruptedSession(tid, target => resolve(), interruption.continuation).then(() {
 				host_.appendTaskDiagnostic(tid, "Agent killed for memory",
 					notice.reason() ~ "; resumed automatically (" ~ notice.attempt.to!string
 					~ " of " ~ maxMemoryKillResumes.to!string ~ ")", TaskDiagnosticSeverity.warning);
@@ -5784,9 +6203,15 @@ public:
 		return wakeSession(tid, (AgentSession target) => resolve());
 	}
 
-	private Promise!void wakeInterruptedSession(int tid, TaskWakeWrite write)
+	private Promise!void wakeInterruptedSession(int tid, TaskWakeWrite write, const(PendingContinuation)* continuation = null)
 	{
 		return wakeSession(tid, (AgentSession target) {
+			if (continuation !is null)
+			{
+				auto task = requireTask(tid, "Recovered continuation requires a task");
+				assert(task.pendingContinuation is null);
+				task.pendingContinuation = continuation;
+			}
 			// The replacement transport can retry a mailbox parked by the old one.
 			host_.unparkMailbox(tid);
 			return write(target);
@@ -5797,7 +6222,8 @@ public:
 	{
 		auto task = requireTask(tid, "Restart nudge requires a live task");
 		auto claim = claimTurn(tid, task.turns.yielded ? TurnPurpose.gate : TurnPurpose.mainWork);
-		submitThroughWake((int wakeTid, TaskWakeWrite write) => wakeInterruptedSession(wakeTid, write),
+		submitThroughWake((int wakeTid, TaskWakeWrite write) =>
+			wakeInterruptedSession(wakeTid, write, interruption.continuation),
 			tid, target => interruption.memoryKill.isNull
 				? host_.sendSystemRestartNudge(tid, target, claim, retryToolCall)
 				: host_.sendMemoryKillResume(tid, target, claim, interruption.memoryKill.get))
@@ -5835,7 +6261,7 @@ public:
 	void wakeFromConditionWait(int tid, string body)
 	{
 		auto claim = claimTurn(tid, TurnPurpose.mainWork);
-		submitThroughWake(&wakeInterruptedSession, tid,
+		submitThroughWake((int wakeTid, TaskWakeWrite write) => wakeInterruptedSession(wakeTid, write), tid,
 			target => host_.sendConditionWaitWake(tid, target, claim, body))
 			.then((SubmissionOutcome outcome) {
 				if (!claim.accepted && sessionForTask(tid) is null && host_.conditionWaits().waking(tid))
@@ -5849,6 +6275,8 @@ public:
 		auto task = requireTask(tid, "Turn claim requires a live task");
 		bool wasIdle = task.turns.quiescent;
 		auto claim = task.claimTurn(purpose, endGate, () => pauseAvailabilityChanged(tid));
+		if (wasIdle && endChecksQueued(tid))
+			worktreeLock_.cancel(tid, AdmissionOrigin.endChecks, "new-turn");
 		if (wasIdle)
 			host_.catalogChanged(tid);
 		return claim;
@@ -5875,7 +6303,7 @@ public:
 				settleIdle(tid);
 	}
 
-	private void settleIdle(int tid)
+	private void settleIdle(int tid, bool reminderAdmitted = false)
 	{
 		auto current = requireTask(tid, "Idle settlement requires a live task");
 		assert(current.turns.quiescent);
@@ -5923,6 +6351,25 @@ public:
 		auto running = session.backgroundWorkObservable ? observedBackgroundWork(session) : null;
 		bool stoppedWithoutEnd = current.turns.interrupted && !current.turns.endRequested;
 		const waitingOnCydo = !stoppedWithoutEnd && host_.hasOutstandingWork(tid);
+		bool consumerWaiting = result.batchWaiting
+			|| current.pendingContinuation !is null || hasOnYield;
+		bool completesOnIdle = !consumerWaiting && current.relationType == "subtask" && !current.turns.userOwned
+			&& !host_.shuttingDown();
+		bool canRemind = !failed && current.pendingContinuation is null
+			&& (completesOnIdle || consumerWaiting || current.turns.endRequested);
+		if (!reminderAdmitted && current.pendingContinuation is null && !failed
+			&& (running.length || ((waitingOnCydo || canRemind)
+				&& host_.hasPendingChildQuestion !is null && host_.hasPendingChildQuestion(tid))))
+		{
+			if (worktreeLock_ !is null && worktreeLock_.queued(tid, AdmissionOrigin.reminder))
+				return;
+			admitWorktree(tid, AdmissionOrigin.reminder, {
+				if (sessionForTask(tid) is session && current.turns.quiescent)
+					settleIdle(tid, true);
+			}, () {});
+			return;
+		}
+
 		if (current.pendingContinuation is null && !failed
 			&& (running.length > 0 || waitingOnCydo))
 		{
@@ -5957,17 +6404,11 @@ public:
 		}
 
 		current.setIdleWaitingOnCydo(false);
-		bool consumerWaiting = result.batchWaiting
-			|| current.pendingContinuation !is null || hasOnYield;
-		bool completesOnIdle = !consumerWaiting && current.relationType == "subtask" && !current.turns.userOwned
-			&& !host_.shuttingDown();
 		// An accepted continuation owns the turn result and any owed question.
 		if (!result.failedYield && failed && current.pendingContinuation is null
 			&& (consumerWaiting || completesOnIdle) && host_.hasPendingChildQuestion(tid))
 			host_.failPresentedChildQuestions(tid, result.failureReason);
 
-		bool canRemind = !failed && current.pendingContinuation is null
-			&& (completesOnIdle || consumerWaiting || current.turns.endRequested);
 		if (canRemind && host_.sendPendingChildAnswerReminder(tid, session))
 		{
 			host_.catalogChanged(tid);
@@ -6136,7 +6577,19 @@ public:
 		return launchModelSpec(workspace, agentName, agent, &def, overrides);
 	}
 
+	bool taskWritesWorktree(const TaskData* task)
+	{
+		return writesWorktree(task, taskReadOnly(task));
+	}
+
 	bool taskReadOnly(const TaskData* td)
+	{
+		if (auto binding = td.tid in sessions_)
+			return binding.readOnly;
+		return nextLaunchReadOnly(td);
+	}
+
+	private bool nextLaunchReadOnly(const TaskData* td)
 	{
 		auto typeDef = inheritedTaskTypeDef(td);
 		return effectiveReadOnly(typeDef is null ? TaskTypeDef.init : *typeDef, td.overrides);
@@ -6452,6 +6905,7 @@ unittest
 			waits.restore();
 		}
 		bool[] nudges;
+		size_t pumps;
 		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int id) {
 				assert(id == tid);
@@ -6467,6 +6921,11 @@ unittest
 			catalogChanged: (int tid) {},
 			isSingletonTask: (const TaskData* td) => singleton,
 			hasOutstandingWork: (int id) => restoredWork,
+			pump: (int id) {
+				assert(id == tid);
+				++pumps;
+				return false;
+			},
 			transitionTask: (int id, TaskStatus from, TaskStatus to,
 				TaskNotificationChange notification) {
 				assert(id == tid && task.status == from);
@@ -6498,6 +6957,7 @@ unittest
 		assert(persistence.loadTasks()[0].paused == task.paused);
 		assert(observedGoal == expectedGoal);
 		assert(nudges == expectedNudges);
+		assert(pumps == (before == TaskStatus.waiting && restoredWork && !paused && !noResumeTasks));
 		if (waits !is null)
 		{
 			assert(!task.conditionWait.get.nextCheckAt.isNull == expectSchedule);
@@ -6517,7 +6977,7 @@ unittest
 	assertRestart(TaskStatus.alive, false, false, TaskStatus.alive, ProcessState.Alive, []);
 	assertRestart(TaskStatus.active, true, false, TaskStatus.active, ProcessState.Alive, [true]);
 	assertRestart(TaskStatus.waiting, true, false, TaskStatus.waiting, ProcessState.Alive, [true]);
-	assertRestart(TaskStatus.waiting, true, true, TaskStatus.waiting, ProcessState.Alive, []);
+	assertRestart(TaskStatus.waiting, true, true, TaskStatus.waiting, ProcessState.Dead, []);
 	assertRestart(TaskStatus.active, false, false, TaskStatus.active, ProcessState.Dead, [], true);
 	assertRestart(TaskStatus.waiting, false, true, TaskStatus.waiting, ProcessState.Dead, [], true);
 	assertRestart(TaskStatus.alive, false, false, TaskStatus.alive, ProcessState.Dead, [], true);
@@ -8460,7 +8920,7 @@ unittest
 			runYieldProbe: (YieldProbeInput input, YieldGitProbes delegate() job) => pending,
 		));
 		runner.sharedTmpBaselines_[1] = Rebindable!(immutable(SharedTmpBaseline)).init;
-		runner.runEndGates(1);
+		runner.startEndGates(&task);
 		assert(1 in runner.endScans_);
 		final switch (change)
 		{
@@ -10237,6 +10697,8 @@ version (unittest) class YieldGateTestSession : AgentSession
 	@property void onPublishedStateChanged(void delegate() callback) {}
 	bool observesBackgroundWork = true;
 	@property bool backgroundWorkObservable() { return observesBackgroundWork; }
+	bool waitsForCydoCalls = true;
+	@property bool toolCallWaitUnbounded() { return waitsForCydoCalls; }
 	@property const(BackgroundWork)[] backgroundWork() { assert(backgroundWorkObservable); return runningBackgroundWork; }
 
 	void result(bool failed = false, string text = "done",
@@ -10697,6 +11159,32 @@ unittest
 		f.finishTurn();
 		assert(f.scans == 1 && f.sent.length == 1);
 	}
+}
+
+@("Scheduled disk cleanup scans outside the grant and submits only after admission")
+unittest
+{
+	auto f = new DailyDiskRunnerFixture;
+	scope (exit) destroy(f);
+	f.tasks[2] = TaskData(2, "local", "");
+	f.tasks[2].status = TaskStatus.active;
+	f.tasks[2].worktreeTid = 1;
+	auto runner = f.runner;
+	auto waits = new ConditionWaits(ConditionWaitsHost.init);
+	runner.host_.snapshotTaskIds = () => [1, 2];
+	runner.host_.conditionWaits = () => waits;
+	runner.installTestWorktreeLock(f.tasks);
+	f.tasks[2].observeTurn();
+	drainNextTicks();
+	assert(runner.worktreeLock.holder(1) == 2);
+
+	f.due();
+	assert(f.scans == 1 && f.sent.length == 0);
+	assert(runner.worktreeLock.queued(1, AdmissionOrigin.diskCleanup));
+	f.tasks[2].closeTurnForTest();
+	drainNextTicks();
+	assert(f.scans == 1 && f.sent.length == 1 && !runner.worktreeLock.queued(1));
+	runner.worktreeLock.checkQuiet();
 }
 
 @("Daily disk cleanup skips ordinary subtasks and ineligible task states")
@@ -13321,6 +13809,1575 @@ unittest
 	assert(fixture.diagnostics.length == 0);
 }
 
+version (unittest) private final class AdmissionTestSession : YieldGateTestSession, ToolAdmissionSession
+{
+	private ToolAdmission admission_;
+	@property void onToolAdmission(ToolAdmission callback) { admission_ = callback; }
+	Promise!void admitTool(ToolAdmissionRequest request) { return admission_(request); }
+}
+
+version (unittest) private final class AdmissionTestAgent : ClaudeCodeAgent
+{
+	AdmissionTestSession[int] sessions;
+
+	override string executableName(const(string[string]) env) { return "/bin/true"; }
+
+	override AgentSession createSession(int tid, string resumeSessionId,
+		ProcessLaunch launch, SessionConfig config)
+	{
+		return sessions[tid] = new AdmissionTestSession;
+	}
+}
+
+/// Three tasks writing one worktree, launched by the real runner so that it
+/// wires their permission gate. Task 2 holds the worktree through its turn.
+version (unittest) private final class AdmissionGateFixture
+{
+	import cydo.domain.tasks.model : withTestProcessQueue;
+
+	MemoryExitFixture base;
+	AdmissionTestAgent agent;
+	ConditionWaits waits;
+
+	static struct Request
+	{
+		bool admitted, denied;
+		bool liveAtAllow;
+		int holderAtAllow;
+	}
+
+	this(string root)
+	{
+		base = new MemoryExitFixture(root, TaskStatus.active, "existing-session", false);
+		agent = new AdmissionTestAgent;
+		prepareHistoryIndexForTest(agent,
+			NativeHistoryProfile(agent.driver, buildPath(root, "claude-profile")));
+		waits = new ConditionWaits(ConditionWaitsHost.init);
+		base.tasks[1].worktreeTid = 99;
+		foreach (tid; [2, 3])
+		{
+			base.addTask(tid, TaskStatus.active, "session-" ~ tid.to!string, false);
+			base.tasks[tid].worktreeTid = 99;
+		}
+		configureControllableSessionHost(runner.host_, agent);
+		runner.host_.snapshotTaskIds = () => [1, 2, 3];
+		runner.host_.conditionWaits = () => waits;
+		runner.installTestWorktreeLock(base.tasks);
+		foreach (tid; [1, 2, 3])
+		{
+			runner.resumeTask(tid).ignoreResult();
+			drainNextTicks();
+		}
+		base.tasks[2].observeTurn();
+		sweep();
+		assert(holder == 2);
+	}
+
+	@property TaskSessionRunner runner() { return base.runner; }
+	@property int holder() { return runner.worktreeLock.holder(99); }
+
+	void sweep()
+	{
+		drainNextTicks();
+		runner.worktreeLock.checkQuiet();
+	}
+
+	void endHolderTurn()
+	{
+		base.tasks[2].closeTurnForTest();
+		sweep();
+	}
+
+	Request* request(int tid, string item)
+	{
+		auto state = new Request;
+		agent.sessions[tid].admitTool(ToolAdmissionRequest(item, null, new ToolAdmissionCancellation))
+			.then(() {
+				state.admitted = true;
+				state.liveAtAllow = base.tasks[tid].turns.admittedTool;
+				state.holderAtAllow = holder;
+			}, (Exception error) { state.denied = true; }).ignoreResult();
+		drainNextTicks();
+		return state;
+	}
+
+	void toolResult(int tid, string item)
+	{
+		agent.sessions[tid].outputCallback(TranslatedEvent(
+			`{"type":"item/result","item_id":"` ~ item ~ `","content":""}`, null));
+		drainNextTicks();
+	}
+}
+
+@("Native permission admission uses the session launch setting until exit")
+unittest
+{
+	auto scratch = TestDir("admission-gate-reload");
+	auto f = new AdmissionGateFixture(scratch.path);
+
+	f.base.tasks[3].overrides = TaskOverrides(read_only: nullable(true));
+	auto held = f.request(3, "launched-writer");
+	assert(!held.admitted && f.holder == 2);
+	f.agent.sessions[3].exit(0);
+	f.sweep();
+	assert(held.denied && !held.admitted && f.holder == 2);
+
+	f.runner.resumeTask(3).ignoreResult();
+	f.sweep();
+	auto reader = f.request(3, "launched-reader");
+	assert(reader.admitted && f.holder == 2);
+	f.base.tasks[3].overrides = TaskOverrides.init;
+	assert(f.request(3, "still-reader").admitted && f.holder == 2);
+}
+
+@("A held permission is live when allowed and pins the worktree until its result or process exit")
+unittest
+{
+	foreach (exit; [false, true])
+	{
+		auto scratch = TestDir("admission-gate");
+		auto f = new AdmissionGateFixture(scratch.path);
+		auto holderTool = f.request(2, "holder-tool");
+		assert(holderTool.admitted && !holderTool.denied);
+		f.toolResult(2, "holder-tool");
+
+
+		auto held = f.request(1, "held-tool");
+		assert(!held.admitted && !held.denied && !f.base.tasks[1].turns.admittedTool && f.holder == 2);
+		f.endHolderTurn();
+		assert(held.admitted && held.liveAtAllow && held.holderAtAllow == 1);
+
+		// Task 1 has no open turn. Only its running tool keeps the worktree.
+		auto next = f.request(3, "next-tool");
+		assert(!next.admitted && f.holder == 1);
+		if (exit)
+		{
+			f.agent.sessions[1].exit(-9);
+			drainNextTicks();
+		}
+		else
+			f.toolResult(1, "held-tool");
+		assert(!f.base.tasks[1].turns.admittedTool);
+		assert(next.admitted && f.holder == 3);
+	}
+}
+
+@("Two pending permissions of one task join one place in the worktree queue")
+unittest
+{
+	auto scratch = TestDir("admission-gate");
+	auto f = new AdmissionGateFixture(scratch.path);
+	auto first = f.request(1, "first");
+	auto other = f.request(3, "other");
+	auto second = f.request(1, "second");
+	assert(!first.admitted && !other.admitted && !second.admitted);
+	f.endHolderTurn();
+	assert(first.admitted && second.admitted && !other.admitted && f.holder == 1);
+	f.toolResult(1, "first");
+	assert(!other.admitted && f.holder == 1);
+	f.toolResult(1, "second");
+	assert(other.admitted && f.holder == 3);
+}
+
+@("Interrupt, End now and Kill deny a held permission, which never runs afterwards")
+unittest
+{
+	foreach (action; ["none", "interrupt", "end", "end now", "kill"])
+	{
+		auto scratch = TestDir("admission-gate");
+		auto f = new AdmissionGateFixture(scratch.path);
+		// End waits for the open turn to settle instead of closing at once.
+		f.base.tasks[1].observeTurn();
+		auto held = f.request(1, "held-tool");
+		assert(!held.admitted && !held.denied);
+		if (action == "interrupt")
+			f.runner.interruptTask(1);
+		else if (action == "end" || action == "end now")
+		{
+			f.runner.requestTaskEnd(1);
+			if (action == "end now")
+				f.runner.requestTaskEnd(1);
+		}
+		else if (action == "kill")
+			assert(f.runner.killTaskTree(1, (int) => true).length == 0);
+		drainNextTicks();
+		const allowed = action == "none" || action == "end";
+		assert(held.denied == !allowed && !held.admitted, action);
+		auto late = action == "end" ? f.request(1, "late-tool") : null;
+
+		f.base.tasks[1].closeTurnForTest();
+		f.endHolderTurn();
+		assert(held.admitted == allowed, action);
+		assert(f.base.tasks[1].turns.admittedTool == allowed, action);
+		if (late !is null)
+			assert(late.admitted);
+	}
+}
+
+@("Interrupt denies a permission its turn emitted earlier, and the next turn's requests work")
+unittest
+{
+	foreach (holding; [true, false])
+	{
+		auto scratch = TestDir("interrupt-late-tool");
+		auto f = new AdmissionGateFixture(scratch.path);
+		auto task = &f.base.tasks[2];
+		auto session = f.agent.sessions[2];
+		f.runner.host_.hasLiveBatchOwner = (int tid) => false;
+		f.runner.host_.onTaskTurnCompletedAlive = (int tid) { task.status = TaskStatus.alive; };
+		if (!holding)
+		{
+			// Task 2 works in a turn of its own while task 1 has the worktree.
+			f.endHolderTurn();
+			f.base.tasks[1].observeTurn();
+			f.sweep();
+			task.observeTurn();
+			f.sweep();
+			assert(f.holder == 1);
+		}
+		auto sent = holding ? f.request(2, "allow-sent") : null;
+		auto unsent = new ToolAdmissionCancellation;
+		if (holding)
+		{
+			session.admitTool(ToolAdmissionRequest("allow-unsent", null, unsent)).ignoreResult();
+			assert(sent.admitted && unsent.maySend());
+		}
+
+		f.runner.interruptTask(2);
+		auto late = f.request(2, "late");
+		assert(late.denied && !late.admitted && !f.runner.worktreeLock.queued(2));
+		if (holding)
+		{
+			// The driver withdraws an allow it has yet to send. One that is out
+			// keeps its pin until the tool's result.
+			assert(!unsent.maySend());
+			unsent.cancel();
+			assert(task.turns.admittedTool);
+			f.toolResult(2, "allow-sent");
+		}
+		assert(!task.turns.admittedTool);
+
+		session.outputCallback(TranslatedEvent(
+			`{"type":"turn/result","subtype":"interrupted","end_reason":"interrupted","is_error":false,"result":""}`, null));
+		drainNextTicks();
+		assert(!task.turns.turnOpen && !task.turns.interrupting);
+		session.outputCallback(TranslatedEvent(
+			`{"type":"item/started","item_id":"next","item_type":"text"}`, null));
+		drainNextTicks();
+		assert(task.turns.turnOpen);
+		auto next = f.request(2, "next-turn");
+		assert(!next.denied && next.admitted == holding);
+	}
+}
+
+@("Copilot keeps a sent permission pinned until its tool result or its interrupted turn result")
+unittest
+{
+	import cydo.agent.drivers.copilot : CopilotAgent, TestCopilotEchoOrder;
+
+	foreach (reportsToolResult; [true, false])
+	{
+		auto scratch = TestDir("copilot-interrupt-pin");
+		auto f = new AdmissionGateFixture(scratch.path);
+		auto test = new TestCopilotEchoOrder(false);
+		scope (exit) test.confirmedExit(0);
+		auto task = &f.base.tasks[2];
+		f.runner.mapTestSession(2, test.session, new CopilotAgent);
+		test.session.onToolAdmission = request => f.runner.admitNativeTool(2, 2, test.session, request);
+		int results;
+		test.session.onOutput = (TranslatedEvent event) {
+			f.runner.observeTestOutput(2, event);
+			if (translatedEventHead(event.translated).type == "turn/result")
+			{
+				task.recordTurnResult(TurnResult.init, true);
+				++results;
+			}
+		};
+		test.connection.respond(test.request, test.success());
+		test.echo();
+		test.event("assistant.turn_start", "start", `{"turnId":"0"}`);
+		test.event("tool.execution_start", "tool-start",
+			`{"toolCallId":"native-id","toolName":"create","arguments":{"path":"/work/file","file_text":"created"}}`);
+		assert(f.runner.canWrite(2, test.session));
+		test.event("permission.requested", "permission",
+			`{"requestId":"permission-id","permissionRequest":{"kind":"write","toolCallId":"native-id"}}`);
+		f.sweep();
+		auto allow = test.connection.takeRequest("session.permissions.handlePendingPermissionRequest");
+		assert(toJson(allow.params).canFind("approve-once"), toJson(allow.params));
+		auto accepted = test.success();
+		accepted.result = jsonParse!(typeof(accepted.result))(`{"success":true}`);
+		test.connection.respond(allow, accepted);
+		auto peer = f.request(3, "peer");
+		assert(task.turns.admittedTool && f.holder == 2 && !peer.admitted);
+
+		f.runner.interruptTask(2);
+		auto abort = test.connection.takeRequest("session.abort");
+		test.connection.respond(abort, test.success());
+		f.sweep();
+		assert(test.connection.sentMessages.length == 0);
+		assert(task.turns.admittedTool && f.holder == 2 && !peer.admitted && results == 0);
+
+		if (reportsToolResult)
+		{
+			test.event("tool.execution_complete", "tool-end",
+				`{"toolCallId":"native-id","success":true,"result":"created"}`);
+			f.sweep();
+			assert(!task.turns.admittedTool && !peer.admitted);
+		}
+		// Copilot history fixtures contain abort/turn_end/idle with no tool
+		// completion for an interrupted tool.
+		test.event("abort", "abort");
+		test.event("assistant.turn_end", "end", `{"turnId":"0"}`);
+		test.idle("end");
+		f.sweep();
+		assert(results == 1 && !task.turns.admittedTool);
+		assert(test.connection.sentMessages.length == 0);
+		assert(peer.admitted && f.holder == 3);
+	}
+}
+
+@("Interrupt fencing clears at process exit and never marks an idle session")
+unittest
+{
+	foreach (open; [true, false])
+	{
+		auto scratch = TestDir("interrupt-reset");
+		auto f = new AdmissionGateFixture(scratch.path);
+		auto task = &f.base.tasks[2];
+		auto session = f.agent.sessions[2];
+		f.runner.host_.hasLiveBatchOwner = (int) => false;
+		if (!open)
+			f.endHolderTurn();
+		f.runner.interruptTask(2);
+		assert(task.turns.interrupting == open);
+
+		if (open)
+		{
+			// A steer accepted into the open turn has the same generation.
+			const generation = task.turns.generation;
+			task.acceptTurn(f.runner.claimTurn(2, TurnPurpose.userWork));
+			assert(task.turns.generation == generation);
+			assert(f.request(2, "steer-in-interrupted-turn").denied);
+			session.exit(0);
+			f.sweep();
+			assert(!task.turns.interrupting && f.runner.sessionForTask(2) is null);
+			auto claim = f.runner.claimTurn(2, TurnPurpose.userWork);
+			f.runner.wakeSession(2, (AgentSession) {
+				task.acceptTurn(claim);
+				return resolve();
+			}, userReopen: true).ignoreResult();
+			f.sweep();
+		}
+		else
+		{
+			task.acceptTurn(f.runner.claimTurn(2, TurnPurpose.userWork));
+			f.sweep();
+		}
+		assert(task.turns.turnOpen && !task.turns.interrupting);
+		assert(f.request(2, "next-open-turn").admitted);
+	}
+}
+
+@("Plain End keeps a working holder and leaves its peer queued")
+unittest
+{
+	auto scratch = TestDir("end-lock");
+	auto f = new AdmissionGateFixture(scratch.path);
+	auto waiting = f.request(1, "peer-tool");
+	f.runner.requestTaskEnd(2);
+	f.sweep();
+	assert(f.base.tasks[2].turns.turnOpen && f.base.tasks[2].turns.endRequested);
+	assert(f.holder == 2 && !waiting.admitted && !waiting.denied);
+}
+
+@("End now and Kill keep a working holder until its open-turn process exits")
+unittest
+{
+	foreach (kill; [false, true])
+	{
+		auto scratch = TestDir("end-exit-lock");
+		auto f = new AdmissionGateFixture(scratch.path);
+		auto waiting = f.request(1, "peer-tool");
+		if (kill)
+			assert(f.runner.killTaskTree(2, (int) => true).length == 0);
+		else
+		{
+			f.runner.requestTaskEnd(2);
+			f.runner.requestTaskEnd(2);
+		}
+		f.sweep();
+		assert(f.base.tasks[2].turns.turnOpen);
+		assert(f.holder == 2 && !waiting.admitted);
+		assert(f.request(2, "late-tool").denied);
+		f.agent.sessions[2].exit(kill ? -9 : 0);
+		f.sweep();
+		assert(waiting.admitted && f.holder == 1);
+	}
+}
+
+@("An End fix-up reenters its grant or waits behind another writer")
+unittest
+{
+	foreach (tid; [2, 1])
+	{
+		auto scratch = TestDir("end-fixup-lock");
+		auto f = new AdmissionGateFixture(scratch.path);
+		auto task = &f.base.tasks[tid];
+		task.requestTurnEnd();
+		// The scan finished before sending a remediation turn.
+		task.closeTurnForTest();
+		int started;
+		f.runner.host_.markYieldGateNagged = (int, string) {};
+		f.runner.host_.requestYieldGateRetry = (int retryTid, GateFinding) {
+			assert(retryTid == tid && f.holder == tid);
+			++started;
+			task.observeTurn();
+		};
+		f.runner.refuseYield(tid, GateFinding.init);
+		if (tid == 1)
+		{
+			assert(started == 0 && f.runner.worktreeLock.queued(tid));
+			f.endHolderTurn();
+		}
+		else
+		{
+			auto peer = f.request(1, "peer");
+			assert(!peer.admitted && f.holder == tid);
+		}
+		assert(started == 1 && f.holder == tid);
+	}
+}
+
+@("Restart grants a sleeping writer first and resumes in-flight writers one at a time")
+unittest
+{
+	auto scratch = TestDir("restart-lock");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "session-1", false);
+	fixture.addTask(2, TaskStatus.sleeping, "session-2", false);
+	fixture.addTask(3, TaskStatus.active, "session-3", false);
+	foreach (tid; [1, 2, 3])
+		fixture.tasks[tid].worktreeTid = 99;
+	// Startup refuses a sleeping task without its recorded wait.
+	fixture.tasks[2].conditionWait = Nullable!ConditionWaitState(ConditionWaitState(startedAt: 1));
+	// The condition wait itself stays unarmed, so it does not wake during the test.
+	auto waits = new ConditionWaits(ConditionWaitsHost(
+		getTask: (int tid) => tid in fixture.tasks,
+		shuttingDown: () => true,
+	));
+	auto runner = fixture.runner;
+	runner.host_.snapshotTaskIds = () => [1, 2, 3];
+	runner.host_.conditionWaits = () => waits;
+	int[] nudged;
+	runner.host_.sendSystemRestartNudge = (int tid, AgentSession target, TurnClaim claim, bool retry) {
+		nudged ~= tid;
+		fixture.tasks[tid].acceptTurn(claim);
+		return resolve(SubmissionOutcome());
+	};
+	runner.installTestWorktreeLock(fixture.tasks);
+
+	runner.resumeInFlightTasks();
+	drainNextTicks();
+	assert(runner.worktreeLock.holder(99) == 2 && nudged.length == 0);
+	assert(runner.worktreeLock.queued(1) && runner.worktreeLock.queued(3));
+	assert(fixture.agent.sessions.length == 0);
+
+	fixture.tasks[2].status = TaskStatus.completed;
+	drainNextTicks();
+	assert(nudged == [1] && runner.worktreeLock.holder(99) == 1);
+	assert(runner.worktreeLock.queued(3) && fixture.agent.sessions.length == 1);
+
+	fixture.tasks[1].closeTurnForTest();
+	drainNextTicks();
+	assert(nudged == [1, 3] && runner.worktreeLock.holder(99) == 3);
+}
+
+@("A memory-killed writer resumes only once the worktree is free")
+unittest
+{
+	auto scratch = TestDir("oom-lock");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	fixture.addTask(2, TaskStatus.active, "session-2");
+	foreach (tid; [1, 2])
+		fixture.tasks[tid].worktreeTid = 99;
+	auto waits = new ConditionWaits(ConditionWaitsHost.init);
+	auto runner = fixture.runner;
+	runner.host_.snapshotTaskIds = () => [1, 2];
+	runner.host_.conditionWaits = () => waits;
+	runner.installTestWorktreeLock(fixture.tasks);
+	fixture.tasks[2].observeTurn();
+	drainNextTicks();
+	assert(runner.worktreeLock.holder(99) == 2);
+
+	fixture.exit();
+	assert(runner.worktreeLock.queued(1) && runner.sessionForTask(1) is null);
+	assert(fixture.agent.sessions.length == 2 && fixture.nudges.length == 0);
+
+	fixture.tasks[2].closeTurnForTest();
+	drainNextTicks();
+	assert(runner.worktreeLock.holder(99) == 1);
+	assert(fixture.agent.sessions.length == 3 && fixture.nudges.length == 1);
+}
+
+@("Pause keeps an open-turn holder's worktree until it is unpaused and the turn ends")
+unittest
+{
+	auto scratch = TestDir("pause-lock");
+	auto f = new AdmissionGateFixture(scratch.path);
+	f.runner.host_.persistTaskPaused = (int tid, bool paused) {};
+	f.runner.host_.pauseUnavailableReason = () => cast(string) null;
+	f.runner.host_.pump = (int tid) => false;
+	auto session = new YieldGateTestAgent.FreezerSession;
+	f.runner.mapTestSession(2, session, f.agent);
+	auto next = f.request(1, "next-tool");
+	assert(!next.admitted && f.holder == 2);
+
+	assert(f.runner.pauseTask(2) is null && f.base.tasks[2].paused && session.frozen);
+	f.sweep();
+	assert(f.holder == 2 && !next.admitted);
+
+	assert(f.runner.unpauseTask(2) is null && !f.base.tasks[2].paused);
+	drainNextTicks();
+	f.sweep();
+	assert(f.holder == 2 && !next.admitted);
+
+	f.endHolderTurn();
+	assert(f.holder == 1 && next.admitted);
+}
+
+@("A paused unmapped task passes its grant on, and Unpause admits it again")
+unittest
+{
+	auto scratch = TestDir("paused-lock");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "session-1", false);
+	fixture.addTask(2, TaskStatus.active, "session-2", false);
+	fixture.addTask(3, TaskStatus.active, "session-3", false);
+	foreach (tid; [1, 2, 3])
+		fixture.tasks[tid].worktreeTid = 99;
+	auto waits = new ConditionWaits(ConditionWaitsHost.init);
+	auto runner = fixture.runner;
+	runner.host_.snapshotTaskIds = () => [1, 2, 3];
+	runner.host_.conditionWaits = () => waits;
+	runner.host_.persistTaskPaused = (int tid, bool paused) {};
+	runner.host_.pauseUnavailableReason = () => cast(string) null;
+	runner.host_.pump = (int tid) => false;
+	int[] nudged;
+	runner.host_.sendSystemRestartNudge = (int tid, AgentSession target, TurnClaim claim, bool retry) {
+		nudged ~= tid;
+		fixture.tasks[tid].acceptTurn(claim);
+		return resolve(SubmissionOutcome());
+	};
+	runner.installTestWorktreeLock(fixture.tasks);
+	runner.resumeInFlightTasks();
+	drainNextTicks();
+	// Task 1 holds the worktree; tasks 2 and 3 wait to be resumed.
+	assert(nudged == [1] && runner.worktreeLock.holder(99) == 1);
+	assert(runner.worktreeLock.queued(2) && runner.worktreeLock.queued(3));
+
+	assert(runner.pauseTask(2) is null && fixture.tasks[2].paused);
+	fixture.tasks[1].closeTurnForTest();
+	drainNextTicks();
+	assert(nudged == [1, 3] && runner.worktreeLock.holder(99) == 3);
+	assert(runner.worktreeLock.queued(2) && runner.sessionForTask(2) is null);
+
+	assert(runner.unpauseTask(2) is null && !fixture.tasks[2].paused);
+	drainNextTicks();
+	assert(runner.worktreeLock.queued(2) && nudged == [1, 3]);
+	fixture.tasks[3].closeTurnForTest();
+	drainNextTicks();
+	assert(nudged == [1, 3, 2] && runner.worktreeLock.holder(99) == 2);
+}
+
+version (unittest) private enum LockEvent { end, endNow, kill, cleanExit, crash, lost, interrupt, archive }
+
+version (unittest) private void wireLockHost(TaskSessionRunner runner)
+{
+	runner.host_.closeToolCalls = (int tid) {};
+	runner.host_.openToolCalls = (int tid) {};
+	runner.host_.abandonTreeWork = (int tid) {};
+	runner.host_.persistFailureText = (int tid, string text) {};
+	runner.host_.persistTaskPaused = (int tid, bool paused) {};
+}
+
+/// Task 1 is the subject of each row. All sessions are mapped and idle, and
+/// every yield probe stays pending, so an End scan can be observed.
+version (unittest) private final class LockRowFixture
+{
+	AdmissionGateFixture f;
+	AdmissionTestSession subject;
+	Promise!YieldGitProbes probe;
+	int spawned;
+
+	this(string root)
+	{
+		f = new AdmissionGateFixture(root);
+		subject = f.agent.sessions[1];
+		wireLockHost(f.runner);
+		probe = new Promise!YieldGitProbes;
+		f.runner.host_.runYieldProbe = (YieldProbeInput, YieldGitProbes delegate() job) => probe;
+		f.runner.host_.spawnContinuation = (int tid) {
+			++spawned;
+			assert(f.holder == tid);
+			task(tid).pendingContinuation = null;
+			auto claim = f.runner.claimTurn(tid, TurnPurpose.mainWork);
+			f.runner.wakeSession(tid, (AgentSession) {
+				task(tid).acceptTurn(claim);
+				return resolve();
+			}).ignoreResult();
+		};
+		foreach (tid; [1, 2, 3])
+			f.base.tasks[tid].firstSubmissionAccepted = true;
+		f.endHolderTurn();
+		assert(f.holder == 0);
+	}
+
+	TaskData* task(int tid) { return &f.base.tasks[tid]; }
+
+	void act(LockEvent event)
+	{
+		final switch (event)
+		{
+		case LockEvent.end:
+			f.runner.requestTaskEnd(1);
+			break;
+		case LockEvent.endNow:
+			f.runner.requestTaskEnd(1);
+			f.runner.requestTaskEnd(1);
+			break;
+		case LockEvent.kill:
+			assert(f.runner.killTask(1, true) is null);
+			break;
+		case LockEvent.cleanExit:
+			f.agent.sessions[1].exit(0);
+			break;
+		case LockEvent.crash:
+			f.agent.sessions[1].exit(1);
+			break;
+		case LockEvent.lost:
+			f.agent.sessions[1].beginEnding(EndingCause.lost);
+			f.agent.sessions[1].exit(-9);
+			break;
+		case LockEvent.interrupt:
+			f.runner.interruptTask(1);
+			break;
+		case LockEvent.archive:
+			f.runner.updateArchiveState(task(1), true, true);
+			f.runner.updateArchiveState(task(1), true, false);
+			break;
+		}
+		drainNextTicks();
+	}
+
+	/// Let a process that was asked to stop actually exit.
+	void reap()
+	{
+		if (f.runner.sessionForTask(1) is subject)
+			subject.exit(-9);
+		drainNextTicks();
+		f.sweep();
+	}
+}
+
+/// Three mapped, idle writers of one worktree whose sessions can be paused.
+version (unittest) private MemoryExitFixture pausableLockFixture(string root)
+{
+	auto fixture = new MemoryExitFixture(root, TaskStatus.active, "session-1");
+	fixture.addTask(2, TaskStatus.active, "session-2");
+	fixture.addTask(3, TaskStatus.active, "session-3");
+	foreach (tid; [1, 2, 3])
+		fixture.tasks[tid].worktreeTid = 99;
+	auto waits = new ConditionWaits(ConditionWaitsHost.init);
+	auto runner = fixture.runner;
+	wireLockHost(runner);
+	runner.host_.snapshotTaskIds = () => [1, 2, 3];
+	runner.host_.conditionWaits = () => waits;
+	runner.installTestWorktreeLock(fixture.tasks);
+	return fixture;
+}
+
+@("Worktree admission survives or settles across task lifecycle events")
+unittest
+{
+	void queuedOrigins()
+	{
+		import std.traits : EnumMembers;
+
+		string[] failures;
+		foreach (origin; EnumMembers!AdmissionOrigin)
+			foreach (event; [LockEvent.endNow, LockEvent.crash,
+				LockEvent.lost, LockEvent.interrupt, LockEvent.archive])
+			{
+				auto scratch = TestDir("lock-queued");
+				auto r = new LockRowFixture(scratch.path);
+				auto f = r.f;
+				int[int] started, cancelled;
+				void queue(int tid, AdmissionOrigin with_)
+				{
+					f.runner.admitWorktree(tid, with_, { ++started[tid]; }, { ++cancelled[tid]; });
+				}
+				r.task(2).observeTurn();
+				f.sweep();
+				assert(f.holder == 2);
+				queue(1, origin);
+				queue(3, AdmissionOrigin.child);
+				const row = format!"queued %s / %s"(origin, event);
+				void check(bool ok, string what)
+				{
+					if (!ok)
+						failures ~= row ~ ": " ~ what;
+				}
+
+				r.act(event);
+				if (event == LockEvent.crash || event == LockEvent.lost || event == LockEvent.endNow)
+					r.reap();
+				check(f.holder == 2, "the holder lost its grant");
+
+				f.endHolderTurn();
+				const interrupted = event == LockEvent.interrupt && origin == AdmissionOrigin.toolGate;
+				const dropped = interrupted || event == LockEvent.endNow || event == LockEvent.archive
+					|| (origin == AdmissionOrigin.toolGate
+						&& (event == LockEvent.crash || event == LockEvent.lost));
+				const starts = started.get(1, 0), cancels = cancelled.get(1, 0);
+				if (dropped)
+					check(starts == 0 && cancels == 1,
+						format!"expected a cancellation, started %s cancelled %s"(starts, cancels));
+				else
+					check(starts == 1 && cancels == 0,
+						format!"expected a grant, started %s cancelled %s"(starts, cancels));
+				// Task 1's action, if it still runs, passes the grant on within the sweep.
+				check(started.get(3, 0) == 1 && !f.runner.worktreeLock.queued(1)
+					&& !f.runner.worktreeLock.queued(3) && f.holder != 1,
+					format!"stale queue or grant, holder %s"(f.holder));
+			}
+		assert(!failures.length, failures.join("\n"));
+	}
+
+	void workingAndIdle()
+	{
+		enum State { starting, open, blocked, admitted, continuation, sleeping, endScan }
+		struct Row { State state; LockEvent event; bool keeps; int spawns; }
+		// `keeps`: the grant stays with task 1 until its process has exited or its
+		// turn has settled.
+		const rows = [
+			Row(State.starting, LockEvent.kill), Row(State.starting, LockEvent.crash),
+			Row(State.starting, LockEvent.lost),
+			Row(State.open, LockEvent.end, true), Row(State.open, LockEvent.endNow, true),
+			Row(State.open, LockEvent.kill, true), Row(State.open, LockEvent.crash),
+			Row(State.open, LockEvent.lost), Row(State.open, LockEvent.interrupt, true),
+			Row(State.blocked, LockEvent.endNow), Row(State.blocked, LockEvent.kill),
+			Row(State.blocked, LockEvent.crash), Row(State.blocked, LockEvent.lost),
+			Row(State.blocked, LockEvent.interrupt),
+			Row(State.admitted, LockEvent.endNow, true), Row(State.admitted, LockEvent.kill, true),
+			Row(State.admitted, LockEvent.crash), Row(State.admitted, LockEvent.lost),
+			Row(State.admitted, LockEvent.interrupt, true),
+			// CyDo is closing the session for an accepted SwitchMode: the successor
+			// keeps the grant, even if the old process fails on its way out.
+			Row(State.continuation, LockEvent.cleanExit, true, 1),
+			Row(State.continuation, LockEvent.crash, true, 1),
+			Row(State.sleeping, LockEvent.end), Row(State.sleeping, LockEvent.kill),
+			Row(State.sleeping, LockEvent.interrupt, true),
+			Row(State.endScan, LockEvent.endNow), Row(State.endScan, LockEvent.kill),
+			Row(State.endScan, LockEvent.crash), Row(State.endScan, LockEvent.lost),
+		];
+		string[] failures;
+		foreach (row; rows)
+		{
+			auto scratch = TestDir("lock-holder");
+			auto r = new LockRowFixture(scratch.path);
+			auto f = r.f;
+			auto task = r.task(1);
+			TurnClaim starting;
+			const name = format!"%s / %s"(row.state, row.event);
+			void check(bool ok, string what)
+			{
+				if (!ok)
+					failures ~= name ~ ": " ~ what;
+			}
+
+			final switch (row.state)
+			{
+			case State.starting:
+				f.runner.admitWorktree(1, AdmissionOrigin.diskCleanup,
+					() { starting = f.runner.claimTurn(1, TurnPurpose.aside); }, () {});
+				break;
+			case State.open:
+				task.observeTurn();
+				break;
+			case State.blocked:
+				task.observeTurn();
+				task.addLockCarrier("call", "Task");
+				f.runner.observeTestOutput(1, TranslatedEvent(`{"type":"item/started","item_id":"call",`
+					~ `"item_type":"tool_use","tool_server":"cydo","name":"Task"}`, null));
+				break;
+			case State.admitted:
+				assert(f.request(1, "tool").admitted);
+				break;
+			case State.continuation:
+				task.observeTurn();
+				f.sweep();
+				task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.switchMode, "next");
+				f.runner.requestDead(1).ignoreResult();
+				drainNextTicks();
+				break;
+			case State.sleeping:
+				task.status = TaskStatus.sleeping;
+				break;
+			case State.endScan:
+				f.runner.host_.hasLiveBatchOwner = (int tid) => false;
+				f.runner.requestTaskEnd(1);
+				assert(1 in f.runner.endScans_);
+				break;
+			}
+			f.sweep();
+			const free = row.state == State.blocked;
+			assert(f.holder == (free ? 0 : 1), name);
+			auto peer = f.request(3, "peer");
+			assert(peer.admitted == free, name);
+
+			r.act(row.event);
+			if (row.keeps && !row.spawns)
+				check(f.holder == 1 && !peer.admitted, "released before exit or settlement");
+
+			if (row.event == LockEvent.interrupt)
+			{
+				// Only settlement of the interrupted work releases the grant.
+				if (row.state == State.admitted)
+					f.toolResult(1, "tool");
+				if (row.state == State.sleeping)
+					task.status = TaskStatus.alive;
+				task.closeTurnForTest();
+				f.sweep();
+			}
+			else if (row.event == LockEvent.end && row.state == State.open)
+			{
+				check(f.holder == 1, "plain End released a working holder");
+				r.reap();
+			}
+			else
+				r.reap();
+			if (starting !is null)
+			{
+				// The driver rejects a submission its session did not accept.
+				f.runner.settleClaim(1, starting, SubmissionOutcome(new Exception("Session ended")));
+				f.sweep();
+			}
+
+			check(r.spawned == row.spawns, format!"spawned %s continuations"(r.spawned));
+			if (row.spawns)
+				check(f.holder == 1 && !peer.admitted, "the successor lost the grant");
+			else
+				check(peer.admitted && f.holder == 3,
+					format!"stale grant or queue, holder %s"(f.holder));
+			check(!f.runner.worktreeLock.queued(1) && !task.turns.admittedTool,
+				"task 1 kept a queue entry or a tool pin");
+		}
+		assert(!failures.length, failures.join("\n"));
+	}
+
+	void heldPermission()
+	{
+		foreach (event; [LockEvent.crash, LockEvent.lost, LockEvent.archive])
+		{
+			auto scratch = TestDir("lock-held");
+			auto r = new LockRowFixture(scratch.path);
+			auto f = r.f;
+			r.task(2).observeTurn();
+			f.sweep();
+			auto held = f.request(1, "held");
+			assert(!held.admitted && !held.denied);
+			r.act(event);
+			f.endHolderTurn();
+			assert(held.denied && !held.admitted && !r.task(1).turns.admittedTool, event.to!string);
+			assert(!f.runner.worktreeLock.queued(1) && f.holder == 0, event.to!string);
+		}
+	}
+
+	void pausedHolder()
+	{
+		foreach (action; ["unpause", "kill", "end now"])
+		{
+			auto scratch = TestDir("lock-paused-mapped");
+			auto fixture = pausableLockFixture(scratch.path);
+			auto runner = fixture.runner;
+			auto session = fixture.agent.sessions[0];
+			session.killable = true;
+			fixture.tasks[1].observeTurn();
+			drainNextTicks();
+			int started;
+			runner.admitWorktree(2, AdmissionOrigin.child, { ++started; }, { assert(false); });
+			assert(runner.pauseTask(1) is null && session.frozen);
+			drainNextTicks();
+			assert(runner.worktreeLock.holder(99) == 1 && started == 0, action);
+
+			if (action == "unpause")
+				assert(runner.unpauseTask(1) is null);
+			else
+			{
+				if (action == "kill")
+					assert(runner.killTask(1, true) is null);
+				else
+				{
+					runner.requestTaskEnd(1);
+					runner.requestTaskEnd(1);
+				}
+				drainNextTicks();
+				assert(runner.worktreeLock.holder(99) == 1 && started == 0, action);
+				if (session.frozen)
+					session.setFrozen(false);
+				session.exit(-9);
+			}
+			drainNextTicks();
+			if (action == "unpause")
+			{
+				assert(runner.worktreeLock.holder(99) == 1 && started == 0);
+				fixture.tasks[1].closeTurnForTest();
+				drainNextTicks();
+			}
+			assert(started == 1 && runner.worktreeLock.holder(99) != 1, action);
+		}
+	}
+
+	void actionRefusals()
+	{
+		auto scratch = TestDir("lock-refusals");
+		auto fixture = pausableLockFixture(scratch.path);
+		auto runner = fixture.runner;
+		auto task = &fixture.tasks[1];
+
+		auto claim = runner.claimTurn(1, TurnPurpose.aside);
+		assert(runner.pauseTask(1) == "Task is starting");
+		runner.settleClaim(1, claim, SubmissionOutcome(new Exception("refused")));
+
+		task.observeTurn();
+		runner.requestTaskEnd(1);
+		assert(runner.pauseTask(1) == "Task is ending");
+
+		fixture.tasks[2].status = TaskStatus.completed;
+		assert(runner.pauseTask(2) == "Task is not in flight");
+
+		fixture.tasks[3].status = TaskStatus.sleeping;
+		assert(collectException(runner.resumeTask(3)).msg == "Use Wake to end the wait");
+		assert(!task.paused && !fixture.tasks[2].paused);
+	}
+
+	void pausedQueue()
+	{
+		foreach (action; ["unpause", "end", "kill", "delete", "archive", "shutdown"])
+		{
+			auto scratch = TestDir("lock-skipped");
+			auto fixture = pausableLockFixture(scratch.path);
+			auto runner = fixture.runner;
+			// Only an unmapped task is skipped while paused.
+			fixture.agent.sessions[1].exit(0);
+			drainNextTicks();
+			fixture.tasks[2].status = TaskStatus.active;
+			fixture.tasks[1].observeTurn();
+			drainNextTicks();
+			int[] started, cancelled;
+			foreach (tid; [2, 3])
+			{
+				const id = tid;
+				runner.admitWorktree(id, AdmissionOrigin.delivery,
+					((int t) => () { started ~= t; fixture.tasks[t].observeTurn(); })(id),
+					((int t) => () { cancelled ~= t; })(id));
+			}
+			assert(runner.pauseTask(2) is null);
+			fixture.tasks[1].closeTurnForTest();
+			drainNextTicks();
+			assert(started == [3] && runner.worktreeLock.queued(2));
+			if (action != "unpause")
+			{
+				switch (action)
+				{
+				case "end": runner.requestTaskEnd(2); break;
+				case "kill": assert(runner.killTask(2, true) is null); break;
+				case "delete": runner.taskDeleted(fixture.tasks[2]); break;
+				case "archive": runner.updateArchiveState(&fixture.tasks[2], true, true); break;
+				case "shutdown": runner.shutdownSessions(); break;
+				default: assert(false);
+				}
+				drainNextTicks();
+				assert(cancelled == [2] && !runner.worktreeLock.queued(2), action);
+				assert(started == [3], action);
+				continue;
+			}
+
+			// Task 1 queues behind task 2's retained place.
+			runner.admitWorktree(1, AdmissionOrigin.delivery, { started ~= 1; }, { assert(false); });
+			assert(runner.unpauseTask(2) is null);
+			drainNextTicks();
+			assert(started == [3]);
+			fixture.tasks[3].closeTurnForTest();
+			drainNextTicks();
+			assert(started == [3, 2]);
+			fixture.tasks[2].closeTurnForTest();
+			drainNextTicks();
+			assert(started == [3, 2, 1]);
+		}
+	}
+
+	void pauseEligibility()
+	{
+		foreach (mapped; [true, false])
+		{
+			auto scratch = TestDir("lock-pause-eligibility");
+			auto fixture = pausableLockFixture(scratch.path);
+			auto runner = fixture.runner;
+			if (!mapped)
+			{
+				fixture.agent.sessions[1].exit(0);
+				drainNextTicks();
+				fixture.tasks[2].status = TaskStatus.active;
+			}
+			fixture.tasks[1].observeTurn();
+			drainNextTicks();
+			int started;
+			runner.admitWorktree(2, AdmissionOrigin.delivery, { ++started; }, { assert(false); });
+			assert(runner.pauseTask(2) is null);
+			fixture.tasks[1].closeTurnForTest();
+			drainNextTicks();
+			assert(started == (mapped ? 1 : 0));
+			if (!mapped)
+				assert(runner.unpauseTask(2) is null);
+			drainNextTicks();
+			assert(started == 1 && !runner.worktreeLock.queued(2));
+		}
+	}
+
+	void restart()
+	{
+		foreach (state; ["active", "killed", "completed", "paused"])
+		{
+			auto scratch = TestDir("lock-restart");
+			auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "session-1", false);
+			fixture.tasks[1].worktreeTid = 99;
+			fixture.tasks[1].status = state == "killed" ? TaskStatus.failed
+				: state == "completed" ? TaskStatus.completed : TaskStatus.active;
+			fixture.tasks[1].paused = state == "paused";
+			auto runner = fixture.runner;
+			runner.host_.snapshotTaskIds = () => [1];
+			runner.host_.conditionWaits = () => new ConditionWaits(ConditionWaitsHost.init);
+			int nudged;
+			runner.host_.sendSystemRestartNudge = (int tid, AgentSession target, TurnClaim claim, bool retry) {
+				++nudged;
+				fixture.tasks[tid].acceptTurn(claim);
+				return resolve(SubmissionOutcome());
+			};
+			runner.installTestWorktreeLock(fixture.tasks);
+			runner.resumeInFlightTasks();
+			drainNextTicks();
+			const resumed = state == "active";
+			assert(nudged == resumed && fixture.agent.sessions.length == resumed, state);
+			assert(runner.worktreeLock.holder(99) == (resumed ? 1 : 0), state);
+		}
+	}
+
+	void abortedContinuation()
+	{
+		import cydo.runtime.config.limits : MemorySize;
+		import cydo.runtime.launch.types : AgentScope;
+
+		void markMemoryKill(LockRowFixture row)
+		{
+			AgentScope scopeConfig;
+			scopeConfig.memory.max = MemorySize.fromString("1G");
+			auto task = row.task(1);
+			auto sandbox = task.launch.sandboxCopyForTest;
+			sandbox.agentScope = scopeConfig;
+			task.installLaunch(testLaunchVariant(task.launch, null, null, &sandbox));
+			row.subject.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
+		}
+
+		string[] failures;
+		foreach (action; ["kill", "end now, failing exit", "crash", "memory-resume limit"])
+		{
+			auto scratch = TestDir("lock-continuation");
+			auto r = new LockRowFixture(scratch.path);
+			auto f = r.f;
+			r.task(1).observeTurn();
+			f.sweep();
+			auto task = r.task(1);
+			task.pendingContinuation = new PendingContinuation(
+				action == "kill" ? PendingContinuation.Kind.handoff : PendingContinuation.Kind.switchMode, "next");
+			auto peer = f.request(3, "peer");
+			assert(f.holder == 1 && !peer.admitted);
+			// Kill and End now arrive while CyDo is closing the session for the
+			// successor. The crash happens before CyDo asked it to exit.
+			if (action == "memory-resume limit")
+			{
+				task.memoryKillResumes = maxMemoryKillResumes;
+				markMemoryKill(r);
+			}
+			else if (action != "crash")
+			{
+				f.runner.requestDead(1).ignoreResult();
+				drainNextTicks();
+				r.act(action == "kill" ? LockEvent.kill : LockEvent.endNow);
+			}
+			f.agent.sessions[1].exit(1);
+			drainNextTicks();
+			f.sweep();
+			assert(task.pendingContinuation is null, action ~ ": an abandoned continuation remains armed");
+			assert(r.spawned == 0 && f.runner.sessionForTask(1) is null, action);
+			assert(f.base.terminalResults.length == 1, action ~ ": the parent has no terminal slot");
+			if (!peer.admitted || f.holder != 3)
+				failures ~= format!"%s: task %s still holds the worktree"(action, f.holder);
+
+			f.toolResult(3, "peer");
+			f.runner.host_.hasLiveBatchOwner = (int) => false;
+			auto claim = f.runner.claimTurn(1, TurnPurpose.userWork);
+			f.runner.wakeSession(1, (AgentSession) {
+				task.acceptTurn(claim);
+				return resolve();
+			}, userReopen: true).ignoreResult();
+			drainNextTicks();
+			assert(f.runner.sessionForTask(1) !is null && task.turns.turnOpen, action);
+			f.agent.sessions[1].outputCallback(TranslatedEvent(
+				`{"type":"turn/result","is_error":false,"result":"reopened"}`, null));
+			f.sweep();
+			assert(r.spawned == 0 && f.holder == 0, action);
+		}
+		assert(!failures.length, failures.join("\n"));
+
+		foreach (cancelRecovery; [false, true])
+		{
+			auto scratch = TestDir("lock-continuation-memory-recovery");
+			auto r = new LockRowFixture(scratch.path);
+			auto f = r.f;
+			auto task = r.task(1);
+			if (cancelRecovery)
+			{
+				r.task(2).observeTurn();
+				f.sweep();
+				assert(f.holder == 2);
+			}
+			task.observeTurn();
+			task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.switchMode, "next");
+			f.sweep();
+			markMemoryKill(r);
+			r.subject.exit(-9);
+			drainNextTicks();
+			if (cancelRecovery)
+			{
+				assert(f.runner.worktreeLock.queued(1) && task.pendingContinuation is null);
+				assert(f.runner.killTask(1, true) is null);
+				f.endHolderTurn();
+				assert(r.spawned == 0 && !f.runner.worktreeLock.queued(1) && f.runner.sessionForTask(1) is null);
+			}
+			else
+			{
+				assert(f.runner.sessionForTask(1) !is r.subject && task.pendingContinuation !is null
+					&& task.pendingContinuation.key == "next");
+				f.agent.sessions[1].outputCallback(TranslatedEvent(
+					`{"type":"turn/result","is_error":false,"result":"recovered"}`, null));
+				drainNextTicks();
+				f.agent.sessions[1].exit(0);
+				drainNextTicks();
+				assert(r.spawned == 1 && task.pendingContinuation is null);
+			}
+		}
+	}
+
+	void killUnmapped()
+	{
+		string[] failures;
+		foreach (action; ["restart", "paused restart", "oom", "yield retry"])
+		{
+			auto scratch = TestDir("lock-unmapped-kill");
+			auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "session-1",
+				action == "oom");
+			// Task 2 has a process, so that its open turn holds the worktree.
+			fixture.addTask(2, TaskStatus.active, "session-2");
+			foreach (tid; [1, 2])
+				fixture.tasks[tid].worktreeTid = 99;
+			auto runner = fixture.runner;
+			wireLockHost(runner);
+			runner.host_.snapshotTaskIds = () => [1, 2];
+			runner.host_.conditionWaits = () => new ConditionWaits(ConditionWaitsHost.init);
+			int[] nudged, retried;
+			runner.host_.isSingletonTask = (const TaskData*) => false;
+			runner.host_.sendSystemRestartNudge = (int tid, AgentSession target, TurnClaim claim, bool retry) {
+				nudged ~= tid;
+				fixture.tasks[tid].acceptTurn(claim);
+				return resolve(SubmissionOutcome());
+			};
+			runner.host_.markYieldGateNagged = (int, string) {};
+			runner.host_.requestYieldGateRetry = (int tid, GateFinding) { retried ~= tid; };
+			runner.installTestWorktreeLock(fixture.tasks);
+
+			// Task 2 holds the worktree; task 1 queues without a process.
+			fixture.tasks[2].observeTurn();
+			drainNextTicks();
+			if (action == "oom")
+				fixture.exit();
+			else if (action == "yield retry")
+				runner.retryTestYieldGate(1);
+			else
+			{
+				// Only task 1 is in flight: task 2 runs a user-driven turn.
+				fixture.tasks[2].status = TaskStatus.completed;
+				runner.resumeInFlightTasks();
+				drainNextTicks();
+			}
+			assert(runner.worktreeLock.queued(1) && runner.sessionForTask(1) is null, action);
+			if (action == "paused restart")
+				assert(runner.pauseTask(1) is null);
+			const sessions = fixture.agent.sessions.length;
+			const nudges = fixture.nudges.length;
+
+			assert(runner.killTask(1, true) is null);
+			drainNextTicks();
+			assert(fixture.tasks[1].status == TaskStatus.failed && !fixture.tasks[1].paused, action);
+			const stillQueued = runner.worktreeLock.queued(1);
+
+			fixture.tasks[2].closeTurnForTest();
+			drainNextTicks();
+			const launched = fixture.agent.sessions.length - sessions;
+			const sent = nudged.length + retried.length + (fixture.nudges.length - nudges);
+			if (stillQueued || launched || sent)
+				failures ~= format!"%s: queued after Kill %s, processes launched %s, prompts sent %s"(
+					action, stillQueued, launched, sent);
+		}
+		assert(!failures.length, failures.join("\n"));
+	}
+
+	void killMapped()
+	{
+		import std.traits : EnumMembers;
+
+		string[] failures;
+		foreach (origin; EnumMembers!AdmissionOrigin)
+		{
+			auto scratch = TestDir("lock-mapped-kill");
+			auto r = new LockRowFixture(scratch.path);
+			auto f = r.f;
+			r.task(2).observeTurn();
+			f.sweep();
+			int started, cancelled;
+			f.runner.admitWorktree(1, origin, { ++started; }, { ++cancelled; });
+			assert(f.holder == 2 && f.runner.worktreeLock.queued(1));
+			r.act(LockEvent.kill);
+			r.reap();
+			f.endHolderTurn();
+			if (started != 0 || cancelled != 1 || f.runner.worktreeLock.queued(1) || f.holder != 0)
+				failures ~= format!"queued %s / kill: started %s, cancelled %s, holder %s"(
+					origin, started, cancelled, f.holder);
+		}
+		assert(!failures.length, failures.join("\n"));
+	}
+
+	void lostWake()
+	{
+		auto scratch = TestDir("lock-lost-wake");
+		auto r = new LockRowFixture(scratch.path);
+		auto f = r.f;
+		auto task = r.task(1);
+		task.status = TaskStatus.completed;
+		int[] holderAtWrite;
+		f.runner.admitWorktree(1, AdmissionOrigin.diskCleanup, {
+			auto claim = f.runner.claimTurn(1, TurnPurpose.aside);
+			f.runner.wakeSession(1, (AgentSession target) {
+				holderAtWrite ~= f.holder;
+				task.acceptTurn(claim);
+				return resolve();
+			}).ignoreResult();
+		}, { assert(false); });
+		bool peerStarted;
+		f.runner.admitWorktree(3, AdmissionOrigin.child, {
+			peerStarted = true;
+			r.task(3).observeTurn();
+		}, { assert(false); });
+		assert(f.holder == 1 && !peerStarted && !holderAtWrite.length);
+		auto lost = f.agent.sessions[1];
+
+		r.act(LockEvent.lost);
+		f.sweep();
+		assert(f.agent.sessions[1] !is lost, "the wake did not relaunch");
+		// Either the grant bridged the relaunch, or the write waits for a new one.
+		if (!holderAtWrite.length)
+		{
+			assert(f.runner.worktreeLock.queued(1));
+			r.task(3).closeTurnForTest();
+			f.sweep();
+		}
+		assert(holderAtWrite == [1], format!"wake wrote while task %s held the worktree"(holderAtWrite));
+		auto replacement = f.runner.sessionForTask(1);
+		lost.exit(0);
+		f.sweep();
+		assert(f.runner.sessionForTask(1) is replacement && f.holder == 1);
+		assert(holderAtWrite == [1]);
+	}
+
+	void finalAllow()
+	{
+		foreach (event; [LockEvent.end, LockEvent.endNow, LockEvent.kill])
+		{
+			auto scratch = TestDir("permission-send-fence");
+			auto f = new AdmissionGateFixture(scratch.path);
+			auto cancellation = new ToolAdmissionCancellation;
+			auto task = &f.base.tasks[2];
+			f.agent.sessions[2].admitTool(ToolAdmissionRequest("race", null, cancellation)).ignoreResult();
+			assert(task.turns.admittedTool && cancellation.maySend());
+			if (event == LockEvent.kill)
+				assert(f.runner.killTask(2, true) is null);
+			else
+			{
+				f.runner.requestTaskEnd(2);
+				if (event == LockEvent.endNow)
+					f.runner.requestTaskEnd(2);
+			}
+			assert(cancellation.maySend() == (event == LockEvent.end));
+			if (event != LockEvent.end)
+			{
+				cancellation.cancel();
+				assert(!task.turns.admittedTool);
+			}
+		}
+	}
+
+	foreach (row; [
+		&queuedOrigins, &workingAndIdle, &heldPermission, &pausedHolder,
+		&actionRefusals, &pausedQueue, &pauseEligibility, &restart, &abortedContinuation,
+		&killUnmapped, &killMapped, &lostWake, &finalAllow,
+	])
+		row();
+}
+
+/// Three writers of one worktree driven only through session callbacks. Task 2
+/// is a batch child. Its yield probe is under the test's control, and its
+/// fix-up claims and wakes the way the backend's does.
+version (unittest) private final class BatchChildLockFixture
+{
+	AdmissionGateFixture f;
+	Promise!YieldGitProbes[] probes;
+	bool batchLive = true;
+	int fixups, peerStarts;
+
+	this(string root)
+	{
+		f = new AdmissionGateFixture(root);
+		auto runner = f.runner;
+		wireLockHost(runner);
+		with (runner.host_)
+		{
+			hasLiveBatchOwner = (int tid) => tid == 2 && batchLive;
+			runYieldProbe = (YieldProbeInput, YieldGitProbes delegate() job) {
+				probes ~= new Promise!YieldGitProbes;
+				return probes[$ - 1];
+			};
+			finalizeCompletedSubTask = (int tid) {
+				transitionTaskFrom(tid, [TaskStatus.active, TaskStatus.alive, TaskStatus.waiting],
+					TaskStatus.completed, TaskNotificationChange.preserve);
+				return recordChildTerminal(tid);
+			};
+			markYieldGateNagged = (int tid, string gate) { task(tid).naggedYieldGates.mark(gate); };
+			requestYieldGateRetry = (int tid, GateFinding finding) {
+				++fixups;
+				auto claim = f.runner.claimTurn(tid, TurnPurpose.gate);
+				submitThroughWake((int wakeTid, TaskWakeWrite write) => f.runner.wakeSession(wakeTid, write),
+					tid, (AgentSession target) {
+						task(tid).acceptTurn(claim);
+						return resolve(SubmissionOutcome());
+					}).then((SubmissionOutcome outcome) { f.runner.settleClaim(tid, claim, outcome); })
+					.ignoreResult();
+			};
+		}
+		task(2).firstSubmissionAccepted = true;
+		task(2).naggedYieldGates.mark(diskCleanupGate);
+		assert(f.holder == 2 && task(2).turns.turnOpen);
+	}
+
+	TaskData* task(int tid) { return &f.base.tasks[tid]; }
+	AdmissionTestSession session() { return f.agent.sessions[2]; }
+
+	void queuePeer()
+	{
+		f.runner.admitWorktree(3, AdmissionOrigin.delivery, {
+			++peerStarts;
+			task(3).observeTurn();
+		}, { assert(false); });
+		drainNextTicks();
+	}
+
+	/// Emit the turn's result, then let several loop iterations pass before the exit.
+	void endTurn(string text = "done")
+	{
+		session.result(false, text);
+		foreach (_; 0 .. 5)
+			drainNextTicks();
+	}
+
+	void exit()
+	{
+		session.exit(0);
+		drainNextTicks();
+	}
+}
+
+@("A peer queued during the exit scan starts once the scan settles")
+unittest
+{
+	string[] failures;
+	foreach (outcome; ["passes", "fails", "is discarded"])
+	{
+		auto scratch = TestDir("exit-scan-lock");
+		auto b = new BatchChildLockFixture(scratch.path);
+		b.endTurn();
+		b.exit();
+		assert(b.f.runner.hasPendingExit(2) && b.probes.length == 1);
+		b.queuePeer();
+		if (b.peerStarts != 0)
+			failures ~= outcome ~ ": the peer started during the scan";
+		if (outcome == "fails")
+			b.probes[0].reject(new Exception("probe failed"));
+		else
+		{
+			if (outcome == "is discarded")
+				b.batchLive = false;
+			b.probes[0].fulfill(YieldGitProbes());
+		}
+		drainNextTicks();
+		assert(!b.f.runner.hasPendingExit(2));
+		if (b.peerStarts != 1 || b.f.holder != 3)
+			failures ~= format!"%s: the peer never started, task %s holds the worktree"(outcome, b.f.holder);
+	}
+	assert(!failures.length, failures.join("\n"));
+}
+
+@("A batch child keeps its grant from its result through the exit scan into its fix-up")
+unittest
+{
+	string[] failures;
+	foreach (end; [false, true])
+	{
+		auto scratch = TestDir("exit-fixup-lock");
+		auto b = new BatchChildLockFixture(scratch.path);
+		b.queuePeer();
+		assert(b.peerStarts == 0);
+		void check(string when)
+		{
+			if (b.peerStarts != 0)
+				failures ~= format!"%s: the peer started %s"(end ? "End" : "no End", when);
+		}
+
+		if (end)
+			b.f.runner.requestTaskEnd(2);
+		b.endTurn();
+		check("before the exit");
+		b.exit();
+		b.probes[0].fulfill(YieldGitProbes(missingOutputs: "report"));
+		drainNextTicks();
+		check("before the fix-up");
+		if (b.fixups != 1 || !b.task(2).turns.turnOpen)
+		{
+			failures ~= format!"%s: the fix-up did not start"(end ? "End" : "no End");
+			continue;
+		}
+		b.endTurn();
+		b.exit();
+		check("before the fix-up's checks passed");
+		assert(b.probes.length == 2);
+		b.probes[1].fulfill(YieldGitProbes());
+		drainNextTicks();
+		assert(b.task(2).status == TaskStatus.completed);
+		if (b.peerStarts != 1 || b.f.holder != 3)
+			failures ~= format!"%s: the peer did not start after the fix-up"(end ? "End" : "no End");
+	}
+	assert(!failures.length, failures.join("\n"));
+}
+
+@("Final checks and idle reminders wait for admission")
+unittest
+{
+	foreach (action; ["end", "end now", "kill", "exit", "exit kill", "remind", "answered"])
+	{
+		auto scratch = TestDir("queued-final-work");
+		auto b = new BatchChildLockFixture(scratch.path);
+		auto runner = b.f.runner;
+		b.batchLive = action == "exit" || action == "exit kill";
+		b.task(2).closeTurnForTest();
+		b.f.sweep();
+		b.queuePeer();
+		assert(b.f.holder == 3, action);
+		bool reminderDue = action == "remind" || action == "answered";
+		int reminders;
+		runner.host_.hasLiveBatchOwner = (int) => b.batchLive;
+		runner.host_.hasOutstandingWork = (int) => reminderDue;
+		runner.host_.hasPendingChildQuestion = (int) => reminderDue;
+		runner.host_.breakWaitCycles = (int tid, AgentSession) {
+			++reminders;
+			b.task(tid).observeTurn();
+			return true;
+		};
+		if (b.batchLive)
+		{
+			b.task(2).observeTurn();
+			b.endTurn("batch child output");
+			b.exit();
+		}
+		else if (reminderDue)
+			runner.resettleIdle(2);
+		else
+			runner.requestTaskEnd(2);
+		drainNextTicks();
+		assert(b.probes.length == 0 && reminders == 0, action);
+		if (action == "end now")
+			runner.requestTaskEnd(2);
+		else if (action == "kill" || action == "exit kill")
+		{
+			assert(runner.killTask(2, true) is null);
+			assert(!runner.worktreeLock.queued(2), "Kill left the queued checks behind");
+			if (action == "exit kill")
+				assert(b.f.base.terminalResults == ["batch child output"]);
+		}
+		else if (action == "answered")
+			reminderDue = false;
+		b.task(3).closeTurnForTest();
+		b.f.sweep();
+		assert(b.probes.length == (action == "end" || action == "exit"), action);
+		assert(reminders == (action == "remind"), action);
+		if (action == "exit")
+		{
+			assert(b.f.base.terminalResults.length == 0);
+			b.probes[0].fulfill(YieldGitProbes());
+			drainNextTicks();
+			assert(b.f.base.terminalResults == ["batch child output"]);
+		}
+	}
+}
+
+@("An accepted continuation keeps the grant while a batch commits before the session closes")
+unittest
+{
+	auto scratch = TestDir("continuation-commit-lock");
+	auto b = new BatchChildLockFixture(scratch.path);
+	b.batchLive = false;
+	bool committing = true;
+	b.f.runner.host_.pump = (int tid) => tid == 2 && committing;
+	b.task(2).pendingContinuation = new PendingContinuation(PendingContinuation.Kind.switchMode, "next");
+	b.queuePeer();
+	b.endTurn();
+	assert(b.peerStarts == 0 && b.f.holder == 2);
+	committing = false;
+	b.f.runner.resettleIdle(2);
+	drainNextTicks();
+	assert(b.peerStarts == 0 && b.f.holder == 2);
+}
+
+@("Shutdown releases a worktree that only a background job kept")
+unittest
+{
+	auto scratch = TestDir("shutdown-job-lock");
+	auto b = new BatchChildLockFixture(scratch.path);
+	b.session.runningBackgroundWork = [BackgroundWork("job", "build")];
+	b.task(2).closeTurnForTest();
+	b.f.sweep();
+	assert(b.f.holder == 2);
+	b.f.runner.host_.shuttingDown = () => true;
+	b.f.runner.unmapTestSession(2);
+	b.f.sweep();
+	assert(b.f.holder == 0);
+}
+
 @("Requested exit stores the turn failure or stderr separately from output")
 unittest
 {
@@ -13977,6 +16034,38 @@ unittest
 			assert(refusal !is null && refusal.state == TaskAgentState.unallocatedPool
 				&& refusal.msg.canFind("Task 1 names pool reloadable"));
 			assert(task.agentName == "reloadable" && runner.sessionForTask(task.tid) is null);
+		});
+}
+
+@("Reserved workflow children and successors reach the session constructor")
+unittest
+{
+	import std.exception : collectException;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-reserved-workflow-start",
+		(GitMetadataLaunchFixture fixture) {
+			auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {}}\n");
+			foreach (relation; ["subtask", "continuation"])
+			{
+				TaskTable tasks;
+				tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+				auto task = &tasks[1];
+				task.taskType = "worker";
+				task.agentName = "claude";
+				task.status = TaskStatus.pending;
+				task.relationType = relation;
+				task.firstSubmissionAccepted = true;
+				const reserved = task.claimSessionStart(workflow: true);
+				assert(reserved);
+				auto agent = new DeferredExitTestAgent;
+				agent.createFailure = "Reached the session constructor";
+				auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+					unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout,
+					lookupAgent: (int) => agent);
+				auto failure = collectException(runner.spawnTaskSession(task.tid));
+				assert(failure !is null && failure.msg == agent.createFailure, relation);
+			}
 		});
 }
 
@@ -14731,6 +16820,41 @@ version (unittest) private final class LaunchProbeFixture
 		assert(lifecycle.diagnostics[0].canFind("Failed to resume session")
 			&& lifecycle.diagnostics[0].canFind(reason));
 	}
+}
+
+@("A writer reenters worktree admission if its launch mode changes during the Git probe")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "worktree-launch-read-only-reload",
+		(GitMetadataLaunchFixture git) {
+			auto f = new LaunchProbeFixture(git);
+			auto runner = f.runner;
+			auto waits = new ConditionWaits(ConditionWaitsHost.init);
+			f.lifecycle.addTask(2, TaskStatus.active, "holder", false);
+			auto peer = &f.lifecycle.tasks[2];
+			peer.worktreeTid = 99;
+			f.task.worktreeTid = 99;
+			f.task.overrides = TaskOverrides(read_only: nullable(true));
+			runner.host_.snapshotTaskIds = () => [1, 2];
+			runner.host_.conditionWaits = () => waits;
+			runner.installTestWorktreeLock(f.lifecycle.tasks);
+			peer.observeTurn();
+			drainNextTicks();
+			assert(runner.worktreeLock.holder(99) == 2);
+
+			f.holdWake();
+			f.task.overrides = TaskOverrides.init;
+			runner.scheduleWorktreeSweep(f.task.tid);
+			f.release();
+			assert(runner.worktreeLock.queued(1, AdmissionOrigin.launch));
+			assert(!f.resumed && f.lifecycle.agent.sessions.length == 0);
+
+			peer.closeTurnForTest();
+			drainNextTicks();
+			f.assertStarted();
+			assert(runner.taskWritesWorktree(f.task));
+		});
 }
 
 version (unittest) private class HistoryProbeCodexAgent : CodexAgent
@@ -15945,7 +18069,7 @@ version (unittest) package(cydo) final class SleepingExitFixture
 	alias session this;
 
 	this(string root, string command = "exit 1", long timeout = 120, long age = 1_000, bool onYield = false,
-		TaskTable* sharedTasks = null)
+		TaskTable* sharedTasks = null, bool blocking = false)
 	{
 		this.command = command;
 		this.timeout = timeout;
@@ -15955,14 +18079,14 @@ version (unittest) package(cydo) final class SleepingExitFixture
 		database = Persistence(":memory:", Durability.fast);
 		assert(database.createTask() == 1);
 		started = stdTimeToUnixMillis(Clock.currStdTime) - age;
-		database.insertConditionWait(1, "marker", command, 60, Nullable!long(timeout), started, false);
+		database.insertConditionWait(1, "marker", command, 60, Nullable!long(timeout), started, blocking);
 		database.setLifecycleStatus(1, TaskStatus.sleeping, null, null);
 		previousCheck = toJson(ConditionCheck(outcome: ConditionCheckOutcome.unmet,
 			finished_at: started, exit_code: 1, output: "previous output"));
 		database.recordConditionCheck(1, started, 2, 0, previousCheck);
 		lifecycle = TaskLifecycle(getTask: id => task, persistStatus: &database.setLifecycleStatus);
 		waits = new ConditionWaits(ConditionWaitsHost(
-			getTask: id => task, snapshotTaskIds: () => [1], currentConfig: () => &config,
+			getTask: id => id in tasks, snapshotTaskIds: () => [1], currentConfig: () => &config,
 			persistence: &database, applyTransition: &lifecycle.applyTransition,
 			catalogChanged: (int) {}, mcpSocketPath: () => "/test/mcp.sock",
 			acquireOperationLaunch: (int id) { return resolve(testLaunch()); },
@@ -16008,6 +18132,74 @@ version (unittest) package(cydo) final class SleepingExitFixture
 		submitThroughWake((id, write) => runner.wakeSession(id, write), 1, target => resolve(submit(target, claim)))
 			.then((SubmissionOutcome outcome) => runner.settleClaim(1, claim, outcome))
 			.except(&runner.failFast).ignoreResult();
+	}
+}
+
+@("Ending a sleeper holds the worktree until every cancelled command reports exit")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : HangGuard;
+
+	foreach (index, count; [1, 1, 2])
+	{
+		const cases = index == 0 ? [false, true] : [false];
+		foreach (kill; cases)
+		{
+			auto scratch = TestDir("waituntil-retiring-grant");
+			auto f = new SleepingExitFixture(scratch.path, "exec sleep 1000",
+				blocking: index == 0);
+			f.task.worktreeTid = 99;
+			f.addTask(2, TaskStatus.active, "peer", false);
+			f.tasks[2].worktreeTid = 99;
+			f.runner.host_.snapshotTaskIds = () => [1, 2];
+			f.runner.installTestWorktreeLock(f.tasks);
+			auto lock = f.runner.worktreeLock;
+			lock.acquire(1, AdmissionOrigin.child, () {}, { assert(false); });
+			size_t grants;
+			lock.acquire(2, AdmissionOrigin.child, {
+				++grants;
+				f.tasks[2].observeTurn();
+			}, { assert(false); });
+
+			void delegate()[] exits;
+			auto guard = HangGuard("waiting for cancelled condition commands", { assert(false); });
+			f.waits.reportCommandExitForTest = (void delegate() report) {
+				exits ~= report;
+				if (exits.length == count)
+					guard.cancel();
+			};
+			assert(f.waits.checkNow(1) is null);
+			drainNextTicks();
+			assert(f.runner.sessionForTask(1) is null && lock.holder(99) == 1);
+			if (count == 2)
+			{
+				f.waits.suspend(1);
+				assert(f.waits.checkNow(1) is null);
+				drainNextTicks();
+			}
+
+			if (kill)
+				assert(f.runner.killTask(1, false) is null);
+			else
+				f.runner.requestTaskEnd(1);
+			assert(f.task.status == (kill ? TaskStatus.failed : TaskStatus.completed));
+			drainNextTicks();
+			socketManager.loop();
+			assert(exits.length == count, "A retiring polled check delayed the replacement");
+			assert(lock.holder(99) == 1 && lock.queued(2) && grants == 0,
+				"The next writer was admitted before command exit");
+			foreach (report; exits[0 .. $ - 1])
+			{
+				report();
+				drainNextTicks();
+				assert(lock.holder(99) == 1 && grants == 0);
+			}
+			exits[$ - 1]();
+			drainNextTicks();
+			lock.checkQuiet();
+			assert(lock.holder(99) == 2 && !lock.queued(2) && grants == 1);
+		}
 	}
 }
 

@@ -14,7 +14,9 @@ blocking findings are resolved.
    description is the plan file path you received, plus any context your
    parent supplied alongside it.
 
-2. **Answer questions** — While implement is running, it may ask you
+2. **Answer questions** — Implement and its test sub-task take turns in one
+   worktree. A correction you send to implement while its test runs arrives
+   when the test waits or finishes. While implement is running, it may ask you
    questions via `mcp__cydo__Ask`. When a question arrives:
    - If you can answer from your own context (the plan, the triage
      discussion, general knowledge), answer directly.
@@ -30,7 +32,8 @@ blocking findings are resolved.
    needs no reviewer: the work is committed as the plan requires, and
    implement reports the test suite passing. Then use
    `mcp__cydo__Task` to spawn **review** and **verify** sub-tasks in
-   parallel. Give both the plan file path and a summary of what was
+   parallel. Use forked verify or spike sub-tasks for checks that should run
+   in parallel with implement. Give both the plan file path and a summary of what was
    implemented, including the unit's scope and exclusions. Use fresh sessions
    each round, without prior review reports or verdicts, so the reviewers
    independently assess the current work. This applies to reviewable and

@@ -395,6 +395,8 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 	BackgroundWork[] runningWork;
 	bool observesBackgroundWork = true;
 	@property bool backgroundWorkObservable() { return observesBackgroundWork; }
+	bool waitsForCydoCalls = true;
+	@property bool toolCallWaitUnbounded() { return waitsForCydoCalls; }
 	@property const(BackgroundWork)[] backgroundWork() { assert(backgroundWorkObservable); return runningWork; }
 	@property void onNativeSessionStarted(void delegate(string) dg)
 	{
@@ -1355,6 +1357,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	bool mailboxWithdrawal = scenario.startsWith("held End fixture only mailbox withdrawal");
 	bool parkedAskReminder = scenario == "held End disk scan with parked Ask and owed question";
 	bool heldEndGate = scenario.startsWith("held End gate");
+	const lockBoundary = scenario.startsWith("held End disk scan at lock grant");
 	bool endDiskProbe = scenario.startsWith("held End disk scan") || scenario.startsWith("held End MCP first");
 	auto firstDiskScan = new Promise!DiskEvaluation;
 	auto secondDiskScan = new Promise!DiskEvaluation;
@@ -1576,6 +1579,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	fixture.app.runtimeState.testConfig.agents[agentName] = fixture.app.runtimeState.testConfig.agents["test"];
 	string[] launchDiagnostics;
 	string launchDiagnosticBody;
+	import cydo.workflow.sessions.condition_waits : ConditionWaits, ConditionWaitsHost;
+	auto lockWaits = new ConditionWaits(ConditionWaitsHost.init);
 	auto runner = new PreparedSubmissionExitRunner(root, TaskSessionRunnerHost(
 		currentConfig: () => &fixture.app.runtimeState.testConfig(),
 		getTask: (int tid) {
@@ -1706,6 +1711,14 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		stopJsonlWatch: (int tid) {},
 		shuttingDown: () => shuttingDown,
 		taskTypeCatalog: fixture.app.taskTypeCatalog,
+		snapshotTaskIds: () {
+			int[] ids;
+			foreach (ref row; fixture.app.persistence.loadTasks())
+				ids ~= row.tid;
+			return ids;
+		},
+		conditionWaits: () => lockWaits,
+		pumpEndSubmission: &fixture.app.outbox.pumpEndSubmission,
 	), scenario == "manual resume loses workspace" ? (int tid) {
 		auto current = &fixture.app.tasks[tid];
 		fixture.app.taskPathResolver.workspaceForTask(tid, current.workspace, current.projectPath);
@@ -2185,6 +2198,161 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 
 			switch (scenario)
 			{
+			case "held End disk scan at lock grant, message before":
+			case "held End disk scan at lock grant, message after":
+			case "held End disk scan at lock grant, message after commit":
+			case "held End disk scan at lock grant, refused message":
+			case "held End disk scan at lock grant, two messages":
+			case "held End disk scan at lock grant, held head":
+				const refused = scenario.endsWith("refused message");
+				const twoMessages = scenario.endsWith("two messages");
+				const heldHead = scenario.endsWith("held head");
+				const beforeGrant = twoMessages || refused || scenario.endsWith("message before");
+				result();
+				// A second writer of this task's worktree holds it in an open turn.
+				auto holder = app.persistence.createTask();
+				app.tasks[holder] = TaskData(holder, "test", projectPath);
+				app.tasks[holder].status = TaskStatus.active;
+				app.tasks[holder].taskType = "direct_test";
+				app.tasks[holder].worktreeTid = createdTid;
+				app.tasks[holder].observeTurn();
+				runner.installWorktreeLock(&app.workflowTools.failQueuedDelivery);
+				runner.scheduleWorktreeSweep(holder);
+				drainNextTicks();
+				assert(runner.worktreeLock.holder(createdTid) == holder);
+				if (heldHead)
+					old.outputHandler_(TranslatedEvent(`{"type":"turn/working"}`, null));
+				end();
+				assertHeld();
+
+				void releaseHolder()
+				{
+					app.tasks[holder].closeTurnForTest();
+					runner.scheduleWorktreeSweep(holder);
+				}
+				enum boundaryText = "sent at the grant boundary";
+				void sealBoundary()
+				{
+					seal(boundaryText, "00000000-0000-4000-8000-000000000301");
+				}
+				enum laterText = "later seal";
+				void sealLater()
+				{
+					seal(laterText, "00000000-0000-4000-8000-000000000302");
+				}
+				if (heldHead)
+				{
+					assert(!runner.endChecksQueued(createdTid));
+					sealBoundary();
+					drainNextTicks();
+					assert(old.sendCalls == 1 && task.outbox.length == 1);
+					result();
+					sealLater();
+				}
+				assert(runner.endChecksQueued(createdTid) && diskScans == 0);
+
+				void assertStarted()
+				{
+					assert(old.sendCalls == 2 && old.contents[1][0].text == boundaryText,
+						"The user's message did not start a turn: sends "
+						~ old.sendCalls.to!string ~ ", outbox " ~ task.outbox.length.to!string
+						~ ", closes " ~ old.closes.to!string);
+					assert(task.turns.busy && !task.turns.turnOpen);
+					assert(!old.inputClosed && !task.processQueue.deadPending);
+				}
+				DiskEvaluation high;
+				high.usage.totalBytes = 1;
+
+				releaseHolder();
+				if (beforeGrant)
+				{
+					// Queue the browser seal before the loop drains the already
+					// scheduled grant. The scan must yield to the sealed item.
+					sealBoundary();
+					if (twoMessages)
+						sealLater();
+					drainNextTicks();
+					assertStarted();
+					if (twoMessages)
+					{
+						assert(task.outbox.length == 1 && task.outbox[0].text == laterText);
+						assert(task.draft.length == 0, "The second sealed message returned to the draft");
+					}
+					assert(!runner.endChecksQueued(createdTid) && diskScans == 0);
+					if (refused)
+					{
+						old.reject(1, "boundary message refused");
+						drainNextTicks();
+						assertReturned(boundaryText);
+					}
+					else
+					{
+						accept(1);
+						result();
+					}
+					assert(diskScans == 1, "End did not check after the browser submission settled");
+				}
+				else
+				{
+					drainNextTicks();
+					assert(!runner.endChecksQueued(createdTid) && diskScans == 1);
+					if (scenario.endsWith("message after"))
+					{
+						sealBoundary();
+						drainNextTicks();
+						assert(old.sendCalls == 1 && task.outbox.length == 1 && !old.inputClosed);
+					}
+				}
+
+				firstDiskScan.fulfill(high);
+				drainNextTicks();
+				assert(yieldWakes == 1);
+				const fixUp = beforeGrant ? 2 : 1;
+				assert(old.sendCalls == fixUp + 1);
+				accept(fixUp);
+				result();
+				secondDiskScan.fulfill(DiskEvaluation.init);
+				assertClose();
+				assert(yieldWakes == 1 && old.sendCalls == fixUp + 1);
+				if (beforeGrant && !twoMessages)
+				{
+					assert(task.outbox.length == 0);
+					if (refused)
+						assertReturned(boundaryText);
+					break;
+				}
+
+				if (scenario.endsWith("after commit"))
+					sealBoundary();
+				drainNextTicks();
+				const expected = heldHead ? [boundaryText, laterText]
+					: twoMessages ? [laterText] : [boundaryText];
+				assert(old.sendCalls == fixUp + 1 && task.outbox.length == expected.length);
+				import cydo.workflow.worktree_lock : AdmissionOrigin;
+				runner.admitWorktree(holder, AdmissionOrigin.delivery, {
+					app.tasks[holder].observeTurn();
+				}, { assert(false); });
+				drainNextTicks();
+				assert(runner.worktreeLock.queued(holder));
+				old.deliverServerExit(0);
+				drainNextTicks();
+				auto successor = latestSession;
+				assert(successor !is old && runner.worktreeLock.holder(createdTid) == holder);
+				foreach (i, text; expected)
+				{
+					assert(successor.sendCalls == i + 1 && successor.contents[i][0].text == text,
+						"Successor did not send the sealed messages in order");
+					successor.accept(i, AgentSubmissionReceipt.appServerAccepted);
+					drainNextTicks();
+					successor.outputHandler_(TranslatedEvent(
+						`{"type":"turn/result","subtype":"success","result":"successor"}`, null));
+					drainNextTicks();
+				}
+				assert(task.outbox.length == 0 && task.sending.isNull && task.draft.length == 0);
+				assert(!task.turns.endRequested && !runner.endChecksQueued(createdTid)
+					&& !task.processQueue.deadPending && !successor.inputClosed
+					&& successor.sendCalls == expected.length);
+				break;
 			case "held End disk scan superseded by browser turn":
 				result();
 				end();

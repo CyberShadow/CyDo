@@ -28,9 +28,9 @@ private final class InterruptTestRunner : TaskSessionRunner
 {
 	InterruptRecordingSession session;
 
-	this()
+	this(TaskData* delegate(int tid) getTask)
 	{
-		super(withTestAdmissionDefaults(TaskSessionRunnerHost.init));
+		super(withTestAdmissionDefaults(TaskSessionRunnerHost(getTask: getTask)));
 		session = new InterruptRecordingSession;
 	}
 
@@ -158,7 +158,7 @@ unittest
 unittest
 {
 	auto f = new DispatchFixture;
-	f.runner = new InterruptTestRunner;
+	f.runner = new InterruptTestRunner((int tid) => tid in f.tasks);
 
 	assert(!f.backend.withholdToolResult("x"));
 	assert(!f.backend.withholdToolResult("6"));

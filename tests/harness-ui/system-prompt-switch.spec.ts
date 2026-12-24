@@ -5,12 +5,16 @@ import {
   sendMessage,
   responseTimeout,
   anthropicPromptRequest,
+  observeDeliveredOutcomes,
+  waitForDeliveredOutcome,
 } from "./fixtures";
+import { waitsForCydoCalls } from "../lib/agent";
 
 test("new system prompt is present after keep_context mode switch", async ({
   page,
   agentType,
 }) => {
+  const outcomes = observeDeliveredOutcomes(page);
   await enterSession(page);
 
   // Create a sub-task of type test_sysprompt_mode_a. Its generated guidance contains
@@ -24,13 +28,19 @@ test("new system prompt is present after keep_context mode switch", async ({
   );
 
   // The sub-task should report "context-check-passed" — MARKER_B is in the context.
-  await expect(
-    page
-      .locator(".tool-result-container .text-content:visible", {
-        hasText: "context-check-passed",
-      })
-      .first(),
-  ).toBeVisible({ timeout: responseTimeout(agentType) });
+  if (waitsForCydoCalls(agentType))
+    await expect(
+      page
+        .locator(".tool-result-container .text-content:visible", {
+          hasText: "context-check-passed",
+        })
+        .first(),
+    ).toBeVisible({ timeout: responseTimeout(agentType) });
+  else
+    await waitForDeliveredOutcome(outcomes, {
+      status: "success",
+      summary: "context-check-passed",
+    });
   if (agentType === "pi") {
     const marker = "CYDO_TEST_MODE_B_GUIDANCE_MARKER";
     const encodedMarker = Buffer.from(marker).toString("base64");
@@ -61,6 +71,7 @@ test("old system prompt is absent after keep_context mode switch", { tag: "@no-c
     });
   }
 
+  const outcomes = observeDeliveredOutcomes(page);
   await enterSession(page);
 
   // Same setup but using "check_old_absent" continuation, whose prompt checks
@@ -93,13 +104,19 @@ test("old system prompt is absent after keep_context mode switch", { tag: "@no-c
   }
 
   // The sub-task should report "context-check-failed" — MARKER_A is NOT in the context.
-  await expect(
-    page
-      .locator(".tool-result-container .text-content:visible", {
-        hasText: "context-check-failed",
-      })
-      .first(),
-  ).toBeVisible({ timeout: responseTimeout(agentType) });
+  if (waitsForCydoCalls(agentType))
+    await expect(
+      page
+        .locator(".tool-result-container .text-content:visible", {
+          hasText: "context-check-failed",
+        })
+        .first(),
+    ).toBeVisible({ timeout: responseTimeout(agentType) });
+  else
+    await waitForDeliveredOutcome(outcomes, {
+      status: "success",
+      summary: "context-check-failed",
+    });
   if (agentType === "pi") {
     const marker = "CYDO_TEST_MODE_A_GUIDANCE_MARKER";
     const before = anthropicPromptRequest((text) =>

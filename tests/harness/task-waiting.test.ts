@@ -11,6 +11,8 @@ import {
   parseCydoTaskResult,
 } from "../../web/src/toolResultFields";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
+import type { AgentType } from "../lib/agent";
+import { waitForOutcome } from "../lib/cydo-outcome";
 import { harnessTest } from "../lib/harness";
 import { killTask } from "../lib/session-lifecycle";
 import { currentMessageList } from "../lib/rendered-fixtures";
@@ -38,9 +40,15 @@ function isNonemptyWait(event: ReturnType<typeof events>[number]) {
   );
 }
 
+// agy declares toolCallWaitUnbounded = false, so its Task call is never blocked
+// and its children start only after its turn ends. worktree-lock.test.ts covers
+// that order ("returns agy's Task at once ...").
 harnessTest(
   "Blocked first Task call never emits an idle wait",
-  {},
+  {
+    except: ["agy"],
+    because: "agy declares toolCallWaitUnbounded = false, so no call blocks",
+  },
   async ({ client, agentType, backend }) => {
     const gate = join(backend.wsDir, `held-question-${randomUUID()}`);
     const parent = await client.createTask(
@@ -74,35 +82,34 @@ harnessTest(
   },
 );
 
-function waitForHeldQuestion(client: HarnessClient, parent: number) {
-  return client.waitFor("child asks the parent", () => {
-    for (const { result } of client.toolBlocks(parent, "cydo:Task")) {
-      for (const item of getCydoTaskResultItems(result) ?? []) {
-        if (
-          typeof item === "object" &&
-          item !== null &&
-          "status" in item &&
-          item.status === "question" &&
-          "message" in item &&
-          item.message === "am I doing this right?" &&
-          "tid" in item &&
-          typeof item.tid === "number" &&
-          "qid" in item &&
-          typeof item.qid === "number"
-        ) {
-          return { tid: item.tid, qid: item.qid };
-        }
-      }
-    }
-  });
+async function waitForHeldQuestion(
+  client: HarnessClient,
+  agentType: AgentType,
+  parent: number,
+) {
+  const { match } = await waitForOutcome(
+    client,
+    agentType,
+    parent,
+    "cydo:Task",
+    { status: "question", message: "am I doing this right?" },
+  );
+  assert.equal(typeof match.tid, "number");
+  assert.equal(typeof match.qid, "number");
+  return { tid: match.tid!, qid: match.qid! };
 }
 
 async function enterIdleWaitAfterKillingAsker(
   client: HarnessClient,
+  agentType: AgentType,
   parent: number,
   expectedText: string,
 ) {
-  const { tid: asker, qid } = await waitForHeldQuestion(client, parent);
+  const { tid: asker, qid } = await waitForHeldQuestion(
+    client,
+    agentType,
+    parent,
+  );
   await client.waitFor(
     "parent settles alive with needsAttention while owing the child's question",
     () =>
@@ -143,6 +150,7 @@ harnessTest(
       const waiting = messages.locator(waitingRow);
       const { asker, killCursor } = await enterIdleWaitAfterKillingAsker(
         client,
+        agentType,
         parent,
         "1 of 3 finished",
       );
@@ -262,7 +270,12 @@ harnessTest(
     );
     const waiting = (await messageListView(client, parent)).locator(waitingRow);
     try {
-      await enterIdleWaitAfterKillingAsker(client, parent, "1 of 2 finished");
+      await enterIdleWaitAfterKillingAsker(
+        client,
+        agentType,
+        parent,
+        "1 of 2 finished",
+      );
 
       const followUpCursor = client.frames.length;
       client.sendMessage(parent, "stall session");
@@ -319,6 +332,7 @@ harnessTest(
     try {
       const { asker } = await enterIdleWaitAfterKillingAsker(
         client,
+        agentType,
         parent,
         "1 of 2 finished",
       );
@@ -378,7 +392,12 @@ harnessTest(
     );
     const waiting = (await messageListView(client, parent)).locator(waitingRow);
     try {
-      await enterIdleWaitAfterKillingAsker(client, parent, "1 of 2 finished");
+      await enterIdleWaitAfterKillingAsker(
+        client,
+        agentType,
+        parent,
+        "1 of 2 finished",
+      );
       client.closeStdin(parent);
       await client.waitFor(
         "first End is held",

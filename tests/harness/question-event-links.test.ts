@@ -5,7 +5,8 @@ import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 import { getCydoTaskResultItems } from "../../web/src/toolResultFields";
-import { supportsMcpCallCorrelation } from "../lib/agent";
+import { supportsMcpCallCorrelation, waitsForCydoCalls } from "../lib/agent";
+import { waitForOutcome } from "../lib/cydo-outcome";
 import { harnessTest } from "../lib/harness";
 import { currentMessageList } from "../lib/rendered-fixtures";
 import { waitForSettledTurnHistory } from "../lib/settled-history";
@@ -132,8 +133,24 @@ harnessTest(
         event: "answer_sent",
       });
       await expect(ask.locator(".tool-name")).toHaveText("Ask");
-      await expect(received.locator(".tool-name")).toHaveText("Ask");
-      await expect(received).toContainText("take the north route");
+      if (waitsForCydoCalls(agentType)) {
+        await expect(received.locator(".tool-name")).toHaveText("Ask");
+        await expect(received).toContainText("take the north route");
+      } else {
+        // agy's Ask returned at once, so the answer arrived as a system
+        // message, which renders as a collapsed divider.
+        await waitForOutcome(client, agentType, asker, "cydo:Ask", {
+          status: "answered",
+          qid,
+          message: "take the north route",
+        });
+        await expect(
+          received.locator('[data-testid="system-message-task-link"]'),
+        ).toHaveAttribute(
+          "href",
+          `/task/${answerer}?qid=${qid}&event=answer_sent`,
+        );
+      }
       await expect(answer.locator(".tool-name")).toHaveText("Answer");
       await expect(
         answer.locator(
@@ -144,9 +161,15 @@ harnessTest(
   },
 );
 
+// The child's question reaches agy's parent as a system message; the peer
+// deliveries test above resolves that row.
 harnessTest(
   "question event links resolve a carrier result",
-  {},
+  {
+    except: ["agy"],
+    because:
+      "agy declares toolCallWaitUnbounded = false, so no call result carries events",
+  },
   async ({ client, agentType }) => {
     const parent = await client.createTask(
       agentType,
@@ -185,17 +208,15 @@ harnessTest(
       agentType,
       "call land land-test-event",
     );
-    const result = await client.waitFor("integrator answers the Request", () =>
-      client
-        .toolBlocks(requester, "cydo:Request")
-        .flatMap((call) => resultItems(call.result))
-        .find(
-          (item) =>
-            item.status === "answered" &&
-            typeof item.tid === "number" &&
-            typeof item.qid === "number",
-        ),
+    const { match: result } = await waitForOutcome(
+      client,
+      agentType,
+      requester,
+      "cydo:Request",
+      { status: "answered" },
     );
+    assert.equal(typeof result.tid, "number");
+    assert.equal(typeof result.qid, "number");
     const integrator = Number(result.tid);
     const qid = Number(result.qid);
     assert.equal(await questionId(client, integrator, "land-test-event"), qid);

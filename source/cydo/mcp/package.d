@@ -44,15 +44,18 @@ static foreach (field; FieldNameTuple!McpResult)
 final class ToolCallCancellation
 {
 	private bool cancelled_;
+	private bool cancelledByDriver_;
 	private void delegate() handler;
 
 	@property bool cancelled() const { return cancelled_; }
+	@property bool cancelledByDriver() const { return cancelledByDriver_; }
 
-	void cancel()
+	void cancel(bool byDriver = false)
 	{
 		if (cancelled_)
 			return;
 		cancelled_ = true;
+		cancelledByDriver_ = byDriver;
 		auto callback = handler;
 		handler = null;
 		if (callback)

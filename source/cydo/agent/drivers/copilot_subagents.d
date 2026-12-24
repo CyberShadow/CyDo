@@ -543,6 +543,7 @@ private final class CopilotSubagentRoute : AgentSession, LiveTurnSession
 	@property void onToolCallsAbandoned(void delegate() callback) {}
 	@property bool toolCallsSurviveStdinClose() { return true; }
 	@property bool backgroundWorkObservable() { return false; }
+	@property bool toolCallWaitUnbounded() { return true; }
 	@property const(BackgroundWork)[] backgroundWork() { return null; }
 }
 

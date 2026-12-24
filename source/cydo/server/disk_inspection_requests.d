@@ -1,5 +1,7 @@
 module cydo.server.disk_inspection_requests;
 
+import cydo.workflow.worktree_lock : AdmissionOrigin;
+
 import std.conv : to;
 import std.string : representation;
 import std.typecons : Nullable;
@@ -127,24 +129,29 @@ final class DiskInspectionRequests
 			return current !is null && current.turns.generation != turnGeneration;
 		}
 		inspections_.fresh(tid).then((DiskEvaluation evaluation) {
-			auto current = host_.lookupTask(tid);
-			if (turnStarted(current))
-			{
-				finishRequest("Task is busy");
-				return resolve();
-			}
-			if (!admitted(current))
-				return resolve();
-			Nullable!SharedTmpExclusivity exclusivity;
-			if (evaluation.sharedTmpDir.length)
-				exclusivity = host_.runner.liveSharedTmpExclusivity(tid);
-			return host_.workflow.requestDiskCleanup(tid, {
-				auto paths = host_.runner.diskDisplayPaths(tid);
-				return diskCleanupVars(evaluation, DiskCleanupTrigger.manual, paths.taskDir,
-					paths.temporaryDir, paths.sharedTmpDir, paths.hostTemporaryDir, exclusivity);
-			}).then((SubmissionOutcome outcome) {
-				finishRequest(outcome.rejection is null ? null : outcome.rejection.msg);
+			host_.runner.admitWorktree(tid, AdmissionOrigin.diskCleanup, {
+				auto current = host_.lookupTask(tid);
+				if (turnStarted(current))
+				{
+					finishRequest("Task is busy");
+					return;
+				}
+				if (!admitted(current))
+					return;
+				host_.workflow.requestDiskCleanup(tid, {
+					Nullable!SharedTmpExclusivity exclusivity;
+					if (evaluation.sharedTmpDir.length)
+						exclusivity = host_.runner.liveSharedTmpExclusivity(tid);
+					auto paths = host_.runner.diskDisplayPaths(tid);
+					return diskCleanupVars(evaluation, DiskCleanupTrigger.manual, paths.taskDir,
+						paths.temporaryDir, paths.sharedTmpDir, paths.hostTemporaryDir, exclusivity);
+				}).then((SubmissionOutcome outcome) {
+					finishRequest(outcome.rejection is null ? null : outcome.rejection.msg);
+				}).except(host_.failFast).ignoreResult();
+			}, {
+				finishRequest("Disk cleanup was cancelled while waiting for the worktree");
 			});
+			return resolve();
 		}, (Exception error) {
 			finishRequest(turnStarted(host_.lookupTask(tid)) ? "Task is busy" : error.msg);
 			return resolve();

@@ -109,7 +109,7 @@ test(
     "After restart, in-flight children resume, unfinished batches stay grouped, and unanswered questions and recovered results return to the inbox.",
   );
   expect(taskTool!.description).toContain(
-    "All children in a batch start before the call waits.",
+    "Children that share your worktree start once you wait in a CyDo call or end your turn.",
   );
   expect(taskTool!.description).toContain(
     "one result per child in request order, with its `tid` and output path when available.",
@@ -134,7 +134,7 @@ test(
       "All waiting Task, Ask, Answer and Request calls return together with inbox entries in `events`",
     );
     expect(tool.description).toContain(
-      "Batches match their Task, and replies match their Ask or Request by qid. Events go to that call if it is still waiting, or to the oldest waiting call.",
+      "Match batches by Task and replies by qid. Events go to the matching waiting call or the oldest waiter.",
     );
     expect(tool.description).toContain("`result` has status `in_progress`");
   }

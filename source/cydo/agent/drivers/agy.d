@@ -2320,6 +2320,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			(server_ !is null && server_.inputClosed);
 	}
 	@property bool backgroundWorkObservable() { return false; }
+	@property bool toolCallWaitUnbounded() { return false; }
 	@property const(BackgroundWork)[] backgroundWork() { return null; }
 
 	// ---- PermissionPromptSession implementation ----
@@ -6992,6 +6993,25 @@ unittest
 	auto results = f.published("turn/result");
 	assert(results.length == 1 && translatedEventAs!TurnResultEvent(results[0].translated).is_error);
 	assert(f.exits.length == 1);
+	f.assertLeaseFree();
+}
+
+@("Antigravity process death settles a prompt queued during opening")
+unittest
+{
+	auto dir = TestDir("agy-death-queued-prompt");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	f.start();
+	socketManager.loop();
+	size_t rejected;
+	sendAgy(f, "queued").then((AgentSubmissionReceipt) { assert(false, "A dead process accepted a prompt"); },
+		(Exception) { ++rejected; }).ignoreResult();
+	socketManager.loop();
+	assert(f.methods == ["session/new"] && rejected == 0);
+	f.confirmExit(137);
+	socketManager.loop();
+	assert(rejected == 1 && f.exits == [137]);
 	f.assertLeaseFree();
 }
 

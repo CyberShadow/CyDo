@@ -8,6 +8,8 @@ import {
   extractResultText,
   getCydoTaskResultItems,
 } from "../../web/src/toolResultFields";
+import { waitsForCydoCalls } from "../lib/agent";
+import { waitForOutcome } from "../lib/cydo-outcome";
 import { harnessTest } from "../lib/harness";
 
 function taskResult(client: HarnessClient, tid: number) {
@@ -32,6 +34,24 @@ harnessTest(
       agentType,
       'call task research reply with "subtask-result-marker"',
     );
+    if (!waitsForCydoCalls(agentType)) {
+      await waitForOutcome(client, agentType, tid, "cydo:Task", {
+        status: "success",
+        summary: "subtask-result-marker",
+      });
+      // The results message is a collapsed divider.
+      await expect(
+        (await taskView(client, tid)).locator(".system-user-label", {
+          hasText: /^Sub-task results$/,
+        }),
+      ).toBeVisible();
+      await client.waitFor("turn/result", () =>
+        client.tasks
+          .get(tid)
+          ?.messages.some((message) => message.type === "result"),
+      );
+      return;
+    }
     const result = await taskResult(client, tid);
     assert.match(
       extractResultText(result.content) ?? "",

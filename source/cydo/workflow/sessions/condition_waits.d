@@ -22,6 +22,7 @@ import cydo.protocol : ConditionCheck, ConditionCheckOutcome, TaskStatus;
 import cydo.runtime.config : CydoConfig;
 import cydo.workflow.sessions.condition_probe : ConditionProbe, ProbeResult;
 import cydo.runtime.launch.types : LaunchLease, ProcessLaunch;
+import cydo.workflow.worktree_lock : AdmissionOrigin, WorktreeLock;
 
 package(cydo):
 
@@ -84,6 +85,9 @@ final class ConditionWaits
 	// Description of the wait a message woke the task from, until a message is
 	// accepted. Outlives the wake, which agent activity can commit first.
 	private string[int] owedNotices_;
+	private WorktreeLock worktreeLock_;
+	private void delegate(int) worktreeChanged_;
+	private void delegate()[int] pendingWakes_;
 	private TimerTask[int] timers;
 	private final class ProbeSlot
 	{
@@ -101,8 +105,14 @@ final class ConditionWaits
 		}
 	}
 	private ProbeSlot[int] probes;
-	/// Cancelled blocking commands which have not ended yet.
-	private Promise!void[int] retiring;
+	/// Cancelled commands which have not ended yet.
+	private struct Retirement
+	{
+		size_t count;
+		Promise!void blocking;
+	}
+	private Retirement[int] retiring;
+	version (unittest) void delegate(void delegate()) reportCommandExitForTest;
 	private long delegate(long) startupJitter;
 	private enum attentionErrorStreak = 3;
 	/// How long the first run of a blocking command may take before the wait is armed.
@@ -115,6 +125,15 @@ final class ConditionWaits
 			? (long limit) => uniform!"[]"(0L, limit)
 			: startupJitter;
 	}
+
+	void bindWorktreeLock(WorktreeLock lock, void delegate(int) changed)
+	{
+		assert(worktreeLock_ is null);
+		worktreeLock_ = lock;
+		worktreeChanged_ = changed;
+	}
+
+	bool commandRetiring(int tid) { return (tid in retiring) !is null; }
 
 	private static long now()
 	{
@@ -176,7 +195,16 @@ final class ConditionWaits
 					cast(size_t) host.currentConfig().wait_until.max_output_bytes, (ProbeResult result) {
 						probes.remove(tid);
 						done(result);
-					}, () { launch.release(); slot.ended.fulfill(); });
+					}, () {
+						launch.release();
+						version (unittest)
+							if (reportCommandExitForTest !is null)
+							{
+								reportCommandExitForTest(() => slot.ended.fulfill());
+								return;
+							}
+						slot.ended.fulfill();
+					});
 			}, (Exception error) {
 				if (probes.get(tid, null) !is slot)
 					return;
@@ -185,8 +213,8 @@ final class ConditionWaits
 					finished_at: now(), exit_code: -1, launch_error: error.msg)));
 			}).ignoreResult();
 		}
-		if (auto previous = tid in retiring)
-			(*previous).then(() {
+		if (auto previous = retiring.get(tid, Retirement.init).blocking)
+			previous.then(() {
 				// Pause, End or shutdown may have cancelled the restart.
 				if (probes.get(tid, null) is slot)
 					start();
@@ -287,9 +315,14 @@ final class ConditionWaits
 	{
 		auto task = host.getTask(tid);
 		if (task.status != TaskStatus.sleeping || task.paused || tid in probes
-			|| waking(tid) || host.shuttingDown())
+			|| waking(tid) || tid in pendingWakes_ || host.shuttingDown())
 			return;
 		ConditionWaitState state = task.conditionWait.get();
+		if (!state.lastCheck.isNull && state.lastCheck.get.outcome == ConditionCheckOutcome.met)
+		{
+			finishWait(tid, "met");
+			return;
+		}
 		auto current = now();
 		auto interval = state.spec.intervalSeconds * 1000;
 		auto next = state.spec.blocking && !afterCheck ? current
@@ -326,14 +359,25 @@ final class ConditionWaits
 			if (slot.probe !is null)
 			{
 				slot.probe.cancel();
+				auto retirement = &retiring.require(tid);
+				const first = retirement.count++ == 0;
 				if (slot.blocking)
-				{
-					retiring[tid] = slot.ended;
-					slot.ended.then(() {
-						if (retiring.get(tid, null) is slot.ended)
-							retiring.remove(tid);
-					}).ignoreResult();
-				}
+					retirement.blocking = slot.ended;
+				if (first && worktreeChanged_ !is null)
+					worktreeChanged_(tid);
+				slot.ended.then(() {
+					auto current = tid in retiring;
+					assert(current !is null && current.count > 0);
+					if (current.blocking is slot.ended)
+						current.blocking = null;
+					if (--current.count == 0)
+					{
+						retiring.remove(tid);
+						assert(host.getTask(tid) !is null, "A retiring condition command must have a task");
+						if (worktreeChanged_ !is null)
+							worktreeChanged_(tid);
+					}
+				}).ignoreResult();
 			}
 			if (slot.onCancel !is null)
 				slot.onCancel();
@@ -361,6 +405,7 @@ final class ConditionWaits
 
 	void forget(int tid)
 	{
+		cancelPendingWake(tid);
 		wakes_.remove(tid);
 		owedNotices_.remove(tid);
 		suspend(tid);
@@ -378,7 +423,7 @@ final class ConditionWaits
 		auto task = host.getTask(tid);
 		if (task.status != TaskStatus.sleeping)
 			return "Task is not waiting for a condition";
-		if (waking(tid) || (task.processQueue !is null && task.processQueue.alivePending))
+		if (waking(tid) || tid in pendingWakes_ || (task.processQueue !is null && task.processQueue.alivePending))
 			return "The task is already waking";
 		if (task.paused)
 			return "Task is paused";
@@ -488,10 +533,19 @@ final class ConditionWaits
 	{
 		assert(host.getTask(tid).status == TaskStatus.sleeping && !waking(tid));
 		if (origin == WakeOrigin.message)
+		{
 			owedNotices_[tid] = host.getTask(tid).conditionWait.get.spec.description;
+			cancelPendingWake(tid);
+		}
 		suspend(tid);
 		wakes_[tid] = WakeAttempt(origin, text);
 		host.catalogChanged(tid);
+	}
+
+	private void cancelPendingWake(int tid)
+	{
+		if (auto cancel = tid in pendingWakes_)
+			worktreeLock_.cancel(tid, "wait-ended", *cancel);
 	}
 
 	void commitWake(int tid)
@@ -542,8 +596,26 @@ final class ConditionWaits
 				state.lastCheck.isNull ? "" : state.lastCheck.get.output));
 			return;
 		}
-		beginWake(tid, WakeOrigin.condition, body);
-		host.wakeFromConditionWait(tid, body);
+		void wake()
+		{
+			pendingWakes_.remove(tid);
+			auto task = host.getTask(tid);
+			if (task is null || task.status != TaskStatus.sleeping || waking(tid) || host.shuttingDown())
+				return;
+			beginWake(tid, WakeOrigin.condition, body);
+			host.wakeFromConditionWait(tid, body);
+		}
+		if (worktreeLock_ is null)
+		{
+			wake();
+			return;
+		}
+		suspend(tid);
+		void cancel() { pendingWakes_.remove(tid); }
+		pendingWakes_[tid] = &cancel;
+		// A sleeping holder reenters synchronously. A sleeper that never
+		// held the worktree must acquire it before marking a wake.
+		worktreeLock_.acquire(tid, AdmissionOrigin.wait, &wake, &cancel);
 	}
 
 	private string renderNotice(int tid, const ref ConditionWaitState state, string reason)
@@ -1122,6 +1194,43 @@ unittest
 	restored.schedule(restoredFixture.tid, true);
 	assert(restoredFixture.task.conditionWait.get.nextCheckAt.get <= ConditionWaits.now());
 	restored.shutdown();
+}
+
+@("A blocking condition wakes its sleeping holder synchronously ahead of queued writers")
+unittest
+{
+	import cydo.workflow.worktree_lock : LockTaskState, WorktreeLockHost;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto launch = new Promise!LaunchLease;
+	auto f = new ConditionWaitFixture(launch);
+	const tid = f.tid;
+	const peer = tid + 1;
+	auto lock = new WorktreeLock(WorktreeLockHost(
+		state: id => LockTaskState(key: tid, writer: true, working: id == tid,
+			waitStartedAt: id == tid && !f.task.conditionWait.isNull
+				? f.task.conditionWait.get.startedAt : 0),
+		tasksForKey: (int) => [tid, peer].dup,
+		onNextTick: (void delegate() fn) { import ae.net.asockets : onNextTick, socketManager; onNextTick(socketManager, fn); },
+		queueChanged: (int) {},
+		unadmitted: (int, int, int, string) {},
+	));
+	f.waits.bindWorktreeLock(lock, (int) { lock.schedule(tid); });
+	f.publish = { lock.schedule(tid); };
+	lock.acquire(tid, AdmissionOrigin.child, () {}, { assert(false); });
+	f.enter("exit 0", 0, true, 3600);
+	lock.acquire(peer, AdmissionOrigin.child, { assert(false, "Sleeper released its grant"); }, () {});
+	drainNextTicks();
+	assert(f.task.status == TaskStatus.sleeping && f.task.conditionWait.get.spec.blocking);
+	assert(lock.holder(tid) == tid && lock.queued(peer));
+
+	f.waits.recordCheck(tid, ConditionCheck(outcome: ConditionCheckOutcome.met,
+		finished_at: ConditionWaits.now()));
+	assert(f.woke == "met marker " && !lock.queued(tid) && lock.holder(tid) == tid);
+	f.waits.commitWake(tid);
+	lock.cancel(peer, "test complete");
+	drainNextTicks();
+	lock.checkQuiet();
 }
 
 @("A blocking command is retried after exit 1 or an error only after the interval")

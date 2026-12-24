@@ -219,7 +219,8 @@ package Promise!DriverHistory loadOpencodeChildHistory(OpencodeHttpClient client
 /// History includes records through the start of the current live window,
 /// at attach or the last committed CyDo revert, and reported records that
 /// are not live in the reading generation.
-package(cydo) final class OpencodeChildRoute : NativeHistoryMutationSession, PermissionPromptSession, LiveTurnSession
+package(cydo) final class OpencodeChildRoute : NativeHistoryMutationSession, PermissionPromptSession, LiveTurnSession,
+	ToolAdmissionSession
 {
 	mixin ResourceSessionCallbacks;
 	mixin OpencodeRouteIo;
@@ -313,7 +314,10 @@ package(cydo) final class OpencodeChildRoute : NativeHistoryMutationSession, Per
 				liveTurn_(recordId);
 		}
 		if (sink_)
+		{
+			markGatedStart(row);
 			sink_(row);
+		}
 	}
 
 	void closeInput(EndingCause cause, string reason = null)
@@ -453,6 +457,7 @@ package(cydo) final class OpencodeChildRoute : NativeHistoryMutationSession, Per
 	@property bool inputClosed() { return ending_.begun || ownerInputClosed_(); }
 	@property bool toolCallsSurviveStdinClose() { return true; }
 	@property bool backgroundWorkObservable() { return true; }
+	@property bool toolCallWaitUnbounded() { return true; }
 	@property const(BackgroundWork)[] backgroundWork() { return fold_.backgroundWork(); }
 	@property void onLiveTurn(void delegate(string) callback) { liveTurn_ = callback; }
 }

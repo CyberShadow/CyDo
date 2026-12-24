@@ -19,7 +19,17 @@ import {
   getCydoTaskResultItems,
   extractResultText,
 } from "../../web/src/toolResultFields";
-import { supportsMcpCallCorrelation } from "../lib/agent";
+import {
+  type AgentType,
+  supportsMcpCallCorrelation,
+  waitsForCydoCalls,
+} from "../lib/agent";
+import {
+  type ResultItem,
+  waitForItem,
+  waitForNonblockingReturn,
+  waitForOutcome,
+} from "../lib/cydo-outcome";
 import { readGeminiRequests } from "../lib/gemini-capture";
 import { queryLiveBackendDb } from "../lib/history";
 import { harnessTest } from "../lib/harness";
@@ -39,16 +49,6 @@ import {
   waitForUserHistoryAnchor,
 } from "./history-actions";
 
-type Tool = "cydo:Task" | "cydo:Ask" | "cydo:Answer";
-type ResultItem = {
-  status: string;
-  tid?: number;
-  qid?: number;
-  message?: string;
-  summary?: string;
-  note?: string;
-  error?: string;
-};
 function eventText(event: ItemStartedEvent) {
   return (
     event.text ??
@@ -88,28 +88,37 @@ function frameItems(event: ItemResultEvent) {
   }) ?? []) as ResultItem[];
 }
 
-function waitForItem(
-  client: HarnessClient,
-  tid: number,
-  tool: Tool,
-  expected: Partial<ResultItem>,
+// On agy, whose calls return at once, an outcome renders as a system message and
+// not in the call's result.
+async function expectRenderedQuestion(
+  view: Awaited<ReturnType<typeof taskView>>,
+  agent: AgentType,
+  question: string,
 ) {
-  // master ask-answer.spec.ts:297
-  return client.waitFor(
-    `task ${tid} ${tool} result ${JSON.stringify(expected)}`,
-    () => {
-      for (const block of client.toolBlocks(tid, tool)) {
-        const result = (getCydoTaskResultItems(block.result) ??
-          []) as ResultItem[];
-        const match = result.find((item) =>
-          Object.entries(expected).every(
-            ([key, value]) => item[key as keyof ResultItem] === value,
-          ),
-        );
-        if (match) return { match, result, raw: block.result };
-      }
-    },
-  );
+  if (waitsForCydoCalls(agent))
+    await expect(toolResult(view, "Task")).toContainText(question);
+  else
+    await expect(
+      currentMessageList(view)
+        .locator(".system-user-message", {
+          has: view.locator(".system-user-heading", {
+            hasText: /^Question from task$/,
+          }),
+        })
+        .locator(".system-user-body"),
+    ).toContainText(question);
+}
+
+// The results message is a collapsed divider: its content is asserted by
+// waitForOutcome.
+async function expectResultsDivider(
+  view: Awaited<ReturnType<typeof taskView>>,
+) {
+  await expect(
+    currentMessageList(view).locator(".system-user-label", {
+      hasText: /^Sub-task results$/,
+    }),
+  ).toHaveCount(1);
 }
 
 async function waitForText(
@@ -202,14 +211,14 @@ function waitForResultFrame(
 
 async function completedChild(
   client: HarnessClient,
-  agent: string,
+  agent: AgentType,
   summary: string,
 ) {
   const parent = await client.createTask(
     agent,
     `call task research reply with "${summary}"`,
   );
-  const { match } = await waitForItem(client, parent, "cydo:Task", {
+  const { match } = await waitForOutcome(client, agent, parent, "cydo:Task", {
     status: "success",
     summary,
   });
@@ -221,16 +230,21 @@ async function completedChild(
 
 async function pendingQuestion(
   client: HarnessClient,
+  agent: AgentType,
   parent: number,
   message: string,
 ) {
-  const { match, raw } = await waitForItem(client, parent, "cydo:Task", {
-    status: "question",
-    message,
-  });
+  const { match, raw } = await waitForOutcome(
+    client,
+    agent,
+    parent,
+    "cydo:Task",
+    { status: "question", message },
+  );
   assert.equal(typeof match.qid, "number");
   assert.equal(typeof match.tid, "number");
-  assert.match(extractResultText(raw?.content) ?? "", /"events"\s*:\s*\[/);
+  if (waitsForCydoCalls(agent))
+    assert.match(extractResultText(raw?.content) ?? "", /"events"\s*:\s*\[/);
   await waitForText(client, parent, "Done.");
   return { qid: match.qid!, child: match.tid! };
 }
@@ -298,7 +312,7 @@ harnessTest(
       client,
       parent,
       ask.event.item_id,
-      ask.index + 1,
+      (waitsForCydoCalls(agentType) ? answer : ask).index + 1,
     );
     const answerResult = await waitForResultFrame(
       client,
@@ -308,14 +322,15 @@ harnessTest(
     );
     assert.match(resultFrameText(askResult.event), /"events"\s*:\s*\[/);
     assert.doesNotMatch(resultFrameText(answerResult.event), /"events"\s*:/);
-    assert.ok(
-      frameItems(askResult.event).some(
-        (item) =>
-          item.status === "answered" &&
-          item.tid === child &&
-          item.message === "follow-up-answered",
-      ),
-    );
+    if (waitsForCydoCalls(agentType))
+      assert.ok(
+        frameItems(askResult.event).some(
+          (item) =>
+            item.status === "answered" &&
+            item.tid === child &&
+            item.message === "follow-up-answered",
+        ),
+      );
     assert.ok(
       frameItems(answerResult.event).some(
         (item) =>
@@ -329,7 +344,8 @@ harnessTest(
       answer.index + 1,
       (frame) =>
         "type" in frame &&
-        (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
+        (frame.type === "task_updated" ||
+          frame.type === "task_catalog_updated") &&
         frame.task.tid === child &&
         frame.task.status === "completed",
     );
@@ -346,7 +362,7 @@ harnessTest(
         !event.is_synthetic &&
         !event.is_meta,
     );
-    await waitForItem(client, parent, "cydo:Ask", {
+    await waitForOutcome(client, agentType, parent, "cydo:Ask", {
       status: "answered",
       tid: child,
       message: "follow-up-answered",
@@ -358,10 +374,11 @@ harnessTest(
       (frame) =>
         "type" in frame && frame.type === "task_reload" && frame.tid === child,
     );
-    const followUpLabel = currentMessageList(await taskView(client, child)).locator(
-      ".message.user-message.system-user-message",
-      { hasText: "Follow-up from parent task" },
-    );
+    const followUpLabel = currentMessageList(
+      await taskView(client, child),
+    ).locator(".message.user-message.system-user-message", {
+      hasText: "Follow-up from parent task",
+    });
     await expect(followUpLabel).toBeVisible();
     await client.reloadHistory(child);
     await expect(followUpLabel).toBeVisible();
@@ -409,11 +426,14 @@ harnessTest(
       eventText(delivered.event),
       new RegExp(`\\[SYSTEM: Question from task ${parent} \\(qid=\\d+\\)\\]`),
     );
-    await waitForItem(client, parent, "cydo:Ask", {
+    const outcome = {
       status: "answered",
       tid: child,
       message: "follow-up-answered",
-    });
+    };
+    if (agentType === "agy")
+      await waitForOutcome(client, agentType, parent, "cydo:Ask", outcome);
+    else await waitForItem(client, parent, "cydo:Ask", outcome);
     const reply = assistantText(view, "Done.");
     await expect(reply).toBeVisible();
     await waitForReplyBoundary(client, child, view, "Done.");
@@ -457,6 +477,7 @@ harnessTest(
     );
     const { qid, child } = await pendingQuestion(
       client,
+      agentType,
       parent,
       "what approach should I use?",
     );
@@ -465,7 +486,9 @@ harnessTest(
     await expect(
       view.locator(`.sidebar-item[data-tid="${child}"]`),
     ).toBeVisible();
-    await expect(toolResult(view, "Task")).toContainText(
+    await expectRenderedQuestion(
+      view,
+      agentType,
       "what approach should I use?",
     );
     await expect(
@@ -504,14 +527,24 @@ harnessTest(
       await expect(
         ask.locator('[data-testid="cydo-call-target-open"]'),
       ).toHaveCount(0);
-      await expect(ask.locator('[data-testid="tool-result"]')).toHaveCount(0);
+      // agy's Ask has already returned; OpenCode's is still waiting.
+      await expect(ask.locator('[data-testid="tool-result"]')).toHaveCount(
+        waitsForCydoCalls(agentType) ? 0 : 1,
+      );
     }
     client.sendMessage(parent, `call answer ${qid} use approach A`);
-    const later = await waitForItem(client, parent, "cydo:Answer", {
-      status: "success",
-      tid: child,
-    });
-    assert.match(extractResultText(later.raw?.content) ?? "", /"events"\s*:\s*\[/);
+    const later = await waitForOutcome(
+      client,
+      agentType,
+      parent,
+      "cydo:Answer",
+      { status: "success", tid: child },
+    );
+    if (waitsForCydoCalls(agentType))
+      assert.match(
+        extractResultText(later.raw?.content) ?? "",
+        /"events"\s*:\s*\[/,
+      );
     await expect(toolResult(view, "Answer")).toBeVisible();
     // ACP toolCallId is not propagated to MCP, so agy has no child-task link.
     if (supportsMcpCallCorrelation(agentType)) {
@@ -543,18 +576,18 @@ harnessTest(
     );
     const { qid, child } = await pendingQuestion(
       client,
+      agentType,
       parent,
       "interleaved question",
     );
     const view = await taskView(client, parent);
     // master ask-answer.spec.ts:710
-    await expect(
-      currentMessageList(view).getByText("interleaved question").last(),
-    ).toBeVisible();
+    if (waitsForCydoCalls(agentType))
+      await expect(
+        currentMessageList(view).getByText("interleaved question").last(),
+      ).toBeVisible();
     // strengthen: S1 master ask-answer.spec.ts:710
-    await expect(toolResult(view, "Task")).toContainText(
-      "interleaved question",
-    );
+    await expectRenderedQuestion(view, agentType, "interleaved question");
     // master ask-answer.spec.ts:726
     await expect(
       currentMessageList(view).getByText("Done.", { exact: true }).last(),
@@ -579,26 +612,40 @@ harnessTest(
       interveningTask.event.item_id,
       interveningTask.index + 1,
     );
-    assert.ok(
-      frameItems(interveningResult.event).some(
-        (item) =>
-          item.status === "success" &&
-          item.tid === 3 &&
-          item.summary === "interleaving-child-done",
-      ),
-    );
+    if (waitsForCydoCalls(agentType))
+      assert.ok(
+        frameItems(interveningResult.event).some(
+          (item) =>
+            item.status === "success" &&
+            item.tid === 3 &&
+            item.summary === "interleaving-child-done",
+        ),
+      );
+    else {
+      assert.match(
+        resultFrameText(interveningResult.event),
+        /"status":"in_progress".*This call did not wait/s,
+      );
+      await waitForOutcome(client, agentType, parent, "cydo:Task", {
+        status: "success",
+        tid: 3,
+        summary: "interleaving-child-done",
+      });
+    }
     // master ask-answer.spec.ts:738
-    await expect(
-      currentMessageList(view)
-        .getByText("interleaving-child-done", { exact: true })
-        .last(),
-    ).toBeVisible();
+    if (waitsForCydoCalls(agentType))
+      await expect(
+        currentMessageList(view)
+          .getByText("interleaving-child-done", { exact: true })
+          .last(),
+      ).toBeVisible();
     // strengthen: S1 master ask-answer.spec.ts:738
-    await expect(
-      toolResult(view, "Task")
-        .getByText("interleaving-child-done", { exact: true })
-        .last(),
-    ).toBeVisible();
+    if (waitsForCydoCalls(agentType))
+      await expect(
+        toolResult(view, "Task")
+          .getByText("interleaving-child-done", { exact: true })
+          .last(),
+      ).toBeVisible();
     await waitForText(client, parent, "Done.", 2);
     // master ask-answer.spec.ts:750
     // strengthen: S3 master ask-answer.spec.ts:750
@@ -606,17 +653,26 @@ harnessTest(
     const beforeAnswer = client.frames.length;
     client.sendMessage(parent, `call answer ${qid} interleaved-answer`);
     assert.equal(child, 2);
-    const success = await waitForFrame(
-      client,
-      beforeAnswer,
-      (frame) =>
-        "event" in frame &&
-        frame.tid === parent &&
-        frame.event.type === "item/result" &&
-        frameItems(frame.event).some(
-          (item) => item.status === "success" && item.tid === child,
-        ),
-    );
+    let success: { index: number };
+    if (waitsForCydoCalls(agentType))
+      success = await waitForFrame(
+        client,
+        beforeAnswer,
+        (frame) =>
+          "event" in frame &&
+          frame.tid === parent &&
+          frame.event.type === "item/result" &&
+          frameItems(frame.event).some(
+            (item) => item.status === "success" && item.tid === child,
+          ),
+      );
+    else {
+      await waitForOutcome(client, agentType, parent, "cydo:Answer", {
+        status: "success",
+        tid: child,
+      });
+      success = { index: client.frames.length - 1 };
+    }
     for (const frame of client.frames.slice(beforeAnswer, success.index + 1)) {
       if (
         "event" in frame &&
@@ -643,17 +699,27 @@ harnessTest(
       'call task research reply with "structured-success"',
     );
     // master ask-answer.spec.ts:791
-    const { match } = await waitForItem(client, parent, "cydo:Task", {
-      status: "success",
-      summary: "structured-success",
-      note: "Read the output file for findings.",
-    });
+    const { match } = await waitForOutcome(
+      client,
+      agentType,
+      parent,
+      "cydo:Task",
+      {
+        status: "success",
+        summary: "structured-success",
+        note: "Read the output file for findings.",
+      },
+    );
     assert.equal(match.tid, 2);
     const view = await taskView(client, parent);
     // master ask-answer.spec.ts:789
     await expect(lastTaskTool(view)).toContainText("structured-success");
     // strengthen: S1 master ask-answer.spec.ts:789
-    await expect(toolResult(view, "Task")).toContainText("structured-success");
+    if (waitsForCydoCalls(agentType))
+      await expect(toolResult(view, "Task")).toContainText(
+        "structured-success",
+      );
+    else await expectResultsDivider(view);
     if (agentType === "codex") {
       const start = await waitForStart(
         client,
@@ -713,16 +779,19 @@ harnessTest(
       "call task research reply with json-summary-fixture",
     );
     // master ask-answer.spec.ts:859
-    await waitForItem(client, parent, "cydo:Task", {
+    await waitForOutcome(client, agentType, parent, "cydo:Task", {
       status: "success",
       tid: 2,
       summary: '{"qid":3,"message":"**Summary**\\n\\nHello"}',
     });
     const view = await taskView(client, parent);
     // master ask-answer.spec.ts:858
-    await expect(lastTaskTool(view)).toContainText("qid");
+    if (waitsForCydoCalls(agentType))
+      await expect(lastTaskTool(view)).toContainText("qid");
     // strengthen: S1 master ask-answer.spec.ts:858
-    await expect(toolResult(view, "Task")).toContainText("qid");
+    if (waitsForCydoCalls(agentType))
+      await expect(toolResult(view, "Task")).toContainText("qid");
+    else await expectResultsDivider(view);
   },
 );
 
@@ -736,25 +805,44 @@ harnessTest(
     );
     const { qid, child } = await pendingQuestion(
       client,
+      agentType,
       parent,
       "what approach should I use?",
     );
     assert.equal(child, 3);
     const beforeAnswer = client.frames.length;
     client.sendMessage(parent, `call answer ${qid} use approach A`);
-    const { result } = await waitForItem(client, parent, "cydo:Answer", {
-      status: "success",
-      tid: 3,
-    });
-    assert.deepEqual(
-      result.map(({ status, tid, qid }) => ({ status, tid, qid })),
-      [
-        { status: "complete", tid: 3, qid },
-        { status: "success", tid: 2, qid: undefined },
-        { status: "success", tid: 3, qid: undefined },
-      ],
+    const { result } = await waitForOutcome(
+      client,
+      agentType,
+      parent,
+      "cydo:Answer",
+      { status: "success", tid: 3 },
     );
-    assert.equal(result[0]?.note, "Your answer was delivered to task 3.");
+    const batch = [
+      { status: "success", tid: 2, qid: undefined },
+      { status: "success", tid: 3, qid: undefined },
+    ];
+    const statuses = result.map(({ status, tid, qid }) => ({
+      status,
+      tid,
+      qid,
+    }));
+    if (waitsForCydoCalls(agentType)) {
+      assert.deepEqual(statuses, [
+        { status: "complete", tid: 3, qid },
+        ...batch,
+      ]);
+      assert.equal(result[0]?.note, "Your answer was delivered to task 3.");
+    } else {
+      const answered = await waitForNonblockingReturn(
+        client,
+        parent,
+        "cydo:Answer",
+      );
+      assert.deepEqual([answered.tid, answered.qid], [3, qid]);
+      assert.deepEqual(statuses, batch);
+    }
     await waitForFrame(
       client,
       beforeAnswer,
@@ -764,7 +852,11 @@ harnessTest(
         frame.from_tid === child &&
         frame.to_tid === parent,
     );
-    assert.equal(result[1]?.summary, "normal-child-done");
+    assert.equal(
+      result.find((item) => item.status === "success" && item.tid === 2)
+        ?.summary,
+      "normal-child-done",
+    );
     assert.deepEqual(
       client.childTids(parent, "subtask").sort((a, b) => a - b),
       [2, 3],
@@ -780,10 +872,13 @@ harnessTest(
       agentType,
       'call task research reply with "check-tid"',
     );
-    const { match } = await waitForItem(client, parent, "cydo:Task", {
-      status: "success",
-      summary: "check-tid",
-    });
+    const { match } = await waitForOutcome(
+      client,
+      agentType,
+      parent,
+      "cydo:Task",
+      { status: "success", summary: "check-tid" },
+    );
     assert.equal(match.tid, 2);
     assert.equal(match.tid, client.childTids(parent, "subtask")[0]);
     const current = await taskView(client, parent);
@@ -797,28 +892,30 @@ harnessTest(
       current.locator('.sidebar-item[data-tid="1"]'),
       parent,
     );
-    // master ask-answer.spec.ts:1214
-    await expect(
-      currentMessageList(view).getByText("check-tid", { exact: true }).last(),
-    ).toBeVisible();
-    // master ask-answer.spec.ts:1223
-    await expect(
-      view
-        .locator(`${view.pane} .message-list .cydo-task-spec`)
-        .getByText(/tid/)
-        .last(),
-    ).toBeVisible();
-    // strengthen: S1 master ask-answer.spec.ts:1214
-    await expect(
-      toolResult(view, "Task").getByText("check-tid", { exact: true }).last(),
-    ).toBeVisible();
-    // strengthen: S1 master ask-answer.spec.ts:1223
-    await expect(
-      toolResult(view, "Task")
-        .locator(".cydo-task-spec")
-        .getByText(/tid/)
-        .last(),
-    ).toBeVisible();
+    if (waitsForCydoCalls(agentType)) {
+      // master ask-answer.spec.ts:1214
+      await expect(
+        currentMessageList(view).getByText("check-tid", { exact: true }).last(),
+      ).toBeVisible();
+      // master ask-answer.spec.ts:1223
+      await expect(
+        view
+          .locator(`${view.pane} .message-list .cydo-task-spec`)
+          .getByText(/tid/)
+          .last(),
+      ).toBeVisible();
+      // strengthen: S1 master ask-answer.spec.ts:1214
+      await expect(
+        toolResult(view, "Task").getByText("check-tid", { exact: true }).last(),
+      ).toBeVisible();
+      // strengthen: S1 master ask-answer.spec.ts:1223
+      await expect(
+        toolResult(view, "Task")
+          .locator(".cydo-task-spec")
+          .getByText(/tid/)
+          .last(),
+      ).toBeVisible();
+    } else await expectResultsDivider(view);
   },
 );
 
@@ -829,6 +926,7 @@ harnessTest(
     const parent = await client.createTask(agentType, "call active-child-test");
     const { qid, child } = await pendingQuestion(
       client,
+      agentType,
       parent,
       "am I doing this right?",
     );
@@ -845,13 +943,12 @@ harnessTest(
       parent,
     );
     // master ask-answer.spec.ts:1407
-    await expect(
-      currentMessageList(view).getByText("am I doing this right?").last(),
-    ).toBeVisible();
+    if (waitsForCydoCalls(agentType))
+      await expect(
+        currentMessageList(view).getByText("am I doing this right?").last(),
+      ).toBeVisible();
     // strengthen: S1 master ask-answer.spec.ts:1407
-    await expect(toolResult(view, "Task")).toContainText(
-      "am I doing this right?",
-    );
+    await expectRenderedQuestion(view, agentType, "am I doing this right?");
     // master ask-answer.spec.ts:1413
     await expect(
       currentMessageList(view).getByText("Done.", { exact: true }).last(),
@@ -859,9 +956,11 @@ harnessTest(
     client.sendMessage(parent, `call answer ${qid} keep going`);
     await waitForCompletion(client, child);
     // master ask-answer.spec.ts:1435
-    await expect(
-      view.locator('.sidebar-item[data-tid="1"] .task-type-icon.waiting'),
-    ).toBeVisible();
+    if (waitsForCydoCalls(agentType))
+      await expect(
+        view.locator('.sidebar-item[data-tid="1"] .task-type-icon.waiting'),
+      ).toBeVisible();
+    else await waitForNonblockingReturn(client, parent, "cydo:Answer");
 
     const answerWait = async () =>
       currentMessageList(await taskView(client, parent)).locator(
@@ -891,7 +990,9 @@ harnessTest(
 
       async function expectAnswerWait() {
         const waiting = await answerWait();
-        await expect(waiting).toContainText("Answer delivered, still waiting on");
+        await expect(waiting).toContainText(
+          "Answer delivered, still waiting on",
+        );
         const running = waiting.locator('[data-testid="cydo-waiting-running"]');
         await expect(running).toContainText("1 of 2 finished");
         const link = running.locator('[data-testid="cydo-waiting-task-link"]');
@@ -912,7 +1013,7 @@ harnessTest(
     }
 
     await killTask(client, 2);
-    await waitForItem(client, parent, "cydo:Answer", { tid: 2 });
+    await waitForOutcome(client, agentType, parent, "cydo:Answer", { tid: 2 });
     await expect(await answerWait()).toHaveCount(0);
   },
 );
@@ -924,9 +1025,12 @@ harnessTest(
     const geminiOffset = agentType === "agy" ? readGeminiRequests().length : 0;
     if (agentType === "agy") {
       // Force agy's eager MCP fallback by blocking the lazy cache rename.
-      mkdirSync(join(backend.env.ANTIGRAVITY_APP_DATA_DIR!, "mcp/cydo/Task.json"), {
-        recursive: true,
-      });
+      mkdirSync(
+        join(backend.env.ANTIGRAVITY_APP_DATA_DIR!, "mcp/cydo/Task.json"),
+        {
+          recursive: true,
+        },
+      );
     }
     const releasePath = join(backend.wsDir, `held-question-${randomUUID()}`);
     try {
@@ -959,7 +1063,12 @@ harnessTest(
         childView.locator('.sidebar-item[data-tid="1"]'),
         parent,
       );
-      await pendingQuestion(client, parent, "am I doing this right?");
+      await pendingQuestion(
+        client,
+        agentType,
+        parent,
+        "am I doing this right?",
+      );
       // master ask-answer.spec.ts:1518
       await expect(
         currentMessageList(view).getByText("Done.", { exact: true }).last(),
@@ -973,25 +1082,30 @@ harnessTest(
       );
       const start = client.frames.length;
       client.sendMessage(parent, `call ask ${child} held non-direct question?`);
-      // master ask-answer.spec.ts:1526
-      await waitForFrame(
-        client,
-        start,
-        (frame) =>
-          "type" in frame &&
-          (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
-          frame.task.tid === parent &&
-          frame.task.status === "waiting",
-      );
-      // master ask-answer.spec.ts:1527
-      await expect(
-        view.locator('.sidebar-item[data-tid="1"] .task-type-icon.waiting'),
-      ).toBeVisible();
-      const qid = await client.waitFor("queued question is persisted", () =>
-        queryLiveBackendDb<{ qid: number }>(
-          join(backend.workDir, "data/cydo/cydo.db"),
-          `SELECT qid FROM questions WHERE asker_tid = ${parent} AND answerer_tid = ${child}`,
-        )[0]?.qid,
+      if (waitsForCydoCalls(agentType)) {
+        // master ask-answer.spec.ts:1526
+        await waitForFrame(
+          client,
+          start,
+          (frame) =>
+            "type" in frame &&
+            (frame.type === "task_updated" ||
+              frame.type === "task_catalog_updated") &&
+            frame.task.tid === parent &&
+            frame.task.status === "waiting",
+        );
+        // master ask-answer.spec.ts:1527
+        await expect(
+          view.locator('.sidebar-item[data-tid="1"] .task-type-icon.waiting'),
+        ).toBeVisible();
+      } else await waitForNonblockingReturn(client, parent, "cydo:Ask");
+      const qid = await client.waitFor(
+        "queued question is persisted",
+        () =>
+          queryLiveBackendDb<{ qid: number }>(
+            join(backend.workDir, "data/cydo/cydo.db"),
+            `SELECT qid FROM questions WHERE asker_tid = ${parent} AND answerer_tid = ${child}`,
+          )[0]?.qid,
       );
       const located = await client.locateQuestionEvent(child, {
         qid,
@@ -1037,9 +1151,13 @@ harnessTest(
           `[SYSTEM: Question from task ${parent} (qid=`,
         ),
       );
-      const { match } = await waitForItem(client, parent, "cydo:Ask", {
-        status: "answered",
-      });
+      const { match } = await waitForOutcome(
+        client,
+        agentType,
+        parent,
+        "cydo:Ask",
+        { status: "answered" },
+      );
       assert.match(match.message ?? "", /^non-direct-answer/);
       assert.equal(match.qid, qid);
       if (agentType === "agy") {
@@ -1107,10 +1225,13 @@ harnessTest(
       eventText(event),
       /\[SYSTEM: Follow-up question from parent task \(qid=/,
     );
-    const { match } = await waitForItem(client, parent, "cydo:Ask", {
-      status: "answered",
-      message: "follow-up-answered",
-    });
+    const { match } = await waitForOutcome(
+      client,
+      agentType,
+      parent,
+      "cydo:Ask",
+      { status: "answered", message: "follow-up-answered" },
+    );
     assert.equal(typeof match.qid, "number");
   },
 );
@@ -1188,11 +1309,13 @@ harnessTest(
         frame.to_tid === parent,
     );
     client.sendMessage(parent, `call ask ${child} deferred-test`);
-    const { match } = await waitForItem(client, parent, "cydo:Ask", {
-      status: "answered",
-      tid: child,
-      message: "deferred-answer-result",
-    });
+    const { match } = await waitForOutcome(
+      client,
+      agentType,
+      parent,
+      "cydo:Ask",
+      { status: "answered", tid: child, message: "deferred-answer-result" },
+    );
     assert.equal(typeof match.qid, "number");
   },
 );
@@ -1267,11 +1390,13 @@ harnessTest(
         event.tool_server === "cydo",
     );
     // master ask-answer.spec.ts:1813
-    const { match } = await waitForItem(client, root, "cydo:Task", {
-      status: "question",
-      message: question,
-      tid: grandchild,
-    });
+    const { match } = await waitForOutcome(
+      client,
+      agentType,
+      root,
+      "cydo:Task",
+      { status: "question", message: question, tid: grandchild },
+    );
     assert.equal(typeof match.qid, "number");
     await client.waitForTurnIdle(root);
     // master ask-answer.spec.ts:1820
@@ -1281,14 +1406,15 @@ harnessTest(
       root,
     );
     client.sendMessage(root, `call answer ${match.qid} skip-level-reply`);
-    const { match: answer } = await waitForItem(
+    const { match: answer } = await waitForOutcome(
       client,
+      agentType,
       grandchild,
       "cydo:Ask",
       { status: "answered", qid: match.qid },
     );
     assert.match(answer.message ?? "", /^skip-level-reply/);
-    await waitForItem(client, root, "cydo:Answer", {
+    await waitForOutcome(client, agentType, root, "cydo:Answer", {
       status: "success",
       tid: child,
     });
@@ -1428,6 +1554,7 @@ harnessTest(
     );
     const { qid, child } = await pendingQuestion(
       client,
+      agentType,
       parent,
       "interleaved question",
     );
@@ -1458,6 +1585,7 @@ harnessTest(
     );
     const { qid, child } = await pendingQuestion(
       client,
+      agentType,
       parent,
       "am I doing this right?",
     );
@@ -1673,6 +1801,7 @@ harnessTest(
     );
     const { child, qid } = await pendingQuestion(
       client,
+      agentType,
       parent,
       "copilot-stop-pending",
     );

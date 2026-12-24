@@ -121,6 +121,7 @@ unittest
 		@property void onPublishedStateChanged(void delegate() callback) {}
 		@property bool alive() { return true; }
 		@property bool backgroundWorkObservable() { return false; }
+		@property bool toolCallWaitUnbounded() { return true; }
 	@property const(BackgroundWork)[] backgroundWork() { return null; }
 	}
 

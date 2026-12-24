@@ -23,7 +23,7 @@ harnessTest(
       agentType,
       `call task test_memory_check check context contains ${framingMarker}`,
     );
-    await expectSubtaskResult(client, tid, "context-check-passed");
+    await expectSubtaskResult(client, agentType, tid, "context-check-passed");
     // The subtask result anchors the parent's turn.
     await client.waitForTurnIdle(tid);
 
@@ -64,7 +64,7 @@ harnessTest(
         `call task test_memory_off check context contains ${framingMarker}`,
       );
 
-      await expectSubtaskResult(client, tid, "context-check-failed");
+      await expectSubtaskResult(client, agentType, tid, "context-check-failed");
     } finally {
       cleanupMemory();
     }
@@ -85,7 +85,7 @@ harnessTest(
         agentType,
         `call task test_memory_check check context contains ${encoded}`,
       );
-      await expectSubtaskResult(client, tid, "context-check-passed");
+      await expectSubtaskResult(client, agentType, tid, "context-check-passed");
       // The subtask result anchors the parent's turn.
       await client.waitForTurnIdle(tid);
 

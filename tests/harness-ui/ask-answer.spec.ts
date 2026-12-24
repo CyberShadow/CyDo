@@ -1,6 +1,18 @@
-import type { TaskCatalogRow, TaskUpdatedMessage } from "../../web/src/protocol";
+import type {
+  TaskCatalogRow,
+  TaskUpdatedMessage,
+} from "../../web/src/protocol";
 import { supportsMcpCallCorrelation } from "../lib/agent";
-import { test, expect, enterSession, sendMessage, taskPane } from "./fixtures";
+import {
+  test,
+  expect,
+  enterSession,
+  sendMessage,
+  taskPane,
+  observeDeliveredOutcomes,
+  waitForDeliveredOutcome,
+  resultsDivider,
+} from "./fixtures";
 import {
   currentMessageList,
   lastTaskTool,
@@ -20,6 +32,7 @@ import {
   observeTaskCreatedEvents,
   observeTaskReloadEvents,
 } from "./ask-answer-helpers";
+import { waitsForCydoCalls } from "../lib/agent";
 import { randomUUID } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -29,13 +42,20 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
   agentType,
 }) => {
   const observedTaskEvents = observeTaskEvents(page);
+  const outcomes = observeDeliveredOutcomes(page);
   const taskCreatedEvents = observeTaskCreatedEvents(page);
   const reloadEvents = observeTaskReloadEvents(page);
   const completedTasks: { tid: number; eventIndex: number }[] = [];
   page.on("websocket", (ws) => {
     ws.on("framereceived", (frame) => {
-      const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskUpdatedMessage, "type">> & { task?: Pick<TaskCatalogRow, "tid" | "status"> };
-      if ((data.type === "task_updated" || data.type === "task_catalog_updated") && data.task?.status === "completed") {
+      const data = JSON.parse(frame.payload.toString()) as Partial<
+        Pick<TaskUpdatedMessage, "type">
+      > & { task?: Pick<TaskCatalogRow, "tid" | "status"> };
+      if (
+        (data.type === "task_updated" ||
+          data.type === "task_catalog_updated") &&
+        data.task?.status === "completed"
+      ) {
         completedTasks.push({
           tid: data.task.tid,
           eventIndex: observedTaskEvents.length,
@@ -50,12 +70,24 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
   await sendMessage(page, 'call task research reply with "initial-result"');
 
   // Wait for the sub-task result to appear (marker text from sub-task).
-  await expect(
-    page
-      .locator('[style*="display: contents"] .message-list')
-      .getByText("initial-result", { exact: true })
-      .last(),
-  ).toBeVisible();
+  if (waitsForCydoCalls(agentType))
+    await expect(
+      page
+        .locator('[style*="display: contents"] .message-list')
+        .getByText("initial-result", { exact: true })
+        .last(),
+    ).toBeVisible();
+  else {
+    await waitForDeliveredOutcome(outcomes, {
+      status: "success",
+      summary: "initial-result",
+    });
+    await expect(resultsDivider(page)).toBeVisible();
+    // agy replied once to Task's immediate return, and again to the results.
+    await expect(
+      currentMessageList(page).getByText("Done.", { exact: true }),
+    ).toHaveCount(2);
+  }
 
   // Wait for the parent's turn to complete (mock responds "Done." after seeing
   // the Task tool result). This ensures the session is in "alive" state before
@@ -158,18 +190,34 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
       tid === 1 &&
       event.type === "item/result" &&
       event.item_id === parentAskItemId,
-    { sinceIndex: parentAskStarted.index + 1 },
+    // agy's Ask returns before the child can answer.
+    {
+      sinceIndex:
+        (waitsForCydoCalls(agentType) ? childAnswerStarted : parentAskStarted)
+          .index + 1,
+    },
   );
   expect(eventText(parentAskResult.event)).toMatch(/"events"\s*:\s*\[/);
-  expect(parseTaskResultItems(parentAskResult.event)).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        status: "answered",
-        tid: childTid,
-        message: "follow-up-answered",
-      }),
-    ]),
-  );
+  if (waitsForCydoCalls(agentType))
+    expect(parseTaskResultItems(parentAskResult.event)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          status: "answered",
+          tid: childTid,
+          message: "follow-up-answered",
+        }),
+      ]),
+    );
+  else {
+    expect(eventText(parentAskResult.event)).toContain(
+      "This call did not wait",
+    );
+    await waitForDeliveredOutcome(outcomes, {
+      status: "answered",
+      tid: childTid!,
+      message: "follow-up-answered",
+    });
+  }
 
   const childAnswerResult = await waitForTaskEvent(
     observedTaskEvents,
@@ -214,12 +262,19 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
   );
 
   // Keep the rendered result assertion separate from the protocol evidence.
-  await expect(
-    page
-      .locator('[style*="display: contents"] .message-list')
-      .getByText("follow-up-answered", { exact: true })
-      .last(),
-  ).toBeVisible();
+  if (waitsForCydoCalls(agentType))
+    await expect(
+      page
+        .locator('[style*="display: contents"] .message-list')
+        .getByText("follow-up-answered", { exact: true })
+        .last(),
+    ).toBeVisible();
+  else
+    await expect(
+      currentMessageList(page).locator(".system-user-label", {
+        hasText: /^Answer to your question \d+ from task/,
+      }),
+    ).toBeVisible();
 
   if (agentType === "claude") {
     await expect
@@ -271,7 +326,9 @@ test("Ask/Answer: child asks parent, parent answers", async ({
   page,
   agentType,
 }) => {
-  const observedTaskResults = observeTaskResultItems(page);
+  const observedTaskResults = waitsForCydoCalls(agentType)
+    ? observeTaskResultItems(page)
+    : observeDeliveredOutcomes(page);
   const observedTaskEvents = observeTaskEvents(page);
 
   await enterSession(page);
@@ -295,12 +352,21 @@ test("Ask/Answer: child asks parent, parent answers", async ({
     page.locator('.sidebar-item[data-tid="1"].active'),
   ).toBeVisible();
 
-  // Wait for question to appear in parent's Task tool result.
+  // Wait for question to appear in parent's Task tool result, or on agy in the
+  // system message that delivers it.
   await expect(
-    page
-      .locator('[style*="display: contents"] .message-list')
-      .getByText("what approach should I use?")
-      .last(),
+    waitsForCydoCalls(agentType)
+      ? currentMessageList(page).getByText("what approach should I use?").last()
+      : currentMessageList(page)
+          .locator(".system-user-message")
+          .filter({
+            has: page.locator(".system-user-heading", {
+              hasText: /^Question from task$/,
+            }),
+          })
+          .locator(".system-user-body", {
+            hasText: "what approach should I use?",
+          }),
   ).toBeVisible();
 
   const questionResult = await waitForTaskResultItem(
@@ -386,7 +452,10 @@ test("Ask/Answer: child asks parent, parent answers", async ({
       .filter({ has: page.locator(".tool-name", { hasText: /^Ask$/ }) });
     await expect(ask).toBeVisible();
     await expect(ask.getByTestId("cydo-call-target-open")).toHaveCount(0);
-    await expect(ask.getByTestId("tool-result")).toHaveCount(0);
+    // agy's Ask has already returned; OpenCode's is still waiting.
+    await expect(ask.getByTestId("tool-result")).toHaveCount(
+      waitsForCydoCalls(agentType) ? 0 : 1,
+    );
   }
 
   await openTask(page, 1);
@@ -416,6 +485,11 @@ test("Ask/Answer: child asks parent, parent answers", async ({
   } else {
     await expect(answerTarget).toHaveCount(0);
   }
+  if (!waitsForCydoCalls(agentType))
+    await waitForDeliveredOutcome(observedTaskResults, {
+      status: "success",
+      tid: 2,
+    });
   await expect(page.locator(".toast-item-error")).toHaveCount(0);
 });
 
@@ -423,7 +497,10 @@ test("Ask/Answer: batch with one completing child and one asking child", async (
   page,
   agentType,
 }) => {
-  const observedTaskResults = observeTaskResultItems(page);
+  const callResults = observeTaskResultItems(page);
+  const observedTaskResults = waitsForCydoCalls(agentType)
+    ? callResults
+    : observeDeliveredOutcomes(page);
 
   await enterSession(page);
 
@@ -451,10 +528,18 @@ test("Ask/Answer: batch with one completing child and one asking child", async (
 
   // Wait for child B's question to appear in parent's result.
   await expect(
-    page
-      .locator('[style*="display: contents"] .message-list')
-      .getByText("what approach should I use?")
-      .last(),
+    waitsForCydoCalls(agentType)
+      ? currentMessageList(page).getByText("what approach should I use?").last()
+      : currentMessageList(page)
+          .locator(".system-user-message")
+          .filter({
+            has: page.locator(".system-user-heading", {
+              hasText: /^Question from task$/,
+            }),
+          })
+          .locator(".system-user-body", {
+            hasText: "what approach should I use?",
+          }),
   ).toBeVisible();
 
   // Wait for the parent's turn to complete after returning the question.
@@ -482,6 +567,26 @@ test("Ask/Answer: batch with one completing child and one asking child", async (
   await expect(
     page.locator('.sidebar-item[data-tid="1"].active'),
   ).toBeVisible();
+  if (!waitsForCydoCalls(agentType)) {
+    // Answer returned at once; both results arrive together afterwards.
+    const answered = await waitForTaskResultItem(
+      callResults,
+      (item) => item["status"] === "complete" && item["qid"] === capturedQid,
+    );
+    expect(answered["tid"]).toBe(3);
+    expect(answered["note"]).toContain("This call did not wait");
+    await expect(resultsDivider(page)).toBeVisible();
+    expect(
+      observedTaskResults
+        .flat()
+        .filter((item) => item["status"] === "success")
+        .map((item) => [item["tid"], item["summary"]]),
+    ).toEqual([
+      [2, "normal-child-done"],
+      [3, expect.any(String)],
+    ]);
+    return;
+  }
   const finalSpecs = page
     .locator(
       '[style*="display: contents"] .message-list .tool-result-container',
@@ -512,22 +617,33 @@ test("Ask/Answer: answer reaches the parent's Ask", async ({
   agentType,
 }) => {
   const events = observeTaskEvents(page);
+  const outcomes = observeDeliveredOutcomes(page);
   await enterSession(page);
 
   // Create a child that completes normally.
   await sendMessage(page, 'call task research reply with "initial-result"');
-  await expect(
-    page
-      .locator('[style*="display: contents"] .message-list')
-      .getByText("initial-result", { exact: true })
-      .last(),
-  ).toBeVisible();
-  await expect(
-    page
-      .locator('[style*="display: contents"] .message-list')
-      .getByText("Done.", { exact: true })
-      .last(),
-  ).toBeVisible();
+  if (waitsForCydoCalls(agentType)) {
+    await expect(
+      page
+        .locator('[style*="display: contents"] .message-list')
+        .getByText("initial-result", { exact: true })
+        .last(),
+    ).toBeVisible();
+    await expect(
+      page
+        .locator('[style*="display: contents"] .message-list')
+        .getByText("Done.", { exact: true })
+        .last(),
+    ).toBeVisible();
+  } else {
+    await waitForDeliveredOutcome(outcomes, {
+      status: "success",
+      summary: "initial-result",
+    });
+    await expect(
+      currentMessageList(page).getByText("Done.", { exact: true }),
+    ).toHaveCount(2);
+  }
 
   // L713's Task call drifts focus to the child. Wait for the corrective
   // focus_hint(child → parent) from delivery of the batch result
@@ -541,6 +657,14 @@ test("Ask/Answer: answer reaches the parent's Ask", async ({
   // The child Answers and then runs a separate Bash tool.
   await sendMessage(page, "call ask 2 deferred-test");
 
+  if (!waitsForCydoCalls(agentType)) {
+    await waitForDeliveredOutcome(outcomes, {
+      status: "answered",
+      tid: 2,
+      message: "deferred-answer-result",
+    });
+    return;
+  }
   await waitForTaskEvent(
     events,
     ({ tid, event }) =>

@@ -60,6 +60,19 @@ Cases listed under "Must be handled" are real and in scope.
 - **Exit is a barrier.** After the process exits and its stdout is drained, no
   more frames arrive; the session files are final.
 
+### Worktree coordination with coverage limits
+
+CyDo admits worktree writers before starting workflow work, delivering inbox events, or allowing a native tool through a supported permission gate. The main checkout is exempt. User actions can start an unadmitted turn. CyDo acquires the worktree before running final checks or sending background-work, unanswered-question and cycle-breaking reminders.
+
+- Native starts on Claude, Codex, Antigravity and Pi lack a host gate. Copilot requests resolved by hooks, OpenCode tools without permission assertions and permission plugins, hooks, compaction, and native agent-to-agent work can bypass admission.
+- A worktree probe in an unadmitted WaitUntil turn can write. UnsandboxedCommand can write from an unadmitted turn or alongside a waiting CyDo call in a concurrent Copilot or OpenCode tool batch.
+- Subprocesses can outlive their tool calls. On harnesses where CyDo cannot observe background work, jobs must stop writing before the task waits or ends its turn. A background snapshot can arrive after the tool result.
+- The sandbox can expose more than the logical worktree key. If a gate-free harness runs native siblings concurrently, these can overlap a waiting CyDo call. The pinned gate-free harnesses serialize such batches.
+- An interrupted turn starts no new tool call. A harness that continues while a CyDo call waits does so in a later model step, after a step boundary it reports.
+- A gated native tool that is already running holds its grant until it settles. If it waits for output from a task queued for its worktree, it can wait until the tool times out or the user interrupts (L6).
+
+See [Worktree lock](worktree-lock.md) for admission rules and other waits.
+
 ## Harness versions and historical data
 
 - **Live communication targets the pinned harness only.** The pin tracks the

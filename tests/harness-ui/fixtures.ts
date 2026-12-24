@@ -6,6 +6,8 @@ import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { test as base, waitForObservedTaskAlive, type AgentType } from "../playwright-fixtures";
 import { withBackend, type BackendAuth, type TestBackend } from "../lib/backend";
 import { defaultBackendDbPath, findTaskSession } from "../lib/history";
+import { systemMessageOutcomes } from "../lib/cydo-outcome";
+import type { TaskEventSeqEnvelope } from "../../web/src/protocol";
 
 export { forkTask } from "../playwright-fixtures";
 
@@ -494,4 +496,63 @@ export function anthropicPromptRequest(matches: (text: string) => boolean): {
   );
   if (!request) throw new Error("No matching Anthropic provider request");
   return request;
+}
+
+export type DeliveredOutcome = Record<string, unknown>;
+
+/**
+ * agy declares `toolCallWaitUnbounded = false`: call outcomes reach a task as
+ * system messages. Collects them in the shape of `observeDeliveredOutcomes`.
+ */
+export function observeDeliveredOutcomes(
+  page: Page,
+  tid = 1,
+): DeliveredOutcome[][] {
+  const outcomes: DeliveredOutcome[][] = [];
+  page.on("websocket", (ws) => {
+    ws.on("framereceived", ({ payload }) => {
+      const data = JSON.parse(payload.toString()) as Partial<
+        Pick<TaskEventSeqEnvelope, "tid" | "event">
+      >;
+      const event = data.event;
+      if (
+        data.tid !== tid ||
+        event?.type !== "item/started" ||
+        event.item_type !== "user_message" ||
+        event.is_replay
+      )
+        return;
+      const content =
+        event.text ??
+        event.content?.map((block) => block.text ?? "").join("") ??
+        "";
+      for (const meta of event.meta ?? []) {
+        const items = systemMessageOutcomes(meta, content);
+        if (items.length) outcomes.push(items);
+      }
+    });
+  });
+  return outcomes;
+}
+
+/** Wait for a delivered outcome, which must arrive exactly once. */
+export async function waitForDeliveredOutcome(
+  outcomes: DeliveredOutcome[][],
+  expected: DeliveredOutcome,
+): Promise<DeliveredOutcome> {
+  const found = () =>
+    outcomes
+      .flat()
+      .filter((item) =>
+        Object.entries(expected).every(([key, value]) => item[key] === value),
+      );
+  await expect.poll(() => found().length).toBe(1);
+  return found()[0]!;
+}
+
+/** The collapsed divider of each batch-results system message. */
+export function resultsDivider(page: Page): Locator {
+  return page
+    .locator('[style*="display: contents"] .message-list .system-user-label')
+    .filter({ hasText: /^Sub-task results$/ });
 }

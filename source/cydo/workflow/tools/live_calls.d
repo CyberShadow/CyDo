@@ -101,10 +101,10 @@ private final class SessionToolCalls
 		held = null;
 	}
 
-	void abandon()
+	void abandon(bool byDriver = false)
 	{
 		foreach (call; admitted[].dup)
-			call.cancellation_.cancel();
+			call.cancellation_.cancel(byDriver);
 	}
 
 	void close()
@@ -228,7 +228,7 @@ final class LiveToolCalls
 	void abandonToolCalls(int tid)
 	{
 		if (auto session = tid in scopes_)
-			(*session).abandon();
+			(*session).abandon(byDriver: true);
 	}
 
 	void toolStarted(int tid, string itemId, ulong generation)

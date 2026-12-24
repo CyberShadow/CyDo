@@ -448,7 +448,7 @@ unittest
 	assert(taskTool.description.canFind(
 		"After restart, in-flight children resume, unfinished batches stay grouped, and unanswered questions "
 		~ "and recovered results return to the inbox."), taskTool.description);
-	assert(taskTool.description.canFind("All children in a batch start before the call waits."),
+	assert(taskTool.description.canFind("Children that share your worktree start once you wait in a CyDo call or end your turn."),
 		taskTool.description);
 	assert(taskTool.description.canFind(
 		"one result per child in request order, with its `tid` and output path when available."),
@@ -467,8 +467,8 @@ unittest
 			"All waiting Task, Ask, Answer and Request calls return together with inbox entries in `events`"),
 			description);
 		assert(description.canFind(
-			"Batches match their Task, and replies match their Ask or Request by qid. "
-			~ "Events go to that call if it is still waiting, or to the oldest waiting call."), description);
+			"Match batches by Task and replies by qid. "
+			~ "Events go to the matching waiting call or the oldest waiter."), description);
 		assert(description.canFind("`result` has status `in_progress`"), description);
 	}
 	assert(askDescription.canFind("Answer that question first and put any clarification you need in the Answer."),

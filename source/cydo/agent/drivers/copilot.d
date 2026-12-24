@@ -44,7 +44,8 @@ import cydo.protocol : stampTurnBoundary, translatedEventAs, translatedEventHead
 	ProcessStderrEvent, SessionContextUsageEvent, SessionStatusEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind,
 	McpServerState, McpServerStatus;
 import cydo.agent.session : unsupportedImageInput, ImageInputCapability, ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, NativeRunHost, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver, McpStatusSession, McpStatusReply;
+	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver, McpStatusSession, McpStatusReply,
+	ToolAdmission, ToolAdmissionRequest, ToolAdmissionSession;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -1479,8 +1480,15 @@ package(cydo) enum copilotHistoryCompactionRefusal = "Copilot history cannot be 
 // CopilotSession — one Copilot session, implementing AgentSession + SdkSessionHandler.
 // ---------------------------------------------------------------------------
 
-class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessionHandler, AbortedToolCallCorrection
+class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessionHandler, AbortedToolCallCorrection,
+	ToolAdmissionSession
 {
+	private ToolAdmission toolAdmission_;
+	@property void onToolAdmission(ToolAdmission callback) { toolAdmission_ = callback; }
+	Promise!void admitTool(ToolAdmissionRequest request)
+	{
+		return toolAdmission_ is null ? resolve() : toolAdmission_(request);
+	}
 	Promise!ModelSpec setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
 	package(cydo) void delegate(string) onLiveHistoryEvent;
@@ -2247,6 +2255,7 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 
 	// Not tracked.
 	@property bool backgroundWorkObservable() { return false; }
+	@property bool toolCallWaitUnbounded() { return true; }
 	@property const(BackgroundWork)[] backgroundWork()
 	{
 		return null;
@@ -2852,6 +2861,12 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 	{
 		foreach (row; rows)
 		{
+			if (translatedEventHead(row.translated).type == "item/started")
+			{
+				auto item = translatedEventAs!ItemStartedEvent(row.translated);
+				row.toolStartRequiresAdmission = item.item_type == "tool_use"
+					&& item.tool_server != "cydo" && item.name != "task";
+			}
 			if (row.turnBoundary.anchor.length)
 				scopeContentChanged = true;
 			output_.publish(row);
@@ -6953,13 +6968,13 @@ unittest
 	owner.registerSession("permission-test", session);
 	session.onSessionStarted("model", "/work");
 
-	void sendPermissionEvent()
+	void sendPermissionEvent(string data = `{"requestId":"permission-id","resolvedByHook":false}`)
 	{
 		SdkSessionEventParams params;
 		params.sessionId = "permission-test";
 		params.event.id = "event";
 		params.event.type = "permission.requested";
-		params.event.data = jsonParse!(typeof(params.event.data))(`{"requestId":"permission-id","resolvedByHook":false}`);
+		params.event.data = jsonParse!(typeof(params.event.data))(data);
 		JsonRpcRequest event;
 		event.method = "session.event";
 		event.params = jsonParse!(typeof(event.params))(toJson(params));
@@ -6967,9 +6982,8 @@ unittest
 		drainNextTicksAndDueTimers();
 	}
 
-	void expectPermission(string expected)
+	void expectPermissionReply(string expected)
 	{
-		sendPermissionEvent();
 		auto request = connection.takeRequest("session.permissions.handlePendingPermissionRequest");
 		auto payload = jsonParse!HandlePermissionRequestParams(toJson(request.params));
 		assert(payload.sessionId == "permission-test" && payload.requestId == "permission-id");
@@ -6985,12 +6999,37 @@ unittest
 	sendPermissionEvent();
 	assert(connection.sentMessages.length == 0);
 	session.replayMode = false;
-	expectPermission("approve-once");
+	sendPermissionEvent();
+	expectPermissionReply("approve-once");
+	Promise!void pending;
+	session.onToolAdmission = (request) {
+		assert(request.toolUseId == "native-id");
+		return pending = new Promise!void;
+	};
+	enum nativePermission = `{"requestId":"permission-id","permissionRequest":{"kind":"write","toolCallId":"native-id"}}`;
+	sendPermissionEvent(nativePermission);
+	assert(pending !is null && connection.sentMessages.length == 0);
+	pending.fulfill();
+	drainNextTicksAndDueTimers();
+	expectPermissionReply("approve-once");
+
+	pending = null;
+	sendPermissionEvent(`{"requestId":"permission-id","permissionRequest":{"kind":"mcp","serverName":"cydo","toolCallId":"ask-id"}}`);
+	expectPermissionReply("approve-once");
+	assert(pending is null);
+
 	enum denied = "denied-no-approval-rule-and-could-not-request-from-user";
+	sendPermissionEvent(nativePermission);
+	assert(pending !is null && connection.sentMessages.length == 0);
 	session.beginEnding(EndingCause.requested, "Ending for test");
-	expectPermission(denied);
+	pending.fulfill();
+	drainNextTicksAndDueTimers();
+	expectPermissionReply(denied);
+	sendPermissionEvent();
+	expectPermissionReply(denied);
 	owner.unregisterSession("permission-test");
-	expectPermission(denied);
+	sendPermissionEvent();
+	expectPermissionReply(denied);
 }
 
 @("Copilot reap precedes retained stdout EOF and notifies once")
@@ -9373,6 +9412,19 @@ unittest
 		drainNextTicksAndDueTimers();
 		assert(test.order == ["exit"] && test.rejections.length == 1);
 	}
+}
+
+@("Copilot process death settles the unanswered and the queued send")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotEchoOrder(false);
+	test.submit("next", "next-nonce");
+	assert(test.order.length == 0 && test.rejections.length == 0);
+	test.confirmedExit(137);
+	drainNextTicksAndDueTimers();
+	assert(test.order == ["exit"] && test.rejections.length == 2);
 }
 
 version (unittest) private void queueCopilotSuccessorAfterTerminal(TestCopilotEchoOrder test, bool warning)

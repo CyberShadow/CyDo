@@ -20,7 +20,8 @@ import cydo.foundation.json : SerializedObject;
 private alias SO = SerializedObject!(immutable char);
 import ae.utils.promise : Promise, reject, resolve;
 
-import cydo.agent.session : EndingCause, StartupEndingHold;
+import cydo.agent.session : EndingCause, StartupEndingHold, ToolAdmissionCancellation,
+	ToolAdmissionRequest, ToolAdmissionSession;
 import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, FramingMode, ProcessEnding, ReadinessQueue,
 	SpawnInvocation, ProcessPurpose, scheduleOwnerExit;
 
@@ -156,8 +157,10 @@ private class SdkServerRouter : ISdkServer
 				? Nullable!SdkPermissionResult(SdkPermissionResult.denied)
 				: (*session).permissionEventDecision();
 			if (!decision.isNull)
-				server.respondToPermissionEvent(params.sessionId, params.event.data, decision.get);
+				server.respondToPermissionEvent(params.sessionId, params.event, decision.get);
 		}
+		else if (params.event.type == "permission.completed")
+			server.withdrawPermissionEvent(params.sessionId, params.event.data);
 		if (session !is null && (!params.event.ephemeral || params.event.type != "permission.requested"))
 			(*session).handleEvent(params.event);
 		return resolve();
@@ -507,27 +510,77 @@ class SdkProcess
 	}
 
 	/// Respond to the event-based permission request while the SDK is writable.
-	private void respondToPermissionEvent(string sessionId, SO data, SdkPermissionResult result)
+	private ToolAdmissionCancellation[string] pendingPermissionAdmissions_;
+
+	private void withdrawPermissionEvent(string sessionId, SO data)
+	{
+		@JSONPartial static struct Completed { string requestId; }
+		auto id = sessionId ~ ":" ~ jsonParse!Completed(data.toJson()).requestId;
+		if (auto pending = id in pendingPermissionAdmissions_)
+		{
+			auto cancellation = *pending;
+			pendingPermissionAdmissions_.remove(id);
+			cancellation.cancel();
+		}
+	}
+
+	private void respondToPermissionEvent(string sessionId, SdkEvent event, SdkPermissionResult result)
 	{
 		if (state_ != State.ready || inputClosed)
 			return;
 		@JSONPartial static struct Request
 		{
+			@JSONPartial static struct Permission
+			{
+				string kind, toolCallId, serverName;
+			}
 			string requestId;
 			bool resolvedByHook;
+			Permission permissionRequest;
 		}
 		Request req;
-		try req = jsonParse!Request(data.toJson());
+		try req = jsonParse!Request(event.data.toJson());
 		catch (Exception) return;
 		if (req.requestId.length == 0 || req.resolvedByHook)
 			return;
 
-		sendRequest("session.permissions.handlePendingPermissionRequest",
-			toJson(HandlePermissionRequestParams(sessionId, req.requestId, result)))
-			.then((JsonRpcResponse) {}, (Exception e) {
-				import std.logger : warningf;
-				warningf("Copilot permission response failed: %s", e.msg);
-			}).ignoreResult();
+		void reply(SdkPermissionResult decision)
+		{
+			if (state_ != State.ready || inputClosed)
+				return;
+			sendRequest("session.permissions.handlePendingPermissionRequest",
+				toJson(HandlePermissionRequestParams(sessionId, req.requestId, decision)))
+				.then((JsonRpcResponse) {}, (Exception e) {
+					import std.logger : warningf;
+					warningf("Copilot permission response failed: %s", e.msg);
+				}).ignoreResult();
+		}
+		auto route = sessions.get(sessionId, null);
+		auto gate = cast(ToolAdmissionSession) route;
+		auto permission = req.permissionRequest;
+		if (result.kind != "approve-once" || gate is null || !permission.toolCallId.length
+			|| (permission.kind == "mcp" && permission.serverName == "cydo"))
+		{
+			reply(result);
+			return;
+		}
+		auto id = sessionId ~ ":" ~ req.requestId;
+		auto cancellation = new ToolAdmissionCancellation;
+		pendingPermissionAdmissions_[id] = cancellation;
+		gate.admitTool(ToolAdmissionRequest(permission.toolCallId, event.agentId, cancellation)).then({
+			if (!pendingPermissionAdmissions_.remove(id))
+				return;
+			auto current = sessions.get(sessionId, null);
+			auto currentDecision = current is route && !current.inputClosed && !inputClosed && state_ == State.ready
+				&& cancellation.maySend()
+				? current.permissionEventDecision().get : SdkPermissionResult.denied;
+			if (currentDecision.kind != "approve-once")
+				cancellation.cancel();
+			reply(currentDecision);
+		}, (Exception) {
+			if (pendingPermissionAdmissions_.remove(id))
+				reply(SdkPermissionResult.denied);
+		}).ignoreResult();
 	}
 
 	/// Send a JSON-RPC request, returning a promise for the response.

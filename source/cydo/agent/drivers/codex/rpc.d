@@ -769,6 +769,7 @@ struct McpServerConfig
 	uint tool_timeout_sec;
 	bool required;
 	string default_tools_approval_mode;
+	bool supports_parallel_tool_calls;
 }
 
 unittest

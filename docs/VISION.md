@@ -146,6 +146,7 @@ the parent can adopt the result without conflicts in the main tree.
 
 - Create git worktrees on task spawn, pass working directory to agent session
 - Include worktree path and branch in sub-task result for parent to adopt changes
+- Schedule CyDo-initiated work and supported native tool starts so tasks sharing a worktree take turns. See [Worktree lock](worktree-lock.md).
 
 ### 8. Continuations
 

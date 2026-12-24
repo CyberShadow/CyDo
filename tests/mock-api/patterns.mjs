@@ -1,7 +1,13 @@
 // Shared pattern matching module for mock API servers.
 // Imported by server.mjs (Claude/Codex) and copilot-proxy.mjs (Copilot).
 
-import { existsSync, watch } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  readFileSync,
+  watch,
+  writeFileSync,
+} from "node:fs";
 
 const historyResumePrefix = "History resume prefix";
 const historyResumeChunks = [" é😀", ' "quoted" \\ path\n', "second line"];
@@ -27,6 +33,84 @@ export function holdHistoryResume(stream, writeDelta, finish) {
     for (const chunk of historyResumeChunks) writeDelta(chunk);
     holdResponseUntilFile(stream, "history-resume-end.release", finish);
   });
+}
+
+// An intent with `holdFile` is answered only once that workspace file exists,
+// which keeps the requesting turn open while a test observes it.
+export function respondUnlessHeld(stream, intent, respond) {
+  if (!intent.holdFile) return respond();
+  if (!intent.recordWorktreeInterval)
+    return holdResponseUntilFile(stream, intent.holdFile, respond);
+  const interval = `/tmp/cydo-test-workspace/${intent.holdFile}.interval`;
+  if (!existsSync(interval)) writeFileSync(interval, `${Date.now()}\n`);
+  holdResponseUntilFile(stream, intent.holdFile, () => {
+    if (readFileSync(interval, "utf8").trim().includes("\n") === false)
+      appendFileSync(interval, `${Date.now()}\n`);
+    respond();
+  });
+}
+
+// Worktree lock fixtures: several calls in one model response.
+function matchWorktreeLockPattern(prompt) {
+  const workspace = "/tmp/cydo-test-workspace";
+  // An Ask to a task sharing the worktree beside a native write. `writes`
+  // names the written file for Copilot, which uses its create tool instead of
+  // a shell.
+  let match = /^mixed calls (ask|shell)-first (\d+) (\S+) (\S+)$/.exec(prompt);
+  if (match) {
+    const [, first, tid, release, marker] = match;
+    const ask = {
+      name: "mcp__cydo__Ask",
+      input: { tid: Number(tid), message: `held-answer ${release}` },
+    };
+    const writes = `${workspace}/${marker}`;
+    const shell = {
+      name: "Bash",
+      input: {
+        command: /^mixed-(ask|shell)\.release$/.test(release)
+          ? `{ date +%s%N; date +%s%N; } > '${writes}'`
+          : `touch '${writes}'`,
+        description: "Write the marker",
+      },
+      writes,
+    };
+    return {
+      type: "mixed_calls",
+      tool_calls: first === "ask" ? [ask, shell] : [shell, ask],
+    };
+  }
+
+  // Three of Copilot's built-in file tools in one response.
+  match = /^use builtin file tools (\S+)$/.exec(prompt);
+  if (match) {
+    const [, directory] = match;
+    return {
+      type: "mixed_calls",
+      tool_calls: [
+        { name: "view", input: { path: `${directory}/view.txt` } },
+        {
+          name: "create",
+          input: { path: `${directory}/create.txt`, file_text: "created\n" },
+        },
+        {
+          name: "edit",
+          input: {
+            path: `${directory}/edit.txt`,
+            old_str: "before",
+            new_str: "after",
+          },
+        },
+      ],
+    };
+  }
+
+  match = /^use builtin create (\S+)$/.exec(prompt);
+  if (match)
+    return {
+      type: "builtin_tool",
+      name: "create",
+      input: { path: match[1], file_text: "created\n" },
+    };
 }
 
 export const waitForBackgroundCommandsRelease =
@@ -188,6 +272,8 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
 
   const framing = taskFraming.exec(userText);
   const prompt = conversationPrompt(userText);
+  const worktreeLock = matchWorktreeLockPattern(prompt.trim());
+  if (worktreeLock) return worktreeLock;
   const spawnThenWait = prompt
     .trim()
     .match(/^spawn child then wait(?:\s+([\s\S]+))?$/);
@@ -265,6 +351,17 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
   // messages in SYSTEM tags. Extract qid from the subject and respond with Answer.
   {
     let m = userText.match(
+      /\[SYSTEM: (?:Follow-up question from parent task|Question from task \d+) \(qid=(\d+)\)\][\s\S]*held-answer (\S+)/,
+    );
+    if (m)
+      return {
+        type: "tool_call",
+        name: "mcp__cydo__Answer",
+        input: { qid: parseInt(m[1]), message: "held-answer-done" },
+        holdFile: m[2],
+        recordWorktreeInterval: /^mixed-(ask|shell)\.release$/.test(m[2]),
+      };
+    m = userText.match(
       /\[SYSTEM: Follow-up question from parent task \(qid=(\d+)\)\][\s\S]*deferred-test/,
     );
     if (m)
@@ -1042,6 +1139,15 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
       input: { command: "printf post-tool-result" },
     };
   }
+
+  match = userText.match(/hold reply ([\w.-]+)/i);
+  if (match)
+    return {
+      type: "text",
+      text: "held-reply-done",
+      holdFile: match[1],
+      recordWorktreeInterval: match[1] === "first-activity.release",
+    };
 
   // "stall session" → keep LLM connection open without completing
   if (/stall session/i.test(userText)) return { type: "stall" };

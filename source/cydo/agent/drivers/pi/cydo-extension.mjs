@@ -85,6 +85,7 @@ export default async function (pi) {
         label: name,
         description,
         exposure: "model-only",
+        executionMode: "sequential",
         parameters: inputSchema,
         async execute(toolCallId, args, signal) {
           const result = await request(

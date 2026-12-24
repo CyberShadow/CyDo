@@ -18,6 +18,7 @@ import {
   historyResumeText,
   holdHistoryResume,
   holdResponseUntilFile,
+  respondUnlessHeld,
   stallOnFollowupMarker,
   expectToolErrorMarker,
   waitForBackgroundCommandsRelease,
@@ -1727,11 +1728,13 @@ function handleResponses(req, res) {
       });
       // Do NOT call res.end() — connection stays open until the process is killed.
     } else if (intent.type === "text") {
-      oaiStreamTextResponse(
-        res,
-        intent.text,
-        intent.totalTokens,
-        intent.reasoningSummary,
+      respondUnlessHeld(res, intent, () =>
+        oaiStreamTextResponse(
+          res,
+          intent.text,
+          intent.totalTokens,
+          intent.reasoningSummary,
+        ),
       );
     } else if (intent.type === "text_then_tool") {
       oaiStreamFunctionCallResponse(
@@ -1765,6 +1768,17 @@ function handleResponses(req, res) {
       // deferral mechanism is exercised even with a single Answer call.
       const first = intent.tool_calls[0];
       oaiStreamFunctionCallResponse(res, first.name, first.input);
+    } else if (intent.type === "mixed_calls") {
+      const calls = intent.tool_calls.map(({ name, input }) =>
+        name === "Bash"
+          ? { name: "exec_command", input: { cmd: input.command } }
+          : { name, input },
+      );
+      oaiStreamMultiFunctionCallResponse(
+        res,
+        calls.map(({ name }) => name),
+        calls.map(({ input }) => input),
+      );
     } else if (intent.type === "autonomous_compaction_switchmode") {
       oaiStreamFunctionCallResponse(
         res,
@@ -1778,7 +1792,9 @@ function handleResponses(req, res) {
       oaiStreamWebSearchCallResponse(res, intent.query, [intent.query]);
     } else {
       // tool_call — names are already correct for the OpenAI/Codex protocol
-      oaiStreamFunctionCallResponse(res, intent.name, intent.input);
+      respondUnlessHeld(res, intent, () =>
+        oaiStreamFunctionCallResponse(res, intent.name, intent.input),
+      );
     }
   });
 }
@@ -2618,7 +2634,9 @@ function handleMessages(req, res) {
         );
       });
     } else if (intent.type === "text") {
-      streamTextResponse(res, intent.text, model);
+      respondUnlessHeld(res, intent, () =>
+        streamTextResponse(res, intent.text, model),
+      );
     } else if (intent.type === "text_then_tool") {
       streamToolUseResponse(res, "Bash", intent.input, model, intent.text);
     } else if (intent.type === "narration") {
@@ -2636,7 +2654,10 @@ function handleMessages(req, res) {
         description: "Running command",
       }));
       streamMultiToolUseResponse(res, toolNames, inputs, model);
-    } else if (intent.type === "multi_tool_call") {
+    } else if (
+      intent.type === "multi_tool_call" ||
+      intent.type === "mixed_calls"
+    ) {
       const toolNames = intent.tool_calls.map((tc) => tc.name);
       const inputs = intent.tool_calls.map((tc) => tc.input);
       streamMultiToolUseResponse(res, toolNames, inputs, model);
@@ -2697,7 +2718,9 @@ function handleMessages(req, res) {
         toolName = "Read";
         input = { file_path: intent.input.path };
       }
-      streamToolUseResponse(res, toolName, input, model);
+      respondUnlessHeld(res, intent, () =>
+        streamToolUseResponse(res, toolName, input, model),
+      );
     }
   });
 }
@@ -3025,7 +3048,10 @@ function handleGeminiGenerateContent(req, res) {
         });
         return;
       }
-      send([{ text: "Done." }]);
+      const release = userText?.match(/hold-after-result ([\w.-]+)/)?.[1];
+      respondUnlessHeld(res, { holdFile: release }, () =>
+        send([{ text: "Done." }]),
+      );
       return;
     }
 
@@ -3155,7 +3181,9 @@ function handleGeminiGenerateContent(req, res) {
       return;
     }
     if (intent.type === "text") {
-      send([{ text: intent.text }], intent.totalTokens);
+      respondUnlessHeld(res, intent, () =>
+        send([{ text: intent.text }], intent.totalTokens),
+      );
       return;
     }
     if (intent.type === "narration") {
@@ -3184,7 +3212,7 @@ function handleGeminiGenerateContent(req, res) {
       send(parts);
       return;
     }
-    if (intent.type === "multi_tool_call") {
+    if (intent.type === "multi_tool_call" || intent.type === "mixed_calls") {
       const parts = intent.tool_calls.map((tc) => {
         const mapped = mapGeminiToolCall(
           tc.name,
@@ -3247,16 +3275,18 @@ function handleGeminiGenerateContent(req, res) {
         workspaceDir,
         declaredTools,
       );
-      send([
-        ...(intent.type === "text_then_tool" ? [{ text: intent.text }] : []),
-        {
-          functionCall: {
-            id: nextCallId(),
-            name: mapped.name,
-            args: mapped.args,
+      respondUnlessHeld(res, intent, () =>
+        send([
+          ...(intent.type === "text_then_tool" ? [{ text: intent.text }] : []),
+          {
+            functionCall: {
+              id: nextCallId(),
+              name: mapped.name,
+              args: mapped.args,
+            },
           },
-        },
-      ]);
+        ]),
+      );
       return;
     }
 

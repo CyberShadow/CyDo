@@ -1461,6 +1461,7 @@
             ./tests/lib/agent.ts
             ./tests/lib/backend.ts
             ./tests/lib/config.ts
+            ./tests/lib/cydo-outcome.ts
             ./tests/lib/history.ts
             ./tests/lib/history-wire.ts
             ./tests/playwright-fixtures.ts

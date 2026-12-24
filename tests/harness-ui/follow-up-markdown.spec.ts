@@ -1,8 +1,16 @@
-import { test, expect, enterSession, sendMessage } from "./fixtures";
+import {
+  test,
+  expect,
+  enterSession,
+  sendMessage,
+  observeDeliveredOutcomes,
+  waitForDeliveredOutcome,
+} from "./fixtures";
 import {
   observeTaskReloadEvents,
   retainCompletedChildHistory,
 } from "./ask-answer-helpers";
+import { waitsForCydoCalls } from "../lib/agent";
 import type { Page } from "./fixtures";
 import type { AgnosticEvent, TaskEventEnvelope } from "../../web/src/protocol";
 
@@ -16,6 +24,7 @@ test("Follow-up from parent renders body as Markdown (live and after reload)", a
 }) => {
   const events = observeTaskEvents(page);
   const reloadEvents = observeTaskReloadEvents(page);
+  const outcomes = observeDeliveredOutcomes(page);
   await enterSession(page);
 
   // Create a sub-task that completes normally.
@@ -33,7 +42,15 @@ test("Follow-up from parent renders body as Markdown (live and after reload)", a
       event.type === "item/result" &&
       event.item_id === taskStarted.event.item_id,
   );
-  expect(eventJson(taskResult.event)).toContain("initial-result");
+  if (waitsForCydoCalls(agentType))
+    expect(eventJson(taskResult.event)).toContain("initial-result");
+  else {
+    expect(eventJson(taskResult.event)).toContain("This call did not wait");
+    await waitForDeliveredOutcome(outcomes, {
+      status: "success",
+      summary: "initial-result",
+    });
+  }
 
   // Select the parent and wait for its turn to complete before asking.
   await selectTask(page, 1);
@@ -43,6 +60,13 @@ test("Follow-up from parent renders body as Markdown (live and after reload)", a
       .getByText("Done.", { exact: true })
       .last(),
   ).toBeVisible();
+  // agy replies once to Task's immediate return, and again to the results.
+  if (!waitsForCydoCalls(agentType))
+    await expect(
+      page
+        .locator('[data-tid="1"] .message-list')
+        .getByText("Done.", { exact: true }),
+    ).toHaveCount(2);
 
   await retainCompletedChildHistory(page, 2, "initial-result", reloadEvents);
 
@@ -76,7 +100,14 @@ test("Follow-up from parent renders body as Markdown (live and after reload)", a
       event.type === "item/result" &&
       event.item_id === askStarted.event.item_id,
   );
-  expect(eventJson(askResult.event)).toContain("follow-up-answered");
+  if (waitsForCydoCalls(agentType))
+    expect(eventJson(askResult.event)).toContain("follow-up-answered");
+  else
+    await waitForDeliveredOutcome(outcomes, {
+      status: "answered",
+      tid: 2,
+      message: "follow-up-answered",
+    });
 
   // Navigate to the child task and verify Markdown rendering.
   await selectTask(page, 2);
