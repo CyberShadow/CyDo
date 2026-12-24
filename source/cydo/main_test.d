@@ -97,9 +97,10 @@ private string[string] startupEnvironment()
 	return env;
 }
 
+// Kill the process group on timeout, since startup defers SIGTERM.
 private typeof(execute(["true"])) runCydoServer(string cli, string[string] env)
 {
-	return execute(["timeout", hangTimeout.total!"seconds".to!string, "bash", "-c", "exec \"$1\" server 2>&1", "cydo", cli],
+	return execute(["timeout", "--signal=KILL", hangTimeout.total!"seconds".to!string, "bash", "-c", "exec \"$1\" server 2>&1", "cydo", cli],
 		env, Config.newEnv);
 }
 
@@ -306,7 +307,7 @@ unittest // A Unix listener starts without any extra authentication settings.
 				"$1" open 2>&1
 				test "$?" -eq 1
 			`;
-			auto result = execute(["timeout", hangTimeout.total!"seconds".to!string, "bash", "-c", waitForSocket, "cydo", cli, socketPath],
+			auto result = execute(["timeout", "--signal=KILL", hangTimeout.total!"seconds".to!string, "bash", "-c", waitForSocket, "cydo", cli, socketPath],
 				env, Config.newEnv);
 			assert(result.status == 0, result.output);
 			assert(result.output.canFind("No password is set") == !disabled, result.output);
@@ -609,7 +610,7 @@ unittest // First startup uses private directories under a user-private-group um
 				XDG_DATA_HOME="$3" "$1" passwd <<< 'different data dir'
 				"$1" passwd <<< 'test password'
 			`;
-			auto result = execute(["timeout", hangTimeout.total!"seconds".to!string, "bash", "-c", launch, "cydo", cli,
+			auto result = execute(["timeout", "--signal=KILL", hangTimeout.total!"seconds".to!string, "bash", "-c", launch, "cydo", cli,
 				buildPath(control, "control.sock"), buildPath(root, "other-data")], env, Config.newEnv);
 			assert(result.status == 0, result.output);
 			assert((getAttributes(runtime) & octal!7777) == octal!700);
@@ -843,10 +844,57 @@ unittest
 					sleep 0.05
 				done
 			`;
-			auto result = execute(["timeout", hangTimeout.total!"seconds".to!string,
+			auto result = execute(["timeout", "--signal=KILL", hangTimeout.total!"seconds".to!string,
 				"bash", "-c", launch, "cydo", cli, buildPath(root, "cydo", "control", "control.sock")],
 				env, Config.newEnv);
 			assert(result.status == 0, result.output);
 			assert(result.output.canFind("NOTICE [legacy_task_dirs]") == !pinned, result.output);
 		});
+}
+
+@("SIGTERM during startup shuts the server down gracefully")
+unittest
+{
+	if (!externalTestsEnabled("SIGTERM during startup shuts the server down gracefully"))
+		return;
+	import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
+	import std.exception : errnoEnforce;
+	import std.file : rename, symlink, write;
+	import std.string : toStringz;
+
+	import cydo.auth.credential : hashPassword, saveCredential;
+
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto defs = repositoryTestPath("defs");
+	withInitCliFixture((string root) {
+		symlink(defs, "defs");
+		auto configDir = buildPath(root, ".config", "cydo");
+		mkdirRecurse(configDir);
+		write(configPath(configDir), "workspaces: {}\n"
+			~ "sandbox: {isolate_filesystem: false, isolate_processes: false}\n");
+
+		auto passwordPath = buildPath(root, "data-home", "cydo", "password.json");
+		auto savedPasswordPath = buildPath(root, "saved-password.json");
+		auto credential = hashPassword("test password");
+		saveCredential(credential, passwordPath);
+		rename(passwordPath, savedPasswordPath);
+		errnoEnforce(mkfifo(passwordPath.toStringz, S_IRUSR | S_IWUSR) == 0, passwordPath);
+
+		auto env = startupEnvironment();
+		env["CYDO_LISTEN_SOCKET"] = "http.sock";
+		env["TMPDIR"] = root;
+		enum launch = `
+			"$1" server 2>&1 &
+			pid=$!
+			exec 3> "$2"      # returns once the server has opened the credential
+			kill "$pid"
+			cat "$3" >&3
+			exec 3>&-
+			wait "$pid"
+		`;
+		auto result = execute(["timeout", "--signal=KILL", hangTimeout.total!"seconds".to!string,
+			"bash", "-c", launch, "cydo", cli, passwordPath, savedPasswordPath], env, Config.newEnv);
+		assert(result.status == 0, "Server exit status " ~ result.status.to!string ~ "\n" ~ result.output);
+		assert(result.output.canFind("shutdown() complete"), result.output);
+	});
 }

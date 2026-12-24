@@ -538,8 +538,8 @@ static:
 		// The SChannel identity imports a machine key that only this release deletes.
 		scope (exit) app.releaseTlsContext();
 		auto shutdown = new ShutdownController(&app.shutdown, &app.forceKillAgents);
-		app.start(databaseDurability(), noResumeTasks.value, shutdown);
-
+		// Startup resumes agents, so accept shutdown requests before it begins.
+		// The event loop dispatches them once startup has finished.
 		onShutdownRequested(shutdown);
 		version (Windows) scope (exit)
 		{
@@ -547,6 +547,7 @@ static:
 
 			removeShutdownConsoleHandler();
 		}
+		app.start(databaseDurability(), noResumeTasks.value, shutdown);
 		socketManager.loop();
 	}
 

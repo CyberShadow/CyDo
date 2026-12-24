@@ -242,6 +242,8 @@ them. If an agent stalls during shutdown, run
 `systemctl --user kill --kill-whom=main --signal=SIGTERM cydo.service`
 to send the second signal and have CyDo force-kill the remaining agents.
 
+A signal that arrives while CyDo is starting takes effect once startup has finished.
+
 When signalling CyDo directly, send SIGTERM to the backend PID only.
 
 ## Waiting for a task in a shell
