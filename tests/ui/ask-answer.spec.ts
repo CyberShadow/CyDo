@@ -128,7 +128,7 @@ test("Ask/Answer: two children asking simultaneously are queued", async ({
   ).toBeVisible();
 
   // Answer the second child using the observed qid.
-  const selectionHistory = await observeSelectionHistory(page);
+  const selectionHistory = observeSelectionHistory(page);
   await sendMessage(page, `call answer ${secondQid} answer two`);
 
   await waitForTaskResultItem(

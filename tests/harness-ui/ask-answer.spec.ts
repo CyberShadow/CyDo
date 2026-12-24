@@ -44,7 +44,7 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
     });
   });
   await enterSession(page);
-  const selectionHistory = await observeSelectionHistory(page);
+  const selectionHistory = observeSelectionHistory(page);
 
   // Create a sub-task that completes normally.
   await sendMessage(page, 'call task research reply with "initial-result"');

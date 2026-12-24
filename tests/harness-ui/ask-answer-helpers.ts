@@ -8,7 +8,7 @@ import type {
   TaskReloadMessage,
 } from "../../web/src/protocol";
 import { expect, sendMessage } from "./fixtures";
-import type { Locator, Page } from "@playwright/test";
+import type { Frame, Locator, Page } from "@playwright/test";
 import { getCydoTaskResultItems } from "../../web/src/toolResultFields";
 import type { ToolResultContent } from "../../web/src/types";
 export type TaskResultItem = Record<string, unknown>;
@@ -329,36 +329,19 @@ export async function sidebarTids(page: Page): Promise<number[]> {
   );
 }
 
-export async function observeSelectionHistory(page: Page) {
-  const history = await page.evaluateHandle(() => {
-    const tids: string[] = [];
-    const record = () => {
-      const tid = document.querySelector<HTMLElement>(".sidebar-item.active")
-        ?.dataset.tid;
-      if (tid && tid !== tids.at(-1)) tids.push(tid);
-    };
-    record();
-    const observer = new MutationObserver(record);
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["class"],
-    });
-    return { observer, tids };
-  });
+export function observeSelectionHistory(page: Page) {
+  const tids: number[] = [];
+  const record = (frame: Frame) => {
+    if (frame !== page.mainFrame()) return;
+    const match = new URL(frame.url()).pathname.match(/\/task\/(\d+)$/);
+    if (match) tids.push(Number(match[1]));
+  };
+  page.on("framenavigated", record);
   return {
-    async returnedFrom(childTid: number | null | undefined) {
-      const returned = await history.evaluate(
-        ({ observer, tids }, childTid) => {
-          const child = tids.indexOf(String(childTid));
-          const returned = child >= 0 && tids.slice(child + 1).includes("1");
-          if (returned) observer.disconnect();
-          return returned;
-        },
-        childTid,
-      );
-      if (returned) await history.dispose();
+    returnedFrom(childTid: number | null | undefined) {
+      const child = tids.findIndex((tid) => tid === childTid);
+      const returned = child >= 0 && tids.includes(1, child + 1);
+      if (returned) page.off("framenavigated", record);
       return returned;
     },
   };
