@@ -3783,7 +3783,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		}
 		auto prompt = PermissionPrompt(envelope.request.tool_use_id,
 			envelope.request.tool_name, ownJson(envelope.request.input),
-			escalation == PermissionEscalation.policyAsk ? null : envelope.request.decision_reason,
+			envelope.request.decision_reason,
 			allowForSession: false, denyReason: true);
 		permissionRequestHandler_(prompt, escalation).then((string decision) {
 			// Withdrawn or process exited while the decision was pending.
@@ -6811,7 +6811,13 @@ unittest
 		~ `{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_3",`
 		~ `"input":{},"decision_reason_type":"hook","decision_reason":"The CyDo permission policy asks a person"}}`);
 	assert(escalations[2] == PermissionEscalation.policyAsk);
-	assert(requests[2].reason is null);
+	assert(requests[2].reason == "The CyDo permission policy asks a person");
+	session.translateLiveLine(`{"type":"control_request","request_id":"req-4","request":`
+		~ `{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_4",`
+		~ `"input":{},"decision_reason_type":"hook","decision_reason":"Settings hook asks a person",`
+		~ `"decision_reason_hook_event":"PreToolUse","decision_reason_hook_source":"settings"}}`);
+	assert(escalations[3] == PermissionEscalation.policyAsk);
+	assert(requests[3].reason == "Settings hook asks a person");
 
 	session.translateLiveLine(`{"type":"control_cancel_request","request_id":"req-other"}`);
 	assert(withdrawn.length == 0);

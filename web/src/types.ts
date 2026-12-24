@@ -392,7 +392,7 @@ export interface PermissionPromptState {
   toolName: string;
   tool_server?: string;
   input: Record<string, unknown>;
-  /** Why the agent's own safety checks flag the call, if they do. */
+  /** Why the call was put to a person, if stated. */
   reason?: string;
   /** When CyDo denies the call unanswered (Unix ms); absent: never. */
   expiresAt?: number;

@@ -85,8 +85,8 @@ struct PermissionPrompt
 	string toolUseId;
 	string toolName;
 	OwnedJSONFragment input;
-	/// Why the agent's safety checks or the tool put the call to a person.
-	/// Empty when the policy asks.
+	/// Why the call was put to a person, in the agent's or the tool's words.
+	/// Empty when none is given.
 	string reason;
 	string toolServer;
 	string toolSource;
