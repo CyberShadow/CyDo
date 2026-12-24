@@ -407,6 +407,11 @@ function anthropicTool(res, name, input) {
             newString: input.new_string,
           },
         };
+      case "forms_run":
+      case "execute":
+      case "question":
+      case "websearch":
+      case "fx_elicit":
       case "verify_askform":
         return { name, input };
       default:

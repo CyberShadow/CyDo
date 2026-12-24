@@ -4,14 +4,15 @@
 // exactly as the server received it, so tests assert on the server's view.
 //
 // Tools:
-//   elicit {params, cancelWhen?, completeWhen?}
+//   elicit {params, cancelWhen?, completeWhen?, finishWhen?}
 //     sends elicitation/create with `params` verbatim and returns the reply.
+//     An array of params opens multiple requests before waiting for replies.
 //     The *When options are file paths: once one exists, the server withdraws
-//     the request (cancelWhen) or reports the link completed (completeWhen).
+//     the request (cancelWhen), reports the link completed (completeWhen),
+//     or finishes the tool while leaving the request open (finishWhen).
 //   urlerror {elicitations}
 //     fails the first call with error -32042, then succeeds.
 // Env:
-//   READONLY=1       readOnlyHint, which lets the CLI run calls in parallel
 //   ELICIT_TRIGGER   file path: once it exists, send elicitation/create with
 //                    its contents as params, outside any tool call
 //   FIXTURE_LOG      JSONL file receiving the reply to each elicitation
@@ -56,8 +57,25 @@ const text = (value) => ({
 
 async function call(id, name, args) {
   if (name === "elicit") {
+    if (Array.isArray(args.params)) {
+      const replies = await Promise.all(
+        args.params.map(async (params) => {
+          const reply = await elicit(params).reply;
+          record(params, reply);
+          return reply;
+        }),
+      );
+      send({ id, result: text(replies) });
+      return;
+    }
     const request = elicit(args.params);
+    let finished = false;
+    when(args.finishWhen, () => {
+      finished = true;
+      send({ id, result: text("finished with elicitation pending") });
+    });
     when(args.cancelWhen, () => {
+      finished = true;
       send({
         method: "notifications/cancelled",
         params: { requestId: request.id, reason: "fixture gave up" },
@@ -72,7 +90,7 @@ async function call(id, name, args) {
     });
     const reply = await request.reply;
     record(args.params, reply);
-    send({ id, result: text(reply) });
+    if (!finished) send({ id, result: text(reply) });
   } else if (name === "urlerror") {
     if (++urlCalls === 1)
       send({
@@ -93,7 +111,6 @@ const tools = ["elicit", "urlerror"].map((name) => ({
   name,
   description: name,
   inputSchema: schema,
-  ...(process.env.READONLY && { annotations: { readOnlyHint: true } }),
 }));
 
 for await (const line of createInterface({ input: process.stdin })) {

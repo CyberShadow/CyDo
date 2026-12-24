@@ -7,6 +7,7 @@ version (unittest) import cydo.foundation.platform.process : ProcessSpec;
 import ae.net.asockets : onNextTick, socketManager;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract;
+import cydo.agent.elicitation : checkedElicitationUrl, ElicitationUnsupported;
 import cydo.agent.drivers.opencode.children;
 import cydo.agent.drivers.opencode.events;
 import cydo.agent.drivers.opencode.history : fetchChildResources, fetchLastRecordId, fetchLatestIdleMessage, fetchSessionHistory, fetchSessionRecords, fetchStepSinceIdle, selectOpencodeUndoCut, opencodeCutDigest, opencodeUndoScopeChanged, OpencodeHistoryTranslator, idleMessageId, OpencodeReplay;
@@ -914,7 +915,7 @@ private McpStatusReply parseMcpStatus(string raw)
 	return reply;
 }
 
-final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, DeferredProcessSession, PermissionPromptSession, ReceiptDecisionSession, LiveSwitchSession, ToolAdmissionSession
+final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, DeferredProcessSession, PermissionPromptSession, ReceiptDecisionSession, LiveSwitchSession, ToolAdmissionSession, AgentDialogSession
 {
 	mixin OpenedModelReport;
 
@@ -967,6 +968,22 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	private bool switching_;
 	private bool draining_;
 	private bool interruptPending_;
+	private struct PendingForm
+	{
+		string directory;
+		string raw;
+		bool duringTool;
+		bool shown;
+		bool replying;
+		bool cancelling;
+	}
+	private PendingForm[string] forms_;
+	private bool formsEnding_;
+	private bool[string][string] runningTools_;
+	private void delegate(AgentDialog) dialogRequested_;
+	private void delegate(string) dialogSettled_;
+	private void delegate(string, string) dialogRejected_;
+
 	private bool closing_;
 	private bool eofStarted_, eofObserved_;
 	private string eofIdleId_;
@@ -1159,9 +1176,8 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		fold_.onPermissionReplied = (const ref PermissionRepliedData permission, string) {
 			withdrawPermission(permission.requestID);
 		};
-		fold_.onFormCreated = (const ref FormCreatedData form, string directory, string raw) {
-			cancelForm(form, directory, raw, null);
-		};
+		fold_.onFormCreated = &handleMcpForm;
+		fold_.onFormSettled = &settleForm;
 		auto init = TranslatedEvent(toJson(SessionInitEvent(session_id: id_,
 			model: model_.id.length ? model_.providerID ~ "/" ~ model_.id : null, cwd: directory, agent_version: version_,
 			permission_mode: permissionMode(config.permissions.policy), agent: "opencode", agent_name: config.agentName)),
@@ -1557,6 +1573,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 					foldRevert(id, child, event, raw);
 					return;
 				}
+				trackFormToolActivity(event, id);
 				if (child)
 				{
 					if (!child.route && event.type == "shell.created")
@@ -1879,9 +1896,13 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	private void interruptRoot()
 	{
 		interruptPending_ = true;
+		auto openForms = forms_.keys;
+		auto interrupt = interruptSession(id_);
+		foreach (id; openForms)
+			expireDialog(id);
 		announceState();
 		notifyNativeIdle();
-		interruptSession(id_).then({
+		interrupt.then({
 			interruptPending_ = false;
 			announceState();
 			output_.whenIdle(&onOutputIdle);
@@ -1897,6 +1918,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		if (frozen)
 			process.setFrozen(false);
 		releasePauseOutput();
+		cancelDialogsForEnd();
 		if (ending_.begin(EndingCause.requested))
 		{
 			announceState();
@@ -2005,6 +2027,8 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 				withdrawPermission(request);
 			if (notifyEnding)
 				ending_.notify(null);
+			foreach (id; forms_.keys)
+				settleForm(id, null);
 			runHost_.hostGone();
 			foreach (ref child; children_)
 				if (child.route)
@@ -2015,7 +2039,166 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		});
 	}
 
-	private void cancelForm(const ref FormCreatedData form, string directory, string raw, OpencodeChildRoute route)
+	@property void onDialogRequested(void delegate(AgentDialog) handler) { dialogRequested_ = handler; }
+	@property void onDialogSettled(void delegate(string id) handler) { dialogSettled_ = handler; }
+	@property void onDialogRejected(void delegate(string id, string message) handler) { dialogRejected_ = handler; }
+
+	void respondDialog(string id, AgentDialogOutcome outcome)
+	{
+		auto pending = id in forms_;
+		if (!pending || pending.cancelling)
+			return;
+		if (outcome.result == AgentDialogResult.cancelled)
+		{
+			pending.cancelling = true;
+			sendFormAnswer(id, pending.directory, null);
+			return;
+		}
+		if (pending.replying)
+			return;
+		pending.replying = true;
+		assert(outcome.result == AgentDialogResult.confirmed || outcome.result == AgentDialogResult.submitted);
+		static struct Reply { JSONFragment answer; }
+		auto answer = outcome.result == AgentDialogResult.confirmed
+			? JSONFragment(`{"elicitation":true}`) : JSONFragment(outcome.content.json);
+		sendFormAnswer(id, pending.directory, toJson(Reply(answer)));
+	}
+
+	void expireDialog(string id)
+	{
+		respondDialog(id, AgentDialogOutcome(AgentDialogResult.cancelled));
+	}
+
+	void cancelDialogsForEnd()
+	{
+		formsEnding_ = true;
+		foreach (id; forms_.keys)
+			expireDialog(id);
+	}
+
+	private void handleMcpForm(const ref FormCreatedData data, string directory, string raw)
+	{
+		const form = data.form;
+		if (form.sessionID != "global" || extractMetadataString(form.metadata, "kind") != "mcp-elicitation")
+		{
+			cancelForm(data, directory, raw, null);
+			return;
+		}
+
+		@JSONPartial static struct Metadata
+		{
+			string server;
+			string message;
+		}
+		auto metadata = jsonParse!Metadata(form.metadata.json);
+
+		AgentDialog dialog;
+		dialog.id = form.id;
+		dialog.server = metadata.server;
+		dialog.message = metadata.message;
+		try
+		{
+			if (form.fields.length == 1 && readJsonDiscriminator(form.fields[0].json, "type") == "external")
+			{
+				dialog.kind = AgentDialogKind.url;
+				dialog.url = checkedElicitationUrl(jsonParse!FormExternalFieldDto(form.fields[0].json).url);
+			}
+			else
+			{
+				dialog.kind = AgentDialogKind.form;
+				foreach (ref field; form.fields)
+					dialog.fields ~= mcpFormField(field);
+			}
+		}
+		catch (ElicitationUnsupported error)
+		{
+			cancelForm(data, directory, raw, null, error.msg);
+			return;
+		}
+
+		const show = dialogRequested_ !is null && !formsEnding_;
+		forms_[dialog.id] = PendingForm(directory, raw, runningTools_.length != 0, show);
+		if (show)
+		{
+			output_.publishInAction(TranslatedEvent(toJson(AgentDialogSourceEvent(dialog_id: dialog.id, open: true)), raw));
+			dialogRequested_(dialog);
+		}
+		else
+			expireDialog(dialog.id);
+	}
+
+	private void settleForm(string id, string raw)
+	{
+		auto pending = id in forms_;
+		if (!pending)
+			return;
+		const shown = pending.shown;
+		forms_.remove(id);
+		if (shown)
+		{
+			if (raw.length)
+				output_.publishInAction(TranslatedEvent(toJson(AgentDialogSourceEvent(dialog_id: id, open: false)), raw));
+			if (dialogSettled_)
+				dialogSettled_(id);
+		}
+	}
+
+	private void sendFormAnswer(string id, string directory, string body)
+	{
+		const path = "/api/session/global/form/" ~ id;
+		resolve().then(() => server_.client.request(body.length ? "POST" : "DELETE",
+			body.length ? path ~ "/reply" : path, body, directory))
+			.then((HttpJsonResponse) {})
+			.except((Exception error) {
+				output_.sequence({
+					auto pending = id in forms_;
+					if (!pending)
+						return;
+					if (isStaleSettlement!FormAlreadySettled(error, 409, "FormAlreadySettledError", id))
+					{
+						settleForm(id, (cast(OpencodeHttpException) error).responseBody);
+						return;
+					}
+					auto http = cast(OpencodeHttpException) error;
+					if (body.length && http && http.statusCode == 400)
+					{
+						@JSONPartial static struct Refusal { @JSONRequired string message; }
+						pending.replying = false;
+						if (!pending.cancelling && dialogRejected_)
+							dialogRejected_(id, jsonParse!Refusal(http.responseBody).message);
+						return;
+					}
+					failRequest(error, pending.raw);
+				});
+			}).ignoreResult();
+	}
+
+	private void trackFormToolActivity(ref const EventScopeEnvelope event, string sessionId)
+	{
+		auto type = event.type;
+		if (type == "session.tool.called")
+			runningTools_[sessionId][readJsonDiscriminator(event.data.json, "id")] = true;
+		else if (type == "session.tool.success" || type == "session.tool.failed")
+		{
+			if (auto calls = sessionId in runningTools_)
+			{
+				(*calls).remove(readJsonDiscriminator(event.data.json, "id"));
+				if (!calls.length)
+					runningTools_.remove(sessionId);
+			}
+		}
+		else if (executionTerminal(type))
+			runningTools_.remove(sessionId);
+		else
+			return;
+
+		if (!runningTools_.length)
+			foreach (id, ref pending; forms_)
+				if (pending.duringTool)
+					expireDialog(id);
+	}
+
+	private void cancelForm(const ref FormCreatedData form, string directory, string raw, OpencodeChildRoute route, string reason = null)
 	{
 		auto cancelPath = formCancelPath(form);
 		auto formId = form.form.id;
@@ -2027,7 +2210,9 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 			.then((HttpJsonResponse) {
 				output_.sequence({
 					auto row = TranslatedEvent(toJson(AgentNoticeEvent(severity: TaskDiagnosticSeverity.warning,
-						subject: "Unsupported OpenCode form cancelled", body: title)), raw);
+						subject: reason.length ? "Unsupported MCP request" : "Unsupported OpenCode form cancelled",
+						body: reason.length ? reason : title)), raw);
+					row.retainAcrossReload = reason.length != 0;
 					if (route)
 						route.publish(row);
 					else
@@ -2401,6 +2586,212 @@ unittest
 	socketManager.loop();
 	guard.assertNotFired();
 	assert(deletes == 1 && notices == 1 && session.closing_ && session.server_.client.closed);
+}
+
+@("OpenCode cancels unsupported plugin forms without ending the session")
+unittest
+{
+	// Original form.created frames captured by POST /api/session/<id>/form on OpenCode 2.5.1.
+	static struct TestForm { string raw, id, title; }
+	foreach (form; [
+		TestForm(
+			`{"id":"evt_2a8d33eff0025mW0BF24I6HdzD","created":1798128746239,"type":"form.created","location":{"directory":"/tmp/cydo-task-72390/oc-forms-BAyjDT/ws"},"data":{"form":{"id":"frm_2a8d33eff001xV003FTLe4WKkB","sessionID":"ses_d572cc199ffewPJlHqiBvxUnHN","title":"Plugin form","metadata":{"kind":"plugin-form","message":{"label":"Plugin message"}},"fields":[{"key":"answer","title":"Answer","type":"string"}]}}}`,
+			"frm_2a8d33eff001xV003FTLe4WKkB", "Plugin form"),
+		TestForm(
+			`{"id":"evt_2a8d340b6002tRo8f2gqq2XPSJ","created":1798128746678,"type":"form.created","location":{"directory":"/tmp/cydo-task-72390/oc-forms-BAyjDT/ws"},"data":{"form":{"id":"frm_2a8d340b6001iL7Y5WJq3xvQTp","sessionID":"ses_d572cc199ffewPJlHqiBvxUnHN","title":"Non-string form kind","metadata":{"kind":{"plugin":true},"message":{"label":"Plugin message"}},"fields":[{"key":"answer","title":"Answer","type":"string"}]}}}`,
+			"frm_2a8d340b6001iL7Y5WJq3xvQTp", "Non-string form kind"),
+		TestForm(
+			`{"id":"evt_2a8d34108001byqxQLcIL1JS95","created":1798128746760,"type":"form.created","location":{"directory":"/tmp/cydo-task-72390/oc-forms-BAyjDT/ws"},"data":{"form":{"id":"frm_2a8d34107001VktboSzaxul8qY","sessionID":"ses_d572cc199ffewPJlHqiBvxUnHN","title":"Form with no metadata","fields":[{"key":"answer","title":"Answer","type":"string"}]}}}`,
+			"frm_2a8d34107001VktboSzaxul8qY", "Form with no metadata"),
+		TestForm(
+			`{"id":"evt_2a8f3f6bc002yNR3ExgVpMRGLQ","created":1798130890428,"type":"form.created","location":{"directory":"/tmp/cydo-test-workspace"},"data":{"form":{"id":"frm_2a8f3f6bc001gfS8ohnpQeCTkb","sessionID":"ses_d570c0c06ffe9vZM83wI5whN6o","title":"Session plugin at Dismiss","metadata":{"kind":"mcp-elicitation","server":"fx","message":"Plugin form click witness"},"fields":[{"key":"answer","title":"Native answer","type":"string"}]}}}`,
+			"frm_2a8f3f6bc001gfS8ohnpQeCTkb", "Session plugin at Dismiss"),
+	])
+	{
+		auto event = decodeEventScope(form.raw);
+		auto sessionId = eventSessionId(event);
+		auto session = testSession();
+		session.id_ = sessionId;
+		session.fold_ = new OpencodeSessionFold(sessionId);
+		session.fold_.onProtocolFailure = &session.fail;
+		session.fold_.onFormCreated = &session.handleMcpForm;
+		session.onDialogRequested = (AgentDialog dialog) { assert(false, dialog.id); };
+		session.onEnding = (cause, reason) { assert(cause != EndingCause.lost, reason); };
+
+		int deletes, notices;
+		LoopbackFixture fixture;
+		auto guard = HangGuard("OpenCode unsupported plugin form", { session.server_.close(); fixture.stop(); });
+		scope (exit) fixture.stop();
+		fixture = LoopbackFixture.start((request, conn) {
+			assert(request.method == "DELETE" && request.resource == "/api/session/" ~ sessionId ~ "/form/" ~ form.id);
+			++deletes;
+			auto response = new HttpResponse;
+			response.status = HttpStatusCode.NoContent;
+			conn.sendResponse(response);
+		});
+		session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+		session.onOutput = (row) {
+			assert(translatedEventHead(row.translated).type == "agent/notice", row.translated);
+			auto notice = translatedEventAs!AgentNoticeEvent(row.translated);
+			assert(notice.severity == TaskDiagnosticSeverity.warning);
+			assert(notice.subject == "Unsupported OpenCode form cancelled" && notice.body == form.title);
+			assert(row.raw == form.raw && deletes == 1);
+			assert(!session.closing_ && !session.server_.client.closed);
+			++notices;
+			session.end(EndMode.terminate);
+		};
+		session.receiveEvent(form.raw);
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(deletes == 1 && notices == 1);
+	}
+}
+
+version (unittest)
+{
+	// form.created from the pinned OpenCode elicitation probe.
+	private enum testMcpFormId = "frm_2a2866661001BuCCNDY95VKTpE";
+	private enum testMcpForm = `{"id":"evt_2a2866661002F0ZwRtsHRk2vr0","created":1798023046753,"type":"form.created",`
+		~ `"location":{"directory":"/tmp/nix-shell.JRhhLV/oc-forms-v1b5rv/ws"},"data":{"form":{"id":"` ~ testMcpFormId
+		~ `","sessionID":"global","title":"forms is requesting input","metadata":{"kind":"mcp-elicitation",`
+		~ `"server":"forms","message":"Simple form message"},`
+		~ `"fields":[{"key":"field","title":"Field title","required":true,"type":"string"}]}}}`;
+}
+
+@("OpenCode keeps a form open while an unrouted child runs a tool")
+unittest
+{
+	import std.string : splitLines;
+
+	auto frames = import("opencode/child-approve.sse.ndjson").splitLines;
+	auto root = decodeSessionCreatedEvent(frames[1]).data.sessionID;
+	string childCreated, toolCalled, executionEnded;
+	string child;
+	foreach (raw; frames[2 .. $])
+	{
+		auto event = decodeEventScope(raw);
+		if (event.type == "session.created")
+		{
+			childCreated = raw;
+			child = eventSessionId(event);
+		}
+		if (!child.length || eventSessionId(event) != child)
+			continue;
+		if (event.type == "session.tool.called")
+			toolCalled = raw;
+		if (event.type == "session.execution.succeeded")
+		{
+			executionEnded = raw;
+			break;
+		}
+	}
+	assert(childCreated.length && toolCalled.length && executionEnded.length);
+
+	enum id = testMcpFormId;
+
+	foreach (ignored; [false, true])
+	{
+		auto session = testSession();
+		session.id_ = root;
+		session.fold_ = new OpencodeSessionFold(root);
+		session.fold_.onFormCreated = &session.handleMcpForm;
+		session.onResourceDiscovered = (ref ResourceDiscovery) => !ignored;
+		int shown, deletes, settled;
+		session.onDialogRequested = (AgentDialog dialog) {
+			assert(dialog.id == id);
+			++shown;
+		};
+		LoopbackFixture fixture;
+		auto guard = HangGuard("OpenCode unrouted child elicitation", { session.server_.close(); fixture.stop(); });
+		scope (exit) fixture.stop();
+		session.onDialogSettled = (string dialogId) {
+			assert(dialogId == id);
+			++settled;
+			guard.cancel();
+			session.server_.close();
+			fixture.stop();
+		};
+		fixture = LoopbackFixture.start((request, conn) {
+			assert(request.method == "DELETE" && request.resource == "/api/session/global/form/" ~ id);
+			++deletes;
+			auto response = new HttpResponse;
+			jsonResponse(response, `{"_tag":"FormAlreadySettledError","id":"` ~ id ~ `","message":"Already settled"}`);
+			response.status = HttpStatusCode.Conflict;
+			conn.sendResponse(response);
+		});
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+
+		session.receiveEvent(childCreated);
+		assert(session.children_[child].route is null && session.children_[child].ignored == ignored);
+		session.receiveEvent(toolCalled);
+		session.receiveEvent(testMcpForm);
+		assert(shown == 1 && (id in session.forms_) && !session.forms_[id].cancelling);
+
+		// The execution terminal must clear activity even if no tool terminal arrived.
+		session.receiveEvent(executionEnded);
+		assert(session.forms_[id].cancelling);
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(deletes == 1 && settled == 1 && id !in session.forms_);
+	}
+}
+
+@("OpenCode interrupts before cancelling forms already open")
+unittest
+{
+	// Form and DELETE response recorded from a native 2.5.1 interrupt.
+	enum priorId = "frm_2a9119ea1001r1T3RoJd7Sarta";
+	enum priorForm = `{"id":"evt_2a9119ea1002tBbJSU6bBgvIcw","created":1798132833953,"type":"form.created","location":{"directory":"/tmp/cydo-task-72390/oc-forms-4uUmoI/ws"},"data":{"form":{"id":"frm_2a9119ea1001r1T3RoJd7Sarta","sessionID":"global","title":"forms is requesting input","metadata":{"kind":"mcp-elicitation","server":"forms","message":"Simple form message"},"fields":[{"key":"field","title":"Field title","required":true,"type":"string"}]}}}`;
+	enum alreadySettled = `{"_tag":"FormAlreadySettledError","id":"frm_2a9119ea1001r1T3RoJd7Sarta","message":"Form already settled: frm_2a9119ea1001r1T3RoJd7Sarta"}`;
+
+	auto session = testSession();
+	session.fold_.onFormCreated = &session.handleMcpForm;
+	string[] shown, requests;
+	int settled;
+	LoopbackFixture fixture;
+	auto guard = HangGuard("OpenCode form cancellation after interrupt", { session.server_.close(); fixture.stop(); });
+	scope (exit) fixture.stop();
+	session.onDialogRequested = (AgentDialog dialog) {
+		shown ~= dialog.id;
+	};
+	session.onDialogSettled = (string id) {
+		assert(id == priorId && (priorId !in session.forms_));
+		assert(!session.interruptPending_);
+		assert(shown == [priorId, testMcpFormId]);
+		assert((testMcpFormId in session.forms_) && !session.forms_[testMcpFormId].cancelling);
+		++settled;
+		guard.cancel();
+		session.server_.close();
+		fixture.stop();
+	};
+	fixture = LoopbackFixture.start((request, conn) {
+		requests ~= request.method;
+		auto response = new HttpResponse;
+		if (requests.length == 1)
+		{
+			assert(request.method == "POST" && request.resource == testSessionPath ~ "/interrupt");
+			assert(session.interruptPending_);
+			session.receiveEvent(testMcpForm);
+			assert(shown == [priorId, testMcpFormId]);
+			jsonResponse(response, `{"interrupted":true}`);
+		}
+		else
+		{
+			assert(requests.length == 2 && request.method == "DELETE"
+				&& request.resource == "/api/session/global/form/" ~ priorId);
+			jsonResponse(response, alreadySettled);
+			response.status = HttpStatusCode.Conflict;
+		}
+		conn.sendResponse(response);
+	});
+	session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+
+	session.receiveEvent(priorForm);
+	session.interrupt();
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(requests == ["POST", "DELETE"] && settled == 1);
 }
 
 @("OpenCode one-shot fetches a successful terminal answer only")

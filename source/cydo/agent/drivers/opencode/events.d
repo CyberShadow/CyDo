@@ -1,7 +1,8 @@
 module cydo.agent.drivers.opencode.events;
 
 import core.time : msecs;
-import std.algorithm.searching : startsWith;
+import std.algorithm : map, startsWith;
+import std.array : array;
 import std.conv : to;
 import std.datetime.systime : SysTime;
 import std.exception : enforce;
@@ -11,10 +12,11 @@ import std.typecons : Nullable, nullable;
 
 import ae.utils.time.types : AbsTime;
 
+import cydo.agent.elicitation : ElicitationUnsupported, parseDefault;
 import cydo.agent.session : BackgroundWork;
 import cydo.foundation.json : OwnedJSONFragment, isOwnedJson, ownJson, JsonParser, JSONFragment, JSONName, JSONOptional, JSONPartial, JSONRequired,
 	SerializedObject, jsonParse, toJson;
-import cydo.protocol : AgentNoticeEvent, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
+import cydo.protocol : AgentFormField, AgentFormFieldType, AgentFormOption, AgentNoticeEvent, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
 	HistoryBoundary, HistoryBoundaryKind, ItemResultEvent, ItemStartedEvent, SessionCompactedEvent, SessionStatusEvent,
 	TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
 	TurnWorkingEvent, UsageInfo, UserMessageConsumedEvent, decomposeToolName,
@@ -286,12 +288,12 @@ struct FormStringFieldDto
 	@JSONOptional Nullable!bool hidden;
 	@JSONOptional FormWhenDto[] when;
 	@JSONOptional Nullable!string format;
-	@JSONOptional Nullable!long minLength;
-	@JSONOptional Nullable!long maxLength;
+	@JSONOptional Nullable!double minLength;
+	@JSONOptional Nullable!double maxLength;
 	@JSONOptional string pattern;
 	@JSONOptional string placeholder;
 	@JSONName("default") @JSONOptional string defaultValue;
-	@JSONOptional FormOptionDto[] options;
+	@JSONOptional Nullable!(FormOptionDto[]) options;
 	@JSONOptional Nullable!bool custom;
 }
 
@@ -345,8 +347,8 @@ struct FormMultiselectFieldDto
 	@JSONOptional Nullable!bool hidden;
 	@JSONOptional FormWhenDto[] when;
 	@JSONRequired FormOptionDto[] options;
-	@JSONOptional Nullable!long minItems;
-	@JSONOptional Nullable!long maxItems;
+	@JSONOptional Nullable!double minItems;
+	@JSONOptional Nullable!double maxItems;
 	@JSONOptional Nullable!bool custom;
 	@JSONName("default") @JSONOptional string[] defaultValue;
 }
@@ -1094,6 +1096,69 @@ private void validateFormFields(const JSONFragment[] fields)
 	}
 }
 
+AgentFormField mcpFormField(const ref JSONFragment raw)
+{
+	alias Kind = AgentFormFieldType;
+
+	AgentFormField decode(T)(Kind kind)
+	{
+		auto source = jsonParse!T(raw.json);
+		auto field = AgentFormField(key: source.key, type: kind,
+			label: source.title.length ? source.title : source.key,
+			description: source.description, required: source.required.get(false));
+		FormOptionDto[] options;
+		static if (is(T == FormStringFieldDto))
+		{
+			if (!source.options.isNull)
+			{
+				field.type = Kind.choice;
+				options = source.options.get;
+			}
+			else
+			{
+				field.format = source.format.get(null);
+				field.min_length = source.minLength;
+				field.max_length = source.maxLength;
+			}
+		}
+		static if (is(T == FormNumberFieldDto) || is(T == FormIntegerFieldDto))
+		{
+			field.minimum = source.minimum;
+			field.maximum = source.maximum;
+		}
+		static if (is(T == FormMultiselectFieldDto))
+		{
+			field.min_items = source.minItems;
+			field.max_items = source.maxItems;
+			options = source.options;
+		}
+		if (field.type == Kind.choice || field.type == Kind.choices)
+		{
+			enforce!ElicitationUnsupported(options.length, "A choice field has no options: " ~ field.key);
+			field.options = options.map!(option => AgentFormOption(option.value, option.label)).array;
+		}
+
+		@JSONPartial static struct DefaultValue
+		{
+			@JSONName("default") @JSONOptional JSONFragment value;
+		}
+		auto value = jsonParse!DefaultValue(raw.json).value;
+		if (value.json.length)
+			field.default_ = parseDefault(value, field);
+		return field;
+	}
+
+	switch (readJsonDiscriminator(raw.json, "type"))
+	{
+		case "string": return decode!FormStringFieldDto(Kind.text);
+		case "number": return decode!FormNumberFieldDto(Kind.number);
+		case "integer": return decode!FormIntegerFieldDto(Kind.integer);
+		case "boolean": return decode!FormBooleanFieldDto(Kind.boolean);
+		case "multiselect": return decode!FormMultiselectFieldDto(Kind.choices);
+		default: throw new ElicitationUnsupported("Unsupported OpenCode MCP field");
+	}
+}
+
 private void validateFormAnswer(const JSONFragment[string] answer)
 {
 	alias T = SerializedObject!().Type;
@@ -1245,8 +1310,13 @@ package Nullable!CydoPromptMetadata cydoPromptMetadata(JSONFragment metadata)
 /// Extract `metadata.source` (string) from an opaque synthetic message metadata object, if present.
 string extractMetadataSource(JSONFragment metadata)
 {
+	return extractMetadataString(metadata, "source");
+}
+
+package string extractMetadataString(JSONFragment metadata, string key)
+{
 	auto obj = parseOpaqueObject(metadata);
-	if (auto p = "source" in obj)
+	if (auto p = key in obj)
 	{
 		try
 			return jsonParse!string(p.json);
@@ -1370,6 +1440,7 @@ final class OpencodeSessionFold
 	void delegate(const ref PermissionAskedData, string raw) onPermissionAsked;
 	void delegate(const ref PermissionRepliedData, string raw) onPermissionReplied;
 	void delegate(const ref FormCreatedData, string directory, string raw) onFormCreated;
+	void delegate(string id, string raw) onFormSettled;
 
 	private string sessionId_;
 
@@ -1653,9 +1724,13 @@ final class OpencodeSessionFold
 			case "form.replied":
 				auto ev = parseEphemeralEvent!FormRepliedData(rawJson);
 				validateFormAnswer(ev.data.answer);
+				if (onFormSettled)
+					onFormSettled(ev.data.id, rawJson);
 				return null;
 			case "form.cancelled":
-				parseEphemeralEvent!FormCancelledData(rawJson);
+				auto ev = parseEphemeralEvent!FormCancelledData(rawJson);
+				if (onFormSettled)
+					onFormSettled(ev.data.id, rawJson);
 				return null;
 			case "shell.created":
 				return handleShellCreated(parseEphemeralEvent!ShellCreatedData(rawJson), rawJson);

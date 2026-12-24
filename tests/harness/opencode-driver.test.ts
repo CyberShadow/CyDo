@@ -1478,23 +1478,23 @@ for await (const line of createInterface({input: process.stdin})) {
         agent,
         "call permissiontool verify_askform {}",
       );
+      const dialog = await client.waitFor(
+        "the verifier's form",
+        () => client.tasks.get(tid)?.pendingAgentDialog ?? undefined,
+      );
+      assert.equal(dialog.message, "Verifier form");
+      client.respondAgentDialog(tid, "submitted", {
+        content: { field: "verified" },
+      });
       const result = await client.waitFor(
         "user MCP result",
         () => client.toolBlocks(tid, "opencode/verify_askform")[0]?.result,
       );
       assert.equal(
         extractResultText(result.content),
-        "Verifier form outcome cancel",
+        "Verifier form outcome accept",
       );
-      await client.waitForTurnIdle(tid);
-      assert.equal(
-        events(client, tid).filter(
-          (event) =>
-            event.type === "agent/notice" &&
-            event.subject === "Unsupported OpenCode form cancelled",
-        ).length,
-        1,
-      );
+      await client.waitForTurnIdle(tid, (task) => !task.pendingAgentDialog);
     } finally {
       writeFileSync(profilePath, previous);
     }

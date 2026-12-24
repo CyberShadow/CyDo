@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
+import type { AgentFormField } from "../../web/src/generated/protocol";
 import { HarnessClient } from "../../web/src/headless/client";
 import { extractResultText } from "../../web/src/toolResultFields";
 import type { TestBackend } from "../lib/backend";
 import { harnessTest } from "../lib/harness";
+import { installOpenCodeElicitation } from "../lib/opencode-elicitation";
 import { rawSource } from "../lib/raw-source";
 
 const workspace = "/tmp/cydo-test-workspace";
@@ -14,23 +22,33 @@ const replyLog = join(workspace, "elicitation-replies.jsonl");
 const trigger = join(workspace, "elicitation-trigger.json");
 const signal = join(workspace, "elicitation-signal");
 
-const claude = {
-  only: ["claude"] as ["claude"],
-  because: "Only Claude's driver handles MCP elicitation requests so far",
+const openCode = {
+  only: ["opencode"] as ["opencode"],
+  because: "Exercises OpenCode's native form lifecycle.",
+};
+
+const claudeAndOpenCode = {
+  only: ["claude", "opencode"] as ["claude", "opencode"],
+  because: "Exercises MCP elicitation through the Claude and OpenCode drivers.",
 };
 
 function config(permissions: string) {
-  return `default_agent: claude
+  return (agent: string) => `default_agent: ${agent}
+log_level: trace
 workspaces:
   local:
     root: ${workspace}
     permissions: {${permissions}}
 agents:
-  claude: {driver: claude}
+  ${agent}: {driver: ${agent}}
 `;
 }
 
-function installServer(env: Record<string, string> = {}) {
+function installServer(agent: string, env: Record<string, string> = {}) {
+  if (agent === "opencode") {
+    installOpenCodeElicitation(workspace, replyLog, env);
+    return;
+  }
   const script = join(workspace, "elicitation-mcp-fixture.mjs");
   copyFileSync("elicitation-mcp-fixture.mjs", script);
   writeFileSync(
@@ -67,8 +85,16 @@ function waitForReplies(client: HarnessClient, count: number) {
   });
 }
 
-function callElicit(params: unknown, options: Record<string, string> = {}) {
-  return `call permissiontool mcp__fx__elicit ${JSON.stringify({ params, ...options })}`;
+function fixtureTool(agent: string, tool: string) {
+  return agent === "opencode" ? `fx_${tool}` : `mcp__fx__${tool}`;
+}
+
+function callElicit(
+  agent: string,
+  params: unknown,
+  options: Record<string, string> = {},
+) {
+  return `call permissiontool ${fixtureTool(agent, "elicit")} ${JSON.stringify({ params, ...options })}`;
 }
 
 function simpleForm(message: string) {
@@ -82,6 +108,12 @@ function simpleForm(message: string) {
   };
 }
 
+function triggerElicitation(params: unknown) {
+  const pending = trigger + ".pending";
+  writeFileSync(pending, JSON.stringify(params));
+  renameSync(pending, trigger);
+}
+
 function urlRequest(url: string, elicitationId: string) {
   return { mode: "url", message: "Sign in", url, elicitationId };
 }
@@ -93,24 +125,61 @@ function pendingDialog(client: HarnessClient, tid: number, previous?: string) {
   });
 }
 
+async function assertUnsupportedRequest(
+  client: HarnessClient,
+  tid: number,
+  reason: RegExp,
+) {
+  const notice = await client.waitFor(
+    "the unsupported MCP request notice",
+    () => {
+      for (const frame of client.frames) {
+        if (
+          "event" in frame &&
+          frame.tid === tid &&
+          frame.event.type === "agent/notice"
+        )
+          return frame.event;
+      }
+    },
+  );
+  assert.equal(notice.severity, "warning");
+  assert.equal(notice.subject, "Unsupported MCP request");
+  assert.match(notice.body, reason);
+  assert.ok(
+    !client.frames.some(
+      (frame) =>
+        "type" in frame &&
+        frame.type === "agent_dialog" &&
+        frame.tid === tid &&
+        frame.dialog_id,
+    ),
+    "the rejected request opened a dialog",
+  );
+}
+
 /** The text results of the fixture's tool calls, in call order. */
 function toolResults(client: HarnessClient, tid: number): string[] {
   return [...(client.tasks.get(tid)?.blocks.values() ?? [])].flatMap(
     (block) => {
-      if (block.toolServer !== "fx" || !block.result) return [];
+      if (
+        (block.toolServer !== "fx" && block.name !== "fx_elicit") ||
+        !block.result
+      )
+        return [];
       const text = extractResultText(block.result.content);
       return text === null ? [] : [text];
     },
   );
 }
 
-/** Wait until the dialog is gone and the turn ended after `results` calls. */
-function settled(client: HarnessClient, tid: number, results = 1) {
+/** Wait for the dialog to close and the fixture's tool call and turn to finish. */
+function settled(client: HarnessClient, tid: number) {
   return client.waitForTurnIdle(tid, (task) => {
     const last = task.messages.at(-1);
     return (
       !task.pendingAgentDialog &&
-      toolResults(client, tid).length >= results &&
+      toolResults(client, tid).length > 0 &&
       last?.type === "result"
     );
   });
@@ -125,6 +194,7 @@ function rows(client: HarnessClient, tid: number): string[] {
 const oneCall = ["system", "user", "assistant", "assistant", "result"];
 
 async function assertNativeSource(
+  agent: string,
   client: HarnessClient,
   backend: TestBackend,
   tid: number,
@@ -135,24 +205,24 @@ async function assertNativeSource(
   const seq = dialog.source_seq;
   assert.ok(typeof seq === "number", "the open form has no source");
   const raw = JSON.stringify(await rawSource(backend, tid, seq));
-  for (const part of ["control_request", "elicitation", dialogId])
+  const nativeEvent = agent === "opencode" ? "form.created" : "control_request";
+  for (const part of [nativeEvent, "elicitation", dialogId])
     assert.ok(raw.includes(part), `raw source lacks ${part}: ${raw}`);
 }
 
-// Claude-only: the exact request from the bug report, from Claude's CLI.
 harnessTest(
   "shows the google-sheets approval form and returns the chosen option",
   {
-    ...claude,
+    ...claudeAndOpenCode,
     claudeProtocol: { expect: ["control_request/elicitation"] },
   },
   async ({ client, agentType, backend }) => {
-    installServer();
+    installServer(agentType);
     const message =
       'You are about to update values in the spreadsheet **"house-todo"**.\n\n**Range:** `Задачи!B181:F182`';
     const tid = await client.createTask(
       agentType,
-      callElicit({
+      callElicit(agentType, {
         mode: "form",
         message,
         requestedSchema: {
@@ -184,7 +254,7 @@ harnessTest(
     assert.equal(dialog.kind, "form");
     assert.equal(dialog.server, "fx");
     assert.equal(dialog.message, message);
-    assert.equal(dialog.can_decline, true);
+    assert.equal(Boolean(dialog.can_decline), agentType === "claude");
     assert.deepEqual(dialog.fields, [
       {
         key: "approval_choice",
@@ -203,9 +273,9 @@ harnessTest(
       },
     ]);
     assert.ok(client.tasks.get(tid)!.needsAttention);
-    await assertNativeSource(client, backend, tid, dialog.dialog_id);
+    await assertNativeSource(agentType, client, backend, tid, dialog.dialog_id);
     const openRows = rows(client, tid);
-    assert.deepEqual(openRows, ["system", "user", "assistant"]);
+    assert.deepEqual(openRows, oneCall.slice(0, -2));
 
     client.respondAgentDialog(tid, "submitted", {
       content: { approval_choice: "ALLOW_ONCE" },
@@ -221,18 +291,19 @@ harnessTest(
       },
     ]);
     assert.deepEqual(rows(client, tid), oneCall);
+    await client.reloadHistory(tid);
+    assert.deepEqual(rows(client, tid), oneCall);
   },
 );
 
-// Claude-only: Claude rewrites the requested schema before forwarding it.
 harnessTest(
   "forwards every form field type and returns the content unchanged",
-  claude,
+  claudeAndOpenCode,
   async ({ client, agentType }) => {
-    installServer();
+    installServer(agentType);
     const tid = await client.createTask(
       agentType,
-      callElicit({
+      callElicit(agentType, {
         mode: "form",
         message: "All fields",
         requestedSchema: {
@@ -290,7 +361,9 @@ harnessTest(
               },
               default: ["b"],
             },
-            afirst: { type: "string" },
+            afirst: { type: "string", description: "Only a description" },
+            invalidDefault: { type: "string", enum: ["ok"], default: "bad" },
+            off: { type: "boolean", default: false },
           },
           required: ["zstr", "int"],
         },
@@ -302,7 +375,7 @@ harnessTest(
       { value: "r", label: "Red" },
       { value: "g", label: "Green" },
     ];
-    assert.deepEqual(dialog.fields, [
+    const fields: AgentFormField[] = [
       { key: "1", type: "text", label: "1" },
       {
         key: "zstr",
@@ -384,8 +457,23 @@ harnessTest(
         max_items: 2,
         default: ["b"],
       },
-      { key: "afirst", type: "text", label: "afirst" },
-    ]);
+      agentType === "opencode"
+        ? { key: "afirst", type: "text", label: "Only a description" }
+        : {
+            key: "afirst",
+            type: "text",
+            label: "afirst",
+            description: "Only a description",
+          },
+      {
+        key: "invalidDefault",
+        type: "choice",
+        label: "invalidDefault",
+        options: [{ value: "ok", label: "ok" }],
+      },
+      { key: "off", type: "boolean", label: "off", default: false },
+    ];
+    assert.deepEqual(dialog.fields, fields);
 
     const content = {
       "1": "один",
@@ -403,6 +491,7 @@ harnessTest(
       multi: ["a", "c"],
       multiT: ["a"],
       afirst: 'quote " and\nnewline',
+      off: false,
     };
     client.respondAgentDialog(tid, "submitted", { content });
     await settled(client, tid);
@@ -410,41 +499,86 @@ harnessTest(
   },
 );
 
-// Claude-only: an answer travels back through Claude's control protocol.
 harnessTest(
-  "returns decline and dismiss to the server",
-  { ...claude, cydoConfig: config("prompt_timeout: 0") },
+  "returns dismiss to the server",
+  { ...claudeAndOpenCode, cydoConfig: config("prompt_timeout: 0") },
   async ({ client, agentType }) => {
-    installServer();
+    installServer(agentType);
     const tid = await client.createTask(
       agentType,
-      callElicit(simpleForm("decline me")),
+      callElicit(agentType, simpleForm("dismiss me")),
       "blank",
     );
-    const first = await pendingDialog(client, tid);
-    client.respondAgentDialog(tid, "declined");
-    await settled(client, tid);
-    assert.deepEqual(rows(client, tid), oneCall);
-
-    client.sendMessage(tid, callElicit(simpleForm("dismiss me")));
-    await pendingDialog(client, tid, first.dialog_id);
+    const dialog = await pendingDialog(client, tid);
+    assert.equal(Boolean(dialog.can_decline), agentType === "claude");
     client.respondAgentDialog(tid, "cancelled");
-    await settled(client, tid, 2);
+    await settled(client, tid);
     assert.deepEqual(replies(), [
-      { message: "decline me", reply: { action: "decline" } },
       { message: "dismiss me", reply: { action: "cancel" } },
     ]);
-    assert.deepEqual(rows(client, tid), [...oneCall, ...oneCall]);
+    assert.deepEqual(rows(client, tid), oneCall);
+  },
+);
+
+harnessTest(
+  "keeps a form answerable after dismissing its attention",
+  { ...claudeAndOpenCode, cydoConfig: config("prompt_timeout: 0") },
+  async ({ client, agentType }) => {
+    installServer(agentType);
+    const tid = await client.createTask(
+      agentType,
+      callElicit(agentType, simpleForm("dismiss attention")),
+      "blank",
+    );
+    const dialog = await pendingDialog(client, tid);
+    assert.ok(client.tasks.get(tid)!.needsAttention);
+    client.send({ type: "dismiss_attention", tid });
+    await client.waitFor("dismissed attention with the same form open", () => {
+      const task = client.tasks.get(tid)!;
+      return (
+        !task.needsAttention &&
+        task.pendingAgentDialog?.dialog_id === dialog.dialog_id
+      );
+    });
+    const content = { answer: "still answerable" };
+    client.respondAgentDialog(tid, "submitted", { content });
+    await settled(client, tid);
+    assert.deepEqual(replies(), [
+      { message: "dismiss attention", reply: { action: "accept", content } },
+    ]);
+  },
+);
+
+// Claude-only: OpenCode has no decline action.
+harnessTest(
+  "returns decline to the server",
+  {
+    only: ["claude"],
+    because: "OpenCode only supports accepting or cancelling a form.",
+  },
+  async ({ client, agentType }) => {
+    installServer(agentType);
+    const tid = await client.createTask(
+      agentType,
+      callElicit(agentType, simpleForm("decline me")),
+      "blank",
+    );
+    await pendingDialog(client, tid);
+    client.respondAgentDialog(tid, "declined");
+    await settled(client, tid);
+    assert.deepEqual(replies(), [
+      { message: "decline me", reply: { action: "decline" } },
+    ]);
+    assert.deepEqual(rows(client, tid), oneCall);
   },
 );
 
 for (const policy of ["allow", "deny"]) {
-  // Claude-only: the CLI forwards requests made outside any tool call.
   harnessTest(
     `shows a form under permission policy ${policy}`,
-    { ...claude, cydoConfig: config(`policy: ${policy}`) },
+    { ...claudeAndOpenCode, cydoConfig: config(`policy: ${policy}`) },
     async ({ client, agentType }) => {
-      installServer({ ELICIT_TRIGGER: trigger });
+      installServer(agentType, { ELICIT_TRIGGER: trigger });
       const tid = await client.createTask(
         agentType,
         'reply with "ready"',
@@ -454,7 +588,7 @@ for (const policy of ["allow", "deny"]) {
         task.messages.some((message) => message.type === "result"),
       );
       const before = rows(client, tid);
-      writeFileSync(trigger, JSON.stringify(simpleForm("while idle")));
+      triggerElicitation(simpleForm("while idle"));
       const dialog = await pendingDialog(client, tid);
       assert.equal(dialog.kind, "form");
       assert.equal(client.tasks.get(tid)!.pendingPermission, null);
@@ -474,15 +608,14 @@ for (const policy of ["allow", "deny"]) {
   );
 }
 
-// Claude-only: the CLI is told that an expired form was cancelled.
 harnessTest(
   "cancels a form after prompt_timeout",
-  { ...claude, cydoConfig: config("prompt_timeout: 1") },
+  { ...claudeAndOpenCode, cydoConfig: config("prompt_timeout: 1") },
   async ({ client, agentType }) => {
-    installServer();
+    installServer(agentType);
     const tid = await client.createTask(
       agentType,
-      callElicit(simpleForm("expires")),
+      callElicit(agentType, simpleForm("expires")),
       "blank",
     );
     await settled(client, tid);
@@ -493,16 +626,15 @@ harnessTest(
   },
 );
 
-// Claude-only: a live CLI request stays open past CyDo's deadline.
 harnessTest(
   "keeps a form open once its countdown is stopped",
-  { ...claude, cydoConfig: config("prompt_timeout: 10") },
+  { ...claudeAndOpenCode, cydoConfig: config("prompt_timeout: 10") },
   async ({ client, agentType }) => {
-    installServer();
+    installServer(agentType);
     const before = Date.now();
     const tid = await client.createTask(
       agentType,
-      callElicit(simpleForm("take your time")),
+      callElicit(agentType, simpleForm("take your time")),
       "blank",
     );
     const dialog = await pendingDialog(client, tid);
@@ -526,36 +658,34 @@ harnessTest(
   },
 );
 
-// Claude-only: a live CLI request with no CyDo deadline.
 harnessTest(
   "sends no deadline with prompt_timeout 0",
-  { ...claude, cydoConfig: config("prompt_timeout: 0") },
+  { ...claudeAndOpenCode, cydoConfig: config("prompt_timeout: 0") },
   async ({ client, agentType }) => {
-    installServer();
+    installServer(agentType);
     const tid = await client.createTask(
       agentType,
-      callElicit(simpleForm("forever")),
+      callElicit(agentType, simpleForm("forever")),
       "blank",
     );
     const dialog = await pendingDialog(client, tid);
     assert.equal(dialog.deadline_ms, undefined);
     client.respondAgentDialog(tid, "cancelled");
     await settled(client, tid);
+    assert.deepEqual(replies(), [
+      { message: "forever", reply: { action: "cancel" } },
+    ]);
   },
 );
 
-// Claude-only: the CLI runs read-only MCP tools in parallel.
 harnessTest(
   "queues two open forms and starts each countdown when shown",
-  { ...claude, cydoConfig: config("prompt_timeout: 60") },
+  { ...claudeAndOpenCode, cydoConfig: config("prompt_timeout: 60") },
   async ({ client, agentType }) => {
-    installServer({ READONLY: "1" });
+    installServer(agentType);
     const tid = await client.createTask(
       agentType,
-      `call permissiontools mcp__fx__elicit ${JSON.stringify([
-        { params: simpleForm("first") },
-        { params: simpleForm("second") },
-      ])}`,
+      callElicit(agentType, [simpleForm("first"), simpleForm("second")]),
       "blank",
     );
     const head = await pendingDialog(client, tid);
@@ -581,10 +711,8 @@ harnessTest(
       content: { answer: `for ${head.message}` },
     });
     const next = await pendingDialog(client, tid, head.dialog_id);
-    assert.deepEqual(
-      new Set([head.message, next.message]),
-      new Set(["first", "second"]),
-    );
+    assert.equal(head.message, "first");
+    assert.equal(next.message, "second");
     assert.ok(
       next.deadline_ms! >= answeredAt + 60_000,
       `the hidden form's countdown ran: ${next.deadline_ms! - answeredAt}`,
@@ -592,7 +720,7 @@ harnessTest(
     client.respondAgentDialog(tid, "submitted", {
       content: { answer: `for ${next.message}` },
     });
-    await settled(client, tid, 2);
+    await settled(client, tid);
     assert.deepEqual(
       replies(),
       [head, next].map((dialog) => ({
@@ -606,15 +734,14 @@ harnessTest(
   },
 );
 
-// Claude-only: the CLI reports the server's withdrawal as a cancel frame.
 harnessTest(
   "removes a form the server withdraws",
-  { ...claude, cydoConfig: config("prompt_timeout: 0") },
+  { ...claudeAndOpenCode, cydoConfig: config("prompt_timeout: 0") },
   async ({ client, agentType }) => {
-    installServer();
+    installServer(agentType);
     const tid = await client.createTask(
       agentType,
-      callElicit(simpleForm("withdrawn"), { cancelWhen: signal }),
+      callElicit(agentType, simpleForm("withdrawn"), { cancelWhen: signal }),
       "blank",
     );
     await pendingDialog(client, tid);
@@ -625,15 +752,14 @@ harnessTest(
   },
 );
 
-// Claude-only: interrupting makes the CLI withdraw its request.
 harnessTest(
   "removes a form on interrupt",
-  { ...claude, cydoConfig: config("prompt_timeout: 0") },
+  { ...claudeAndOpenCode, cydoConfig: config("prompt_timeout: 0") },
   async ({ client, agentType }) => {
-    installServer();
+    installServer(agentType);
     const tid = await client.createTask(
       agentType,
-      callElicit(simpleForm("interrupted")),
+      callElicit(agentType, simpleForm("interrupted")),
       "blank",
     );
     await pendingDialog(client, tid);
@@ -647,72 +773,83 @@ harnessTest(
     assert.deepEqual((await waitForReplies(client, 1))[0]!.reply, {
       action: "cancel",
     });
-    assert.equal(client.tasks.get(tid)!.alive, true);
+    const task = client.tasks.get(tid)!;
+    const result = task.messages.find((message) => message.type === "result");
+    assert.equal(result?.resultData?.endReason, "interrupted");
+    assert.equal(task.alive, true);
   },
 );
 
-// Claude-only: End must answer before closing the CLI's stdin.
 harnessTest(
-  "cancels a form on End and lets the turn finish",
-  { ...claude, cydoConfig: config("prompt_timeout: 0") },
+  "cancels a form issued outside a tool call on interrupt",
+  { ...openCode, cydoConfig: config("prompt_timeout: 0") },
   async ({ client, agentType }) => {
-    installServer();
+    installServer(agentType, { ELICIT_TRIGGER: trigger });
     const tid = await client.createTask(
       agentType,
-      callElicit(simpleForm("ending")),
+      'reply with "ready"',
+      "blank",
+    );
+    await client.waitForTurnIdle(tid, (task) =>
+      task.messages.some((message) => message.type === "result"),
+    );
+    const before = rows(client, tid);
+    const message = "Form outside a tool call";
+    triggerElicitation(simpleForm(message));
+    const dialog = await pendingDialog(client, tid);
+    assert.equal(dialog.kind, "form");
+    assert.equal(dialog.message, message);
+    assert.deepEqual(replies(), []);
+
+    client.interrupt(tid);
+    assert.deepEqual(await waitForReplies(client, 1), [
+      { message, reply: { action: "cancel" } },
+    ]);
+    await client.waitForTurnIdle(tid, (task) => !task.pendingAgentDialog);
+    assert.deepEqual(rows(client, tid), before);
+    await client.reloadHistory(tid);
+    assert.deepEqual(rows(client, tid), before);
+  },
+);
+
+harnessTest(
+  "cancels a form on End and lets the turn finish",
+  { ...claudeAndOpenCode, cydoConfig: config("prompt_timeout: 0") },
+  async ({ client, agentType }) => {
+    installServer(agentType);
+    const tid = await client.createTask(
+      agentType,
+      callElicit(agentType, simpleForm("ending")),
       "blank",
     );
     await pendingDialog(client, tid);
     await client.waitForHistory();
-    const beforeEnd = client.frames.length;
     client.closeStdin(tid);
-    // The process exit reloads the history from Claude's transcript; the rows
-    // are final only once that replay is over.
-    await client.waitFor("the history replay after End", () => {
-      const frames = client.frames.slice(beforeEnd);
-      const reload = frames.findIndex(
-        (frame) =>
-          "type" in frame && frame.type === "task_reload" && frame.tid === tid,
-      );
-      return (
-        reload !== -1 &&
-        frames
-          .slice(reload + 1)
-          .some(
-            (frame) =>
-              "type" in frame &&
-              frame.type === "task_history_end" &&
-              frame.tid === tid,
-          )
-      );
-    });
-    await client.waitFor("the task to end with its tool result", () => {
-      const task = client.tasks.get(tid)!;
-      return (
-        !task.alive &&
-        !task.pendingAgentDialog &&
-        toolResults(client, tid).length === 1 &&
-        task.messages.at(-1)?.type === "assistant"
-      );
-    });
+    await client.waitFor(
+      "the task to end",
+      () => !client.tasks.get(tid)!.alive,
+    );
+    await client.reloadHistory(tid);
+    assert.equal(client.tasks.get(tid)!.pendingAgentDialog, null);
     assert.deepEqual(replies(), [
       { message: "ending", reply: { action: "cancel" } },
     ]);
     assert.equal(client.tasks.get(tid)!.status, "completed");
     assert.deepEqual(toolResults(client, tid), ['{"action":"cancel"}']);
-    assert.deepEqual(rows(client, tid), ["user", "assistant", "assistant"]);
+    const expected =
+      agentType === "claude" ? ["user", "assistant", "assistant"] : oneCall;
+    assert.deepEqual(rows(client, tid), expected);
   },
 );
 
-// Claude-only: a pending request survives the browser reconnecting.
 harnessTest(
   "restores a pending form after reconnecting",
-  claude,
+  claudeAndOpenCode,
   async ({ client, agentType, backend }) => {
-    installServer();
+    installServer(agentType);
     const tid = await client.createTask(
       agentType,
-      callElicit(simpleForm("still here")),
+      callElicit(agentType, simpleForm("still here")),
       "blank",
     );
     const dialog = await pendingDialog(client, tid);
@@ -721,7 +858,7 @@ harnessTest(
     client.subscribeHistory(tid);
     await client.waitForHistory();
     assert.deepEqual(await pendingDialog(client, tid), dialog);
-    await assertNativeSource(client, backend, tid, dialog.dialog_id);
+    await assertNativeSource(agentType, client, backend, tid, dialog.dialog_id);
     client.respondAgentDialog(tid, "submitted", {
       content: { answer: "after" },
     });
@@ -733,15 +870,14 @@ harnessTest(
   },
 );
 
-// Claude-only: a form's draft lives on a pending CLI request.
 harnessTest(
   "mirrors an in-progress form between clients and restores it",
-  { ...claude, cydoConfig: config("prompt_timeout: 60") },
+  { ...claudeAndOpenCode, cydoConfig: config("prompt_timeout: 60") },
   async ({ client, agentType }) => {
-    installServer();
+    installServer(agentType);
     const tid = await client.createTask(
       agentType,
-      callElicit({
+      callElicit(agentType, {
         mode: "form",
         message: "Fill this in",
         requestedSchema: {
@@ -831,12 +967,11 @@ harnessTest(
   },
 );
 
-// Claude-only: the server asks outside any tool call, and the turn goes on.
 harnessTest(
   "offers a pending form's source from a history window that starts after it",
-  { ...claude, cydoConfig: config("prompt_timeout: 0") },
+  { ...claudeAndOpenCode, cydoConfig: config("prompt_timeout: 0") },
   async ({ client, agentType, backend }) => {
-    installServer({ ELICIT_TRIGGER: trigger });
+    installServer(agentType, { ELICIT_TRIGGER: trigger });
     const tid = await client.createTask(
       agentType,
       'reply with "ready"',
@@ -845,7 +980,7 @@ harnessTest(
     await client.waitForTurnIdle(tid, (task) =>
       task.messages.some((message) => message.type === "result"),
     );
-    writeFileSync(trigger, JSON.stringify(simpleForm("before the window")));
+    triggerElicitation(simpleForm("before the window"));
     const dialog = await pendingDialog(client, tid);
     client.sendMessage(tid, 'reply with "later"');
     await client.waitForTurnIdle(
@@ -865,7 +1000,7 @@ harnessTest(
         window.historyWindowStart > shown.source_seq!,
         `window ${window.historyWindowStart} holds event ${shown.source_seq}`,
       );
-      await assertNativeSource(peer, backend, tid, dialog.dialog_id);
+      await assertNativeSource(agentType, peer, backend, tid, dialog.dialog_id);
       peer.assertHealthy();
     } finally {
       peer.close();
@@ -875,16 +1010,20 @@ harnessTest(
   },
 );
 
-// Claude-only: URL elicitation as Claude's CLI forwards it.
+// Claude and OpenCode: both drivers expose an MCP URL as a dialog.
 harnessTest(
   "accepts a link when the user continues",
-  claude,
+  claudeAndOpenCode,
   async ({ client, agentType }) => {
-    installServer();
-    const url = "https://example.com/auth?x=1";
+    const isOpenCode = agentType === "opencode";
+    installServer(agentType);
+    const url = isOpenCode
+      ? "https://bücher.example/auth?x=1"
+      : "https://example.com/auth?x=1";
+    const params = urlRequest(url, "continue");
     const tid = await client.createTask(
       agentType,
-      callElicit(urlRequest(url, "continue")),
+      callElicit(agentType, params),
       "blank",
     );
     const dialog = await pendingDialog(client, tid);
@@ -894,21 +1033,48 @@ harnessTest(
     assert.equal(dialog.server, "fx");
     assert.ok(dialog.deadline_ms);
     client.respondAgentDialog(tid, "confirmed");
+    await waitForReplies(client, 1);
     await settled(client, tid);
-    assert.deepEqual(replies()[0]!.reply, { action: "accept" });
     assert.deepEqual(rows(client, tid), oneCall);
+    assert.deepEqual(replies()[0]!.reply, { action: "accept" });
   },
 );
 
-// Claude-only: the CLI relays the server's completion notice.
+for (const [host, url] of Object.entries({
+  "a percent-encoded host": "https://%65xample.com/authorize",
+  "a short IPv4 host": "http://127.1/authorize",
+})) {
+  harnessTest(
+    `accepts a link with ${host}`,
+    openCode,
+    async ({ client, agentType }) => {
+      installServer(agentType);
+      const params = urlRequest(url, "authorize");
+      const tid = await client.createTask(
+        agentType,
+        callElicit(agentType, params),
+        "blank",
+      );
+      const dialog = await pendingDialog(client, tid);
+      assert.equal(dialog.kind, "url");
+      assert.equal(dialog.url, url);
+      client.respondAgentDialog(tid, "confirmed");
+      await settled(client, tid);
+      assert.deepEqual(replies(), [
+        { message: params.message, reply: { action: "accept" } },
+      ]);
+    },
+  );
+}
+
 harnessTest(
   "continues by itself once the server reports the link completed",
-  claude,
+  claudeAndOpenCode,
   async ({ client, agentType }) => {
-    installServer();
+    installServer(agentType);
     const tid = await client.createTask(
       agentType,
-      callElicit(urlRequest("https://example.com/done", "done"), {
+      callElicit(agentType, urlRequest("https://example.com/done", "done"), {
         completeWhen: signal,
       }),
       "blank",
@@ -920,42 +1086,41 @@ harnessTest(
   },
 );
 
-// Claude-only: the CLI forwards any parsable URL, whatever its scheme.
+// Claude and OpenCode: both forward parsable URLs with unsupported schemes.
 harnessTest(
   "cancels a javascript link with a warning",
-  claude,
+  claudeAndOpenCode,
   async ({ client, agentType }) => {
-    installServer();
+    installServer(agentType);
+    const params = urlRequest("javascript:alert(1)", "evil");
     const tid = await client.createTask(
       agentType,
-      callElicit(urlRequest("javascript:alert(1)", "evil")),
+      callElicit(agentType, params),
       "blank",
     );
-    await settled(client, tid);
+    await waitForReplies(client, 1);
+    await client.waitForTurnIdle(tid, (task) => !task.pendingAgentDialog);
     assert.deepEqual(replies()[0]!.reply, { action: "cancel" });
-    assert.ok(
-      !client.frames.some(
-        (frame) =>
-          "type" in frame && frame.type === "agent_dialog" && frame.dialog_id,
-      ),
-    );
-    const notice = JSON.stringify(client.tasks.get(tid)!.messages);
-    assert.ok(notice.includes("Unsupported MCP request"), notice);
-    assert.ok(notice.includes("not an http or https URL"), notice);
+    await assertUnsupportedRequest(client, tid, /not an http or https URL/);
   },
 );
 
 // Claude-only: error -32042 becomes an elicitation, then a retry of the tool.
 harnessTest(
   "retries a tool after the user continues from its URL error",
-  claude,
+  {
+    only: ["claude"],
+    because: "OpenCode does not turn MCP error -32042 into a dialog or retry.",
+  },
   async ({ client, agentType }) => {
-    installServer();
+    installServer(agentType);
     const tid = await client.createTask(
       agentType,
-      `call permissiontool mcp__fx__urlerror ${JSON.stringify({
-        elicitations: [urlRequest("https://example.com/a", "needed")],
-      })}`,
+      `call permissiontool ${fixtureTool(agentType, "urlerror")} ${JSON.stringify(
+        {
+          elicitations: [urlRequest("https://example.com/a", "needed")],
+        },
+      )}`,
       "blank",
     );
     const dialog = await pendingDialog(client, tid);
@@ -964,5 +1129,151 @@ harnessTest(
     client.respondAgentDialog(tid, "confirmed");
     await settled(client, tid);
     assert.deepEqual(toolResults(client, tid), ['"succeeded on call 2"']);
+  },
+);
+
+for (const [choice, answer] of Object.entries({
+  "single choice": { type: "string", enum: [] },
+  multiselect: { type: "array", items: { type: "string", enum: [] } },
+})) {
+  harnessTest(
+    `cancels a required ${choice} with no options`,
+    { ...openCode, cydoConfig: config("prompt_timeout: 0") },
+    async ({ client, agentType }) => {
+      installServer(agentType);
+      const message = `Empty ${choice}`;
+      const tid = await client.createTask(
+        agentType,
+        callElicit(agentType, {
+          mode: "form",
+          message,
+          requestedSchema: {
+            type: "object",
+            properties: { answer },
+            required: ["answer"],
+          },
+        }),
+        "blank",
+      );
+      assert.deepEqual(await waitForReplies(client, 1), [
+        { message, reply: { action: "cancel" } },
+      ]);
+      await client.waitForTurnIdle(
+        tid,
+        (task) =>
+          toolResults(client, tid).length > 0 &&
+          task.messages.some((message) => message.type === "result"),
+      );
+      await assertUnsupportedRequest(
+        client,
+        tid,
+        /A choice field has no options: answer/,
+      );
+    },
+  );
+}
+
+// OpenCode-only: a legacy form can outlive its MCP tool call.
+harnessTest(
+  "withdraws a form left open after its tool finishes",
+  openCode,
+  async ({ client, agentType }) => {
+    installServer(agentType);
+    const tid = await client.createTask(
+      agentType,
+      callElicit(agentType, simpleForm("Form outlives its tool"), {
+        finishWhen: signal,
+      }),
+      "blank",
+    );
+    await pendingDialog(client, tid);
+    writeFileSync(signal, "");
+    const result = await client.waitFor(
+      "the MCP tool result",
+      () => client.toolBlocks(tid, "opencode/fx_elicit")[0]?.result,
+    );
+    assert.equal(
+      extractResultText(result.content),
+      '"finished with elicitation pending"',
+    );
+    await client.waitForTurnIdle(tid, (task) => !task.pendingAgentDialog);
+    assert.deepEqual(await waitForReplies(client, 1), [
+      { message: "Form outlives its tool", reply: { action: "cancel" } },
+    ]);
+    assert.equal(client.tasks.get(tid)!.alive, true);
+  },
+);
+
+// OpenCode-only: its global form event also covers native child sessions.
+harnessTest(
+  "shows a native child session's MCP form on the owner task",
+  openCode,
+  async ({ client, agentType }) => {
+    installServer(agentType);
+    const message = "Answer the native child";
+    const owner = await client.createTask(
+      agentType,
+      `spawn task ${callElicit(agentType, simpleForm(message))}`,
+      "blank",
+    );
+    const child = await client.waitFor("native OpenCode child", () =>
+      [...client.tasks.values()].find(
+        (task) =>
+          task.parentTid === owner && task.resourceKind === "opencode_session",
+      ),
+    );
+    const dialog = await pendingDialog(client, owner);
+    assert.equal(dialog.message, message);
+    assert.equal(dialog.server, "fx");
+    const childTid = child.tid;
+    assert.ok(childTid);
+    assert.ok(!child.pendingAgentDialog);
+    const content = { answer: "for the child" };
+    client.respondAgentDialog(owner, "submitted", { content });
+    assert.deepEqual(await waitForReplies(client, 1), [
+      { message, reply: { action: "accept", content } },
+    ]);
+    const result = await client.waitFor(
+      "the native child's MCP result",
+      () => client.toolBlocks(childTid, "opencode/fx_elicit")[0]?.result,
+    );
+    assert.deepEqual(JSON.parse(extractResultText(result.content)!), {
+      action: "accept",
+      content,
+    });
+    await client.waitForTurnIdle(owner, (task) => !task.pendingAgentDialog);
+  },
+);
+
+// OpenCode-only: OpenCode forwards a fractional length in its native form payload.
+harnessTest(
+  "accepts a form with a fractional minimum length without ending the session",
+  openCode,
+  async ({ client, agentType }) => {
+    installServer(agentType);
+    const params = simpleForm("Fractional length");
+    const tid = await client.createTask(
+      agentType,
+      callElicit(agentType, {
+        ...params,
+        requestedSchema: {
+          ...params.requestedSchema,
+          properties: { answer: { type: "string", minLength: 1.5 } },
+        },
+      }),
+      "blank",
+    );
+    const dialog = await pendingDialog(client, tid);
+    assert.equal(
+      dialog.fields?.find((field) => field.key === "answer")?.min_length,
+      1.5,
+    );
+    const content = { answer: "ab" };
+    client.respondAgentDialog(tid, "submitted", { content });
+    assert.deepEqual(await waitForReplies(client, 1), [
+      { message: params.message, reply: { action: "accept", content } },
+    ]);
+    await client.waitForTurnIdle(tid, (task) => !task.pendingAgentDialog);
+    assert.equal(client.tasks.get(tid)!.alive, true);
   },
 );

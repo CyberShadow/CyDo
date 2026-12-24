@@ -196,7 +196,7 @@ Recalling a queued message is currently unavailable.
 - A message sent to a child from outside CyDo is labelled “parent agent”.
 - Losing the event stream while the server is alive fails the session.
 - OpenCode probes local providers on loopback ports 11434, 1234 and 8000.
-- CyDo cancels OpenCode's MCP forms and shows a notice.
+- MCP forms and links appear in the owning task, including requests from native children. You can answer or dismiss them. OpenCode accepts empty forms automatically and supports dismissal as cancellation. CyDo cancels other OpenCode form kinds and shows a notice.
 - OpenCode edits are absent from the Files panel. This includes patches
   made by GPT-family models.
 - The driver relies on OpenCode 2.5.1's experimental

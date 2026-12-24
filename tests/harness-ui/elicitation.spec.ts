@@ -1,5 +1,9 @@
-import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  callOpenCodeElicitation,
+  installOpenCodeElicitation,
+} from "../lib/opencode-elicitation";
 import type {
   AgentDialogMessage,
   SetAgentDialogDraftRequest,
@@ -37,7 +41,7 @@ function installServer(env: Record<string, string> = {}) {
   );
 }
 
-// Claude-only: only Claude's driver handles MCP elicitation requests so far.
+// Claude-only: exercises Claude's native elicitation protocol.
 test(
   "fills in an MCP server's form with keyboard and mouse",
   { tag: "@claude-only" },
@@ -140,7 +144,7 @@ test(
   },
 );
 
-// Claude-only: only Claude's driver handles MCP elicitation requests so far.
+// Claude-only: exercises Claude's native elicitation protocol.
 test(
   "keeps a sent form pending when its countdown stops late",
   { tag: "@claude-only" },
@@ -243,7 +247,7 @@ function watchFrames(page: Page) {
   };
 }
 
-// Claude-only: only Claude's driver handles MCP elicitation requests so far.
+// Claude-only: exercises Claude's native elicitation protocol.
 test(
   "refuses half-typed dates, which empty fields do not announce",
   { tag: "@claude-only" },
@@ -319,7 +323,7 @@ workspaces:
 `,
   });
 
-  // Claude-only: only Claude's driver handles MCP elicitation requests so far.
+  // Claude-only: exercises Claude's native elicitation protocol.
   test(
     "keeps typed answers across a reload, another tab and a permission prompt",
     { tag: "@claude-only" },
@@ -491,7 +495,7 @@ workspaces:
 `,
   });
 
-  // Claude-only: only Claude's driver handles MCP elicitation requests so far.
+  // Claude-only: exercises Claude's native elicitation protocol.
   test(
     "keeps an unsaved answer while loading all history",
     { tag: "@claude-only" },
@@ -553,3 +557,58 @@ workspaces:
     },
   );
 });
+
+// OpenCode-only: its native reply endpoint can refuse a browser-valid email.
+test(
+  "keeps both form fields after OpenCode refuses an answer",
+  { tag: "@opencode-only" },
+  async ({ page }) => {
+    installOpenCodeElicitation(repo, replyLog);
+    const message = "Enter your release contact";
+    await enterSession(page);
+    await sendMessage(
+      page,
+      callOpenCodeElicitation({
+        mode: "form",
+        message,
+        requestedSchema: {
+          type: "object",
+          properties: {
+            email: { type: "string", title: "Email", format: "email" },
+            name: { type: "string", title: "Name" },
+          },
+          required: ["email", "name"],
+        },
+      }),
+    );
+
+    const form = page.locator(".agent-dialog-form");
+    await expect(form.getByText(message)).toBeVisible();
+    await expect(form.getByRole("button", { name: "Decline" })).toHaveCount(0);
+    const email = form.getByRole("textbox", { name: "Email" });
+    const name = form.getByRole("textbox", { name: "Name" });
+    const submit = form.getByRole("button", { name: "Submit" });
+    await name.fill("Release editor");
+    await email.fill("user@localhost");
+    await submit.click();
+
+    await expect(form.getByRole("alert")).toHaveText(
+      "Expected email for form field: email",
+    );
+    await expect(email).toHaveValue("user@localhost");
+    await expect(name).toHaveValue("Release editor");
+    expect(existsSync(replyLog)).toBe(false);
+
+    await email.fill("user@example.com");
+    await submit.click();
+    await expect(form).toBeHidden();
+    await expect.poll(() => existsSync(replyLog)).toBe(true);
+    expect(JSON.parse(readFileSync(replyLog, "utf8"))).toEqual({
+      message,
+      reply: {
+        action: "accept",
+        content: { email: "user@example.com", name: "Release editor" },
+      },
+    });
+  },
+);

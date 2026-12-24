@@ -162,7 +162,7 @@ private AgentFormOption[] titledOptions(McpOption[] options)
 }
 
 /// The default to prefill, or nothing for a choice outside the options.
-private JSONFragment parseDefault(JSONFragment value, const ref AgentFormField field)
+package(cydo.agent) JSONFragment parseDefault(JSONFragment value, const ref AgentFormField field)
 {
 	const first = value.json[0];
 	const isString = first == '"';
@@ -206,6 +206,7 @@ private JSONFragment parseDefault(JSONFragment value, const ref AgentFormField f
 }
 
 /// `url` if it is an http or https link with a host and no control characters.
+/// The agents' MCP clients already refuse what a URL parser cannot read.
 string checkedElicitationUrl(string url)
 {
 	import std.algorithm : any;
