@@ -4056,7 +4056,9 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			case ToolCallDecision.deny:
 				return toJson(decide("deny", ruling.denyReason));
 			case ToolCallDecision.ask:
-				return toJson(decide("ask", "The CyDo permission policy asks a person"));
+				// The prompt shows this reason. CyDo's policy has none to give, and
+				// the CLI prefers the reason of a settings hook that asks as well.
+				return toJson(decide("ask", ""));
 			case ToolCallDecision.classifier:
 				return "{}";
 		}
@@ -6809,15 +6811,15 @@ unittest
 	assert(requests[1].reason == "Dangerous rm operation on critical path: /");
 	session.translateLiveLine(`{"type":"control_request","request_id":"req-3","request":`
 		~ `{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_3",`
-		~ `"input":{},"decision_reason_type":"hook","decision_reason":"The CyDo permission policy asks a person"}}`);
+		~ `"input":{},"decision_reason_type":"hook","decision_reason":""}}`);
 	assert(escalations[2] == PermissionEscalation.policyAsk);
-	assert(requests[2].reason == "The CyDo permission policy asks a person");
+	assert(requests[2].reason.length == 0);
 	session.translateLiveLine(`{"type":"control_request","request_id":"req-4","request":`
 		~ `{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_4",`
-		~ `"input":{},"decision_reason_type":"hook","decision_reason":"Settings hook asks a person",`
+		~ `"input":{},"decision_reason_type":"hook","decision_reason":"Production systems need an explicit request",`
 		~ `"decision_reason_hook_event":"PreToolUse","decision_reason_hook_source":"settings"}}`);
 	assert(escalations[3] == PermissionEscalation.policyAsk);
-	assert(requests[3].reason == "Settings hook asks a person");
+	assert(requests[3].reason == "Production systems need an explicit request");
 
 	session.translateLiveLine(`{"type":"control_cancel_request","request_id":"req-other"}`);
 	assert(withdrawn.length == 0);

@@ -32,12 +32,10 @@ workspaces:
     );
 
     // The permission prompt form must appear. The CLI itself would run this
-    // write unasked; only the policy asks, and the prompt says so.
+    // write unasked; only the policy asks, so the prompt gives no reason.
     const form = page.locator(".permission-prompt-form");
     await expect(form).toBeVisible({ timeout: responseTimeout(agentType) });
-    await expect(form.locator(".permission-prompt-reason")).toHaveText(
-      "The CyDo permission policy asks a person",
-    );
+    await expect(form.locator(".permission-prompt-reason")).toHaveCount(0);
     // It takes the input box's place at the bottom, as AskUserQuestion does.
     const box = await form.boundingBox();
     expect(box && box.y + box.height).toBe(page.viewportSize()?.height);

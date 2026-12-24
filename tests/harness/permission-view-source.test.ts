@@ -87,10 +87,7 @@ async function permissionSources(
   assert.equal(request.request.subtype, "can_use_tool");
   assert.equal(request.request.tool_use_id, toolUseId);
   assert.equal(request.request.decision_reason_type, "hook");
-  assert.equal(
-    request.request.decision_reason,
-    "The CyDo permission policy asks a person",
-  );
+  assert.equal(request.request.decision_reason, "");
 
   // CyDo answers both the policy hook callback and the permission request.
   const answered = (await sources("answered")) as ControlResponse[];
