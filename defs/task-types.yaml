@@ -131,6 +131,8 @@ task_types:
     model_class: large
     output_type: []
     allow_native_subagents: true
+    creatable_entry_points:
+      agentic: { default: true }
 
   conversation:
     icon: conversation
@@ -345,6 +347,8 @@ task_types:
     system_prompt_template: system_prompts/configure.md
     model_class: large
     output_type: []
+    creatable_entry_points:
+      agentic: { default: true }
     # The interactive default asks before unsandboxed command execution.
 
   isolated:
@@ -352,6 +356,8 @@ task_types:
     system_prompt_template: system_prompts/isolated.md
     model_class: large
     output_type: []
+    creatable_entry_points:
+      agentic: { default: true }
     creatable_tasks:
       quick_research:
         prompt_template: prompts/quick_research.md
@@ -378,6 +384,8 @@ task_types:
     system_prompt_template: system_prompts/integrator.md
     model_class: large
     output_type: []
+    creatable_entry_points:
+      agentic: { default: true }
 
   # =========================================================================
   # Helper types — sub-task only, no continuations
@@ -746,7 +754,7 @@ task_types:
     read_only: true
     output_type: []
     creatable_entry_points:
-      agentic: {}
+      agentic: { default: true }
     creatable_tasks:
       quick_research:
         prompt_template: prompts/quick_research.md

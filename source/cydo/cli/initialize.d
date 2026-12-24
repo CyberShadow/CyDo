@@ -546,24 +546,32 @@ unittest
 	assert(combined.entryPoints == packaged.entryPoints);
 }
 
-unittest
+unittest // Shipped interactive and singleton types, and no others, offer CreateTask with agentic as default.
 {
 	import std.algorithm : map;
-	import cydo.domain.task_types.definition : creatableEntryPointsOf;
+	import std.file : readText;
+	import cydo.domain.task_types.definition : composeTaskTypeLayers, creatableEntryPointsOf,
+		isInteractive, TaskTypeLayerSource;
 
-	auto packaged = loadTaskTypes(packagedTaskTypesPath());
-	foreach (ref type; packaged.types)
+	auto path = packagedTaskTypesPath();
+	// No shipped singleton uses the shipped steward type.
+	auto config = composeTaskTypeLayers([
+		TaskTypeLayerSource(path, readText(path)),
+		TaskTypeLayerSource("overlay.yaml",
+			"singletons:\n"
+			~ "  docs_steward:\n"
+			~ "    task_type: steward\n"
+			~ "    prompt_template: prompts/steward.md\n"
+			~ "    title: Documentation steward\n"
+			~ "    steward_domain: User-facing documentation.\n"),
+	]);
+	foreach (ref type; config.types)
 	{
-		auto entries = creatableEntryPointsOf(packaged.types, packaged.entryPoints, type.name);
-		if (["conversation", "plan_mode", "bug_mode", "write_mode"].canFind(type.name))
+		auto entries = creatableEntryPointsOf(config.types, config.entryPoints, type.name);
+		if (isInteractive(config.types, config.entryPoints, type.name))
 		{
 			assert(entries.map!(entry => entry.target.name).array == ["agentic"], type.name);
 			assert(entries[0].edge.default_, type.name);
-		}
-		else if (type.name == "steward")
-		{
-			assert(entries.map!(entry => entry.target.name).array == ["agentic"], type.name);
-			assert(!entries[0].edge.default_, type.name);
 		}
 		else
 			assert(entries.length == 0, type.name);
