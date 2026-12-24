@@ -312,6 +312,8 @@ task_types: {}
 ## Accepted values: True requires an empty creatable_tasks map.
 ## Notes: Applies to Claude, Codex, Copilot and OpenCode. Other drivers ignore
 ##   this option.
+##   Claude native subagents cannot call CyDo Ask, Answer, WaitUntil,
+##   Handoff, SwitchMode, Request, Task or AskUserQuestion.
 # task_types:
 #   native_helper:
 #     allow_native_subagents: true

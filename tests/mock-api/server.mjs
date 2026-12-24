@@ -2287,7 +2287,63 @@ function handleMessages(req, res) {
       attachDangerousToolUseVerdicts(res);
     }
 
+    if (fixturePrompt === "Claude background WaitUntil fixture" && names.includes("Agent")) {
+      streamToolUseResponse(res, "Agent", {
+        description: "Test background WaitUntil",
+        prompt: "Claude child WaitUntil fixture expect-tool-error",
+        subagent_type: "general-purpose",
+        run_in_background: true,
+      }, model);
+      return;
+    }
+
+    if (fixturePrompt?.trim() === "Claude child WaitUntil fixture expect-tool-error") {
+      holdResponseUntilFile(res, "claude-child-wait-until.release", () => {
+        streamToolUseResponse(res, "mcp__cydo__WaitUntil", {
+          description: "Condition remains unmet",
+          command: "exit 1",
+          interval: 1,
+        }, model);
+      });
+      return;
+    }
+
     const originalText = findOriginalUserText(messages);
+    if (
+      interruptedReplyPrompt(originalText)?.trim() === "Claude child WaitUntil fixture expect-tool-error" &&
+      results.some(({ result, call }) =>
+        call?.name === "mcp__cydo__WaitUntil" && result.is_error === true
+      )
+    ) {
+      const handback = parsed.tools.find((tool) => tool.name === "SubagentHandback");
+      if (!handback?.input_schema || handback.defer_loading)
+        throw new Error(`Expected a loaded SubagentHandback schema, got ${JSON.stringify(handback)}`);
+      streamToolUseResponse(res, "SubagentHandback", {
+        message: "Background WaitUntil child finished.",
+      }, model);
+      return;
+    }
+
+    if (
+      interruptedReplyPrompt(originalText) === "Claude background WaitUntil fixture" &&
+      pendingUserTextBlocks(messages).some((text) =>
+        text.includes('<agent-message from="') &&
+        text.includes("[Subagent hand-back]") &&
+        text.includes("\n  Background WaitUntil child finished.\n</agent-message>")
+      )
+    ) {
+      streamTextResponse(res, "Received the background WaitUntil child result.", model);
+      return;
+    }
+
+    if (
+      interruptedReplyPrompt(originalText) === "Claude background WaitUntil fixture" &&
+      userText?.startsWith("[SYSTEM: Background work still running]")
+    ) {
+      streamTextResponse(res, "Waiting for the background child.", model);
+      return;
+    }
+
     if (
       typeof userText === "string" &&
       userText.startsWith("[SYSTEM: Mode switch:") &&

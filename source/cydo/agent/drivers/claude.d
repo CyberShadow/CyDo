@@ -4003,21 +4003,36 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			return Output(Decision("PreToolUse", decision, reason));
 		}
 
-		if (input.agent_id.length &&
-			(input.tool_name == "mcp__cydo__Ask" || input.tool_name == "mcp__cydo__Answer"))
+		if (input.agent_id.length)
 		{
-			// The hook parser has already validated and captured this JSON value.
-			if (input.tool_name == "mcp__cydo__Ask" && input.tool_input.json.startsWith("{"))
+			import std.algorithm : canFind;
+
+			if ([
+				"mcp__cydo__WaitUntil",
+				"mcp__cydo__Handoff",
+				"mcp__cydo__SwitchMode",
+				"mcp__cydo__Request",
+				"mcp__cydo__Task",
+				"mcp__cydo__AskUserQuestion",
+			].canFind(input.tool_name))
+				return toJson(decide("deny",
+					"Only the main agent can call this tool. Finish and report back to your parent agent instead."));
+
+			if (input.tool_name == "mcp__cydo__Ask" || input.tool_name == "mcp__cydo__Answer")
 			{
-				@JSONPartial static struct AskInput { @JSONOptional JSONFragment tid; }
-				auto tid = jsonParse!AskInput(input.tool_input.json).tid.json;
-				if (!tid.length || tid[0] == 'n')
-					return toJson(decide("deny",
-						"You are a Claude Code sub-agent. CyDo Ask reaches CyDo tasks. "
-						~ "Use SendMessage to contact the agent that spawned you, or return your result."));
+				// The hook parser has already validated and captured this JSON value.
+				if (input.tool_name == "mcp__cydo__Ask" && input.tool_input.json.startsWith("{"))
+				{
+					@JSONPartial static struct AskInput { @JSONOptional JSONFragment tid; }
+					auto tid = jsonParse!AskInput(input.tool_input.json).tid.json;
+					if (!tid.length || tid[0] == 'n')
+						return toJson(decide("deny",
+							"You are a Claude Code sub-agent. CyDo Ask reaches CyDo tasks. "
+							~ "Use SendMessage to contact the agent that spawned you, or return your result."));
+				}
+				return toJson(decide("deny",
+					"CyDo Ask and Answer are available only in the main Claude Code session."));
 			}
-			return toJson(decide("deny",
-				"CyDo Ask and Answer are available only in the main Claude Code session."));
 		}
 
 		assert(preToolUseHandler_ !is null,
@@ -7108,8 +7123,8 @@ unittest
 	assert(session.answeredPermissionRequests_.length == 0);
 }
 
-// Native subagents get hook denials for CyDo messaging, while the main
-// session's Ask still gets its ruling from the permission policy.
+// Native subagents get hook denials for task-level tools. The main agent
+// still gets its rulings from the permission policy.
 unittest
 {
 	import std.algorithm : canFind;
@@ -7171,6 +7186,21 @@ unittest
 	assert(policyRequests.length == 1);
 	assert(policyRequests[0].toolName == "mcp__cydo__Ask");
 	assert(policyRequests[0].input.json == askParent);
+
+	foreach (name; ["WaitUntil", "Handoff", "SwitchMode", "Request", "Task", "AskUserQuestion"])
+	{
+		auto tool = "mcp__cydo__" ~ name;
+		auto count = policyRequests.length;
+		decision = decide(tool, "{}", nativeAgent);
+		assert(decision.permissionDecision == "deny", tool);
+		assert(decision.permissionDecisionReason.canFind("Only the main agent"), tool);
+		assert(policyRequests.length == count, tool ~ " reached the main-session policy");
+
+		decision = decide(tool, "{}", "");
+		assert(decision.permissionDecision == "allow", tool);
+		assert(policyRequests.length == count + 1);
+		assert(policyRequests[$ - 1].toolName == tool);
+	}
 }
 
 // The rewind capability is probed once per CLI version: a supporting CLI
