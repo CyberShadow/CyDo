@@ -194,10 +194,9 @@ test(
       await expect(panel.getByText("Pending", { exact: true })).toBeVisible({
         timeout,
       });
-      await expect(panel.getByRole("status")).toContainText(
-        "Effort can't be cleared",
-        { timeout },
-      );
+      await expect(
+        panel.getByRole("status").filter({ hasText: "Effort can't be cleared" }),
+      ).toBeVisible({ timeout });
       await expect(effortInput).toHaveValue("");
       await expect(resetEffort).toHaveCount(0);
     }
@@ -569,9 +568,11 @@ test(
       await expect(panel.getByText("Pending", { exact: true })).toBeVisible({
         timeout,
       });
-      await expect(panel.getByRole("status")).toContainText(
-        'Thinking level "xhigh" is not offered',
-      );
+      await expect(
+        panel
+          .getByRole("status")
+          .filter({ hasText: 'Thinking level "xhigh" is not offered' }),
+      ).toBeVisible();
       await expect(custom).toHaveValue(nextModel);
       await expect(effortInput).toHaveValue(effort);
       await expect(panel.getByRole("alert")).toHaveCount(0);
@@ -727,10 +728,11 @@ test(
         liveReloadConfig("claude", opus, "high"),
       );
       await toggle.click();
-      await expect(panel.getByRole("status")).toContainText(
-        "Applies when the current turn ends",
-        { timeout },
-      );
+      await expect(
+        panel
+          .getByRole("status")
+          .filter({ hasText: "Applies when the current turn ends" }),
+      ).toBeVisible({ timeout });
       await toggle.click();
     } finally {
       writeFileSync(release, "");
