@@ -1,36 +1,12 @@
 import type { TaskCatalogRow } from "../../web/src/protocol";
 import {
+  composeTask,
   test,
   expect,
   enterSession,
   responseTimeout,
   assistantText,
 } from "./fixtures";
-import type { Page } from "./fixtures";
-
-async function snapshotTids(page: Page): Promise<Set<string>> {
-  const tids = await page
-    .locator(".sidebar-item[data-tid]")
-    .evaluateAll((els: Element[]) =>
-      els.map((el) => el.getAttribute("data-tid")!),
-    );
-  return new Set(tids);
-}
-
-async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
-  let newTid: string | undefined;
-  await expect(async () => {
-    const tids = await page
-      .locator(".sidebar-item[data-tid]")
-      .evaluateAll((els: Element[]) =>
-        els.map((el) => el.getAttribute("data-tid")!),
-      );
-    newTid = tids.find((tid: string) => !before.has(tid));
-    expect(newTid).toBeTruthy();
-  }).toPass();
-  return newTid!;
-}
-
 test("changing entry point after draft creation updates backend", async ({
   page,
   agentType,
@@ -56,15 +32,12 @@ test("changing entry point after draft creation updates backend", async ({
   // Entry-point picker should be visible in draft mode
   await expect(page.locator(".task-type-picker")).toBeVisible();
 
-  const before = await snapshotTids(page);
-
   // Type something to create a draft task (with default "agentic" entry point)
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill('reply with "type-change-test"');
-
-  // Wait for draft to appear in sidebar
-  const draftTid = await waitForNewTid(page, before);
+  const draftTid = await composeTask(page, () =>
+    input.fill('reply with "type-change-test"'),
+  );
   await expect(
     page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
   ).toBeVisible();
@@ -84,8 +57,7 @@ test("changing entry point after draft creation updates backend", async ({
   });
 
   // Verify the backend task has task_type "blank" (not the default conversation type)
-  const tid = parseInt(draftTid);
   await expect
-    .poll(() => taskUpdatedEvents.findLast((e) => e.tid === tid)?.task_type)
+    .poll(() => taskUpdatedEvents.findLast((e) => e.tid === draftTid)?.task_type)
     .toBe("blank");
 });

@@ -2,6 +2,7 @@ import { expect, test as base, type Page } from "@playwright/test";
 import type {
   TaskCatalogRow,
   TaskCatalogUpdatedMessage,
+  TaskCreatedMessage,
   TaskDeletedMessage,
   TaskDetailsMessage,
   TaskInputState,
@@ -18,8 +19,11 @@ type ObservedTask = Pick<TaskCatalogRow, "alive"> & {
 };
 
 const taskSnapshots = new WeakMap<Page, Map<number, ObservedTask>>();
+const taskCreations = new WeakMap<Page, TaskCreatedMessage[]>();
 
 function observeTaskSnapshots(page: Page) {
+  const creations: TaskCreatedMessage[] = [];
+  taskCreations.set(page, creations);
   const tasks = new Map<number, ObservedTask>();
   taskSnapshots.set(page, tasks);
   const observeRow = (task: TaskCatalogRow) => {
@@ -38,6 +42,7 @@ function observeTaskSnapshots(page: Page) {
       const frame:
         | TasksListMessage
         | TasksResumeMessage
+        | TaskCreatedMessage
         | TaskDeletedMessage
         | TaskUpdatedMessage
         | TaskCatalogUpdatedMessage
@@ -59,6 +64,7 @@ function observeTaskSnapshots(page: Page) {
         for (const task of frame.tasks) observeRow(task);
         hasCatalog = true;
       }
+      if (frame.type === "task_created") creations.push(frame);
       if (frame.type === "task_deleted") tasks.delete(frame.tid);
       if (
         frame.type === "task_updated" ||
@@ -74,6 +80,30 @@ function observeTaskSnapshots(page: Page) {
       }
     });
   });
+}
+
+/** Return the fork's tid from its creation frame so callers can check navigation independently. */
+export async function forkTask(
+  page: Page,
+  parentTid: number,
+  fork: () => Promise<void>,
+): Promise<number> {
+  const creations = taskCreations.get(page)!;
+  const start = creations.length;
+  await fork();
+
+  let child: TaskCreatedMessage | undefined;
+  await expect
+    .poll(() => {
+      child = creations.slice(start).find(
+        (frame) => frame.relation_type === "fork" && frame.parent_tid === parentTid,
+      );
+      return child?.tid;
+    })
+    .toBeDefined();
+  const tid = child!.tid;
+  await expect(page.locator(`.sidebar-item[data-tid="${tid}"]`)).toHaveCount(1);
+  return tid;
 }
 
 export async function waitForObservedTaskAlive(

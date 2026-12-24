@@ -7,6 +7,8 @@ import { test as base, waitForObservedTaskAlive, type AgentType } from "../playw
 import { withBackend, type BackendAuth, type TestBackend } from "../lib/backend";
 import { defaultBackendDbPath, findTaskSession } from "../lib/history";
 
+export { forkTask } from "../playwright-fixtures";
+
 export {
   codexRolloutRecords,
   findFileRecursive,
@@ -21,6 +23,20 @@ export function currentTaskTid(page: Page): number {
   const match = page.url().match(/\/task\/(\d+)(?:$|[/?#])/);
   if (!match) throw new Error(`Could not extract tid from URL: ${page.url()}`);
   return Number(match[1]);
+}
+
+/** Create a task from the New Task page and return its tid once it is open and listed.
+ * Do not look for a new sidebar row instead: after a load the sidebar can still be filling in. */
+export async function composeTask(
+  page: Page,
+  compose: () => Promise<void>,
+): Promise<number> {
+  await expect(page).not.toHaveURL(/\/task\/\d+/);
+  await compose();
+  await expect(page).toHaveURL(/\/task\/\d+(?:$|[/?#])/);
+  const tid = currentTaskTid(page);
+  await expect(page.locator(`.sidebar-item[data-tid="${tid}"]`)).toHaveCount(1);
+  return tid;
 }
 
 /** Navigate to the welcome page, click +, and wait for the InputBox to be ready. */

@@ -1,36 +1,12 @@
 import type { TaskCatalogRow } from "../../web/src/protocol";
 import {
+  composeTask,
   test,
   expect,
   enterSession,
   responseTimeout,
   assistantText,
 } from "./fixtures";
-import type { Page } from "./fixtures";
-
-async function snapshotTids(page: Page): Promise<Set<string>> {
-  const tids = await page
-    .locator(".sidebar-item[data-tid]")
-    .evaluateAll((els: Element[]) =>
-      els.map((el) => el.getAttribute("data-tid")!),
-    );
-  return new Set(tids);
-}
-
-async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
-  let newTid: string | undefined;
-  await expect(async () => {
-    const tids = await page
-      .locator(".sidebar-item[data-tid]")
-      .evaluateAll((els: Element[]) =>
-        els.map((el) => el.getAttribute("data-tid")!),
-      );
-    newTid = tids.find((tid: string) => !before.has(tid));
-    expect(newTid).toBeTruthy();
-  }).toPass();
-  return newTid!;
-}
-
 test("changing agent type after draft creation updates backend", async ({
   page,
   agentType,
@@ -74,15 +50,12 @@ test("changing agent type after draft creation updates backend", async ({
     .boundingBox())!;
   expect(agentPicker.width).toBe(taskTypePicker.width);
 
-  const before = await snapshotTids(page);
-
   // Type something to create a draft task
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill('reply with "agent-type-change-test"');
-
-  // Wait for draft to appear in sidebar
-  const draftTid = await waitForNewTid(page, before);
+  const draftTid = await composeTask(page, () =>
+    input.fill('reply with "agent-type-change-test"'),
+  );
   await expect(
     page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
   ).toBeVisible();
@@ -100,8 +73,7 @@ test("changing agent type after draft creation updates backend", async ({
   });
 
   // Verify the backend task has the changed agent_name
-  const tid = parseInt(draftTid);
   await expect
-    .poll(() => taskUpdatedEvents.findLast((e) => e.tid === tid)?.agent_name)
+    .poll(() => taskUpdatedEvents.findLast((e) => e.tid === draftTid)?.agent_name)
     .toBe(targetAgent);
 });

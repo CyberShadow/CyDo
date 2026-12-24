@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import {
+  composeTask,
   test,
   expect,
   enterSession,
@@ -216,39 +217,14 @@ async function installOutboundHoldingObserver(
   };
 }
 
-async function snapshotTids(page: Page): Promise<Set<string>> {
-  const tids = await page
-    .locator(".sidebar-item[data-tid]")
-    .evaluateAll((els: Element[]) =>
-      els.map((el) => el.getAttribute("data-tid")!),
-    );
-  return new Set(tids);
-}
-
-async function waitForNewTid(page: Page, before: Set<string>): Promise<number> {
-  let tid: string | undefined;
-  await expect(async () => {
-    const tids = await page
-      .locator(".sidebar-item[data-tid]")
-      .evaluateAll((els: Element[]) =>
-        els.map((el) => el.getAttribute("data-tid")!),
-      );
-    tid = tids.find((candidate) => !before.has(candidate));
-    expect(tid).toBeTruthy();
-  }).toPass();
-  return Number(tid);
-}
-
 async function createPersistedDraft(
   page: Page,
   observer: PageObserver,
   text: string,
 ): Promise<number> {
-  const before = await snapshotTids(page);
   const input = page.locator(".input-textarea:visible");
   await expect(input).toHaveCount(1);
-  await input.fill(text);
-  const tid = await waitForNewTid(page, before);
+  const tid = await composeTask(page, () => input.fill(text));
   await expect
     .poll(() =>
       observer

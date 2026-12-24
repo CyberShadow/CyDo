@@ -1,33 +1,11 @@
 import {
+  composeTask,
   test,
   expect,
   enterSession,
 } from "./fixtures";
 import type { Page } from "./fixtures";
 import type { WsMessage } from "../../web/src/protocol";
-
-async function snapshotTids(page: Page): Promise<Set<string>> {
-  const tids = await page
-    .locator(".sidebar-item[data-tid]")
-    .evaluateAll((els: Element[]) =>
-      els.map((el) => el.getAttribute("data-tid")!),
-    );
-  return new Set(tids);
-}
-
-async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
-  let newTid: string | undefined;
-  await expect(async () => {
-    const tids = await page
-      .locator(".sidebar-item[data-tid]")
-      .evaluateAll((els: Element[]) =>
-        els.map((el) => el.getAttribute("data-tid")!),
-      );
-    newTid = tids.find((tid: string) => !before.has(tid));
-    expect(newTid).toBeTruthy();
-  }).toPass();
-  return newTid!;
-}
 
 type ControlFrame = Partial<
   Pick<
@@ -151,15 +129,12 @@ test("sidebar icon updates when entry point changed on draft", async ({
 }) => {
   await enterSession(page);
 
-  const before = await snapshotTids(page);
-
   // Type something to create a draft task (default type is "conversation" in test env)
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill("sidebar icon test");
-
-  // Wait for draft to appear in sidebar
-  const draftTid = await waitForNewTid(page, before);
+  const draftTid = await composeTask(page, () =>
+    input.fill("sidebar icon test"),
+  );
   await expect(
     page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
   ).toBeVisible();
@@ -186,15 +161,12 @@ test("entry point persists across page reload on draft", async ({ page }) => {
   const recorder = installOutboundRecorder(page);
   await enterSession(page);
 
-  const before = await snapshotTids(page);
-
   // Type something to create a draft task
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill("entry point reload test");
-
-  // Wait for draft to appear in sidebar
-  const draftTid = await waitForNewTid(page, before);
+  const draftTid = await composeTask(page, () =>
+    input.fill("entry point reload test"),
+  );
   await expect(
     page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
   ).toBeVisible();
@@ -208,7 +180,7 @@ test("entry point persists across page reload on draft", async ({ page }) => {
   await waitForPersistedDraft(
     recorder,
     persistenceStart,
-    Number(draftTid),
+    draftTid,
     "entry point reload test",
     { entryPoint: "blank" },
   );
@@ -242,15 +214,12 @@ test("agent type persists across page reload on draft", async ({
     .evaluate((option: HTMLOptionElement) => option.value);
   expect(targetAgent).toBeTruthy();
 
-  const before = await snapshotTids(page);
-
   // Type something to create a draft task
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill("agent type reload test");
-
-  // Wait for draft to appear in sidebar
-  const draftTid = await waitForNewTid(page, before);
+  const draftTid = await composeTask(page, () =>
+    input.fill("agent type reload test"),
+  );
   await expect(
     page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
   ).toBeVisible();
@@ -262,7 +231,7 @@ test("agent type persists across page reload on draft", async ({
   await waitForPersistedDraft(
     recorder,
     persistenceStart,
-    Number(draftTid),
+    draftTid,
     "agent type reload test",
     { agentName: targetAgent },
   );

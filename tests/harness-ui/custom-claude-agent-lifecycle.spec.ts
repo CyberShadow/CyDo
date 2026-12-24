@@ -23,6 +23,7 @@ import { join, dirname, relative, basename } from "path";
 import { writeTestConfig } from "../lib/config";
 
 import {
+  composeTask,
   waitForTaskAlive,
   test,
   expect,
@@ -35,29 +36,6 @@ import {
   lastAssistantText,
 } from "./fixtures";
 import type { Page } from "./fixtures";
-
-async function snapshotTids(page: Page): Promise<Set<string>> {
-  const tids = await page
-    .locator(".sidebar-item[data-tid]")
-    .evaluateAll((els: Element[]) =>
-      els.map((el) => el.getAttribute("data-tid")!),
-    );
-  return new Set(tids);
-}
-
-async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
-  let newTid: string | undefined;
-  await expect(async () => {
-    const tids = await page
-      .locator(".sidebar-item[data-tid]")
-      .evaluateAll((els: Element[]) =>
-        els.map((el) => el.getAttribute("data-tid")!),
-      );
-    newTid = tids.find((tid: string) => !before.has(tid));
-    expect(newTid).toBeTruthy();
-  }).toPass();
-  return newTid!;
-}
 
 test.describe("Configured Claude agent", () => {
   test.use({
@@ -132,23 +110,21 @@ workspaces:
       await enterSession(page);
       await expect(page.locator(".agent-picker")).toHaveValue("claude");
 
-      const before = await snapshotTids(page);
       const input = page.locator(".input-textarea:visible").first();
       await input.click();
-      await input.fill('reply with "custom agent reload transcript test"');
-
-      const draftTid = await waitForNewTid(page, before);
+      const draftTid = await composeTask(page, () =>
+        input.fill('reply with "custom agent reload transcript test"'),
+      );
       await expect(
         page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
       ).toBeVisible();
 
       await page.locator(".agent-picker").selectOption("work-claude");
       await expect(page.locator(".agent-picker")).toHaveValue("work-claude");
-      const tid = parseInt(draftTid, 10);
       await expect
-        .poll(() => selectionFrames.filter((e) => e.tid === tid).at(-1))
+        .poll(() => selectionFrames.filter((e) => e.tid === draftTid).at(-1))
         .toMatchObject({
-          tid,
+          tid: draftTid,
           agent_name: "work-claude",
         });
       await page.locator(".btn-send:visible").first().click();
@@ -158,15 +134,15 @@ workspaces:
       ).toBeVisible({ timeout: responseTimeout(agentType) });
 
       await expect
-        .poll(() => taskUpdatedEvents.filter((e) => e.tid === tid).at(-1))
+        .poll(() => taskUpdatedEvents.filter((e) => e.tid === draftTid).at(-1))
         .toMatchObject({
-          tid,
+          tid: draftTid,
           agent_name: "work-claude",
         });
       await expect
-        .poll(() => initEvents.find((e) => e.tid === tid))
+        .poll(() => initEvents.find((e) => e.tid === draftTid))
         .toMatchObject({
-          tid,
+          tid: draftTid,
           agent_name: "work-claude",
           agent: "claude",
         });

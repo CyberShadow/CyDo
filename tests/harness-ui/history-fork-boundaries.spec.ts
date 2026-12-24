@@ -1,4 +1,6 @@
 import {
+  forkTask,
+  composeTask,
   activeStatusBand,
   test,
   expect,
@@ -11,30 +13,6 @@ import {
   currentTaskTid,
 } from "./fixtures";
 import type { Page } from "@playwright/test";
-
-async function snapshotTids(page: Page): Promise<Set<string>> {
-  return new Set(
-    await page
-      .locator(".sidebar-item[data-tid]")
-      .evaluateAll((items) =>
-        items.map((item) => item.getAttribute("data-tid")!),
-      ),
-  );
-}
-
-async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
-  let tid: string | undefined;
-  await expect(async () => {
-    const tids = await page
-      .locator(".sidebar-item[data-tid]")
-      .evaluateAll((items) =>
-        items.map((item) => item.getAttribute("data-tid")!),
-      );
-    tid = tids.find((candidate) => !before.has(candidate));
-    expect(tid).toBeTruthy();
-  }).toPass();
-  return tid!;
-}
 
 async function resume(page: Page, agentType: string) {
   const button = page.locator(
@@ -73,14 +51,14 @@ async function fork(page: Page, selector: string, marker: string) {
 }
 
 async function createParent(page: Page, prefix: string, agentType: string) {
-  const before = await snapshotTids(page);
   const prior = `${prefix}-prior`;
   const selected = `${prefix}-selected`;
   const response = `${prefix}-response`;
   const tail = `${prefix}-tail`;
   await enterSession(page);
-  await sendMessage(page, `Reply exactly with ${prior}`);
-  const parentTid = await waitForNewTid(page, before);
+  const parentTid = await composeTask(page, () =>
+    sendMessage(page, `Reply exactly with ${prior}`),
+  );
   await expect(assistantText(page, prior)).toBeVisible({
     timeout: responseTimeout(agentType),
   });
@@ -142,13 +120,13 @@ test(
   async ({ page, agentType }) => {
     const user = await createParent(page, "LIVE_USER_FORK", agentType);
     const userParentHistory = await activeHistory(page);
-    const beforeUserFork = await snapshotTids(page);
-    await fork(
-      page,
-      ".user-message:not(.pending):not(.meta-message)",
-      user.selected,
+    const userChildTid = await forkTask(page, user.parentTid, () =>
+      fork(
+        page,
+        ".user-message:not(.pending):not(.meta-message)",
+        user.selected,
+      ),
     );
-    const userChildTid = await waitForNewTid(page, beforeUserFork);
     await expect(page).toHaveURL(new RegExp(`/task/${userChildTid}$`));
     await assertChild(
       page,
@@ -186,9 +164,9 @@ test(
       agentType,
     );
     const assistantParentHistory = await activeHistory(page);
-    const beforeAssistantFork = await snapshotTids(page);
-    await fork(page, ".assistant-message", assistant.response);
-    const assistantChildTid = await waitForNewTid(page, beforeAssistantFork);
+    const assistantChildTid = await forkTask(page, assistant.parentTid, () =>
+      fork(page, ".assistant-message", assistant.response),
+    );
     await expect(page).toHaveURL(new RegExp(`/task/${assistantChildTid}$`));
     await assertChild(
       page,
@@ -229,9 +207,9 @@ test(
       timeout: responseTimeout(agentType),
     });
     const offlineParentHistory = await activeHistory(page);
-    const beforeOfflineFork = await snapshotTids(page);
-    await fork(page, ".assistant-message", offline.response);
-    const offlineChildTid = await waitForNewTid(page, beforeOfflineFork);
+    const offlineChildTid = await forkTask(page, offline.parentTid, () =>
+      fork(page, ".assistant-message", offline.response),
+    );
     await expect(page).toHaveURL(new RegExp(`/task/${offlineChildTid}$`));
     await assertChild(
       page,
@@ -299,10 +277,8 @@ test(
     ) {
       await expect(forkButton).toHaveCount(0);
     } else {
-      const beforeFork = await snapshotTids(page);
       await expect(forkButton).toBeVisible();
-      await forkButton.click();
-      const childTid = await waitForNewTid(page, beforeFork);
+      const childTid = await forkTask(page, sourceTid, () => forkButton.click());
       await expect(page).toHaveURL(new RegExp(`/task/${childTid}$`));
       await expect(assistantText(page, earlierReply)).toBeVisible();
       await expect(
@@ -354,11 +330,11 @@ test(
         true,
       );
     }).toPass();
-    const before = await snapshotTids(page);
 
     forkPolicies.length = 0;
-    await fork(page, ".assistant-message", reply);
-    const childTid = await waitForNewTid(page, before);
+    const childTid = await forkTask(page, sourceTid, () =>
+      fork(page, ".assistant-message", reply),
+    );
     await expect(page).toHaveURL(new RegExp(`/task/${childTid}$`));
     await expect(assistantText(page, reply)).toBeVisible();
     await expect.poll(() => forkPolicies).toEqual([false, true]);

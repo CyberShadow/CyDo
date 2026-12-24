@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import {
+  composeTask,
   test,
   expect,
   enterSession,
@@ -129,29 +130,6 @@ function installPassiveRecorder(page: Page): PassiveRecorder {
       ),
     createdTasks: () => createdTasks,
   };
-}
-
-async function snapshotTids(page: Page): Promise<Set<string>> {
-  const tids = await page
-    .locator(".sidebar-item[data-tid]")
-    .evaluateAll((els: Element[]) =>
-      els.map((el) => el.getAttribute("data-tid")!),
-    );
-  return new Set(tids);
-}
-
-async function waitForNewTid(page: Page, before: Set<string>): Promise<number> {
-  let tid: string | undefined;
-  await expect(async () => {
-    const tids = await page
-      .locator(".sidebar-item[data-tid]")
-      .evaluateAll((els: Element[]) =>
-        els.map((el) => el.getAttribute("data-tid")!),
-      );
-    tid = tids.find((candidate) => !before.has(candidate));
-    expect(tid).toBeTruthy();
-  }).toPass();
-  return Number(tid);
 }
 
 async function taskURLFromSidebar(page: Page, tid: number): Promise<string> {
@@ -348,9 +326,9 @@ test("direct task route opens its own editor after the initial snapshot", async 
     persistedAgent,
   );
 
-  const before = await snapshotTids(seedPage);
-  await seedPage.locator(".input-textarea:visible").fill(persistedText);
-  const tid = await waitForNewTid(seedPage, before);
+  const tid = await composeTask(seedPage, () =>
+    seedPage.locator(".input-textarea:visible").fill(persistedText),
+  );
   await waitForPersistedForm(
     seedRecorder,
     tid,

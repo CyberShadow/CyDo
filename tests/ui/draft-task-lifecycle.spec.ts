@@ -1,5 +1,6 @@
 import type { WsMessage } from "../../web/src/protocol";
 import {
+  composeTask,
   test,
   expect,
   enterSession,
@@ -7,30 +8,6 @@ import {
   responseTimeout,
   assistantText,
 } from "./fixtures";
-import type { Page } from "./fixtures";
-
-async function snapshotTids(page: Page): Promise<Set<string>> {
-  const tids = await page
-    .locator(".sidebar-item[data-tid]")
-    .evaluateAll((els: Element[]) =>
-      els.map((el) => el.getAttribute("data-tid")!),
-    );
-  return new Set(tids);
-}
-
-async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
-  let newTid: string | undefined;
-  await expect(async () => {
-    const tids = await page
-      .locator(".sidebar-item[data-tid]")
-      .evaluateAll((els: Element[]) =>
-        els.map((el) => el.getAttribute("data-tid")!),
-      );
-    newTid = tids.find((tid: string) => !before.has(tid));
-    expect(newTid).toBeTruthy();
-  }).toPass();
-  return newTid!;
-}
 
 test("task created on first keystroke, deleted on blanking", async ({
   page,
@@ -38,22 +15,17 @@ test("task created on first keystroke, deleted on blanking", async ({
   await enterSession(page);
 
   const observer = await openDraftObserver(page);
-  const before = await snapshotTids(page);
-
   // Type a character to trigger draft task creation
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill("x");
-
-  // Wait for a new draft sidebar item to appear
-  const draftTid = await waitForNewTid(page, before);
+  const draftTid = await composeTask(page, () => input.fill("x"));
 
   // Assert the new sidebar item has draft styling
   await expect(
     page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
   ).toBeVisible();
 
-  await observer.waitFor(Number(draftTid), "x");
+  await observer.waitFor(draftTid, "x");
 
   // Clear the text to trigger draft deletion
   await input.fill("");
@@ -67,15 +39,12 @@ test("task created on first keystroke, deleted on blanking", async ({
 test("draft task becomes active on send", async ({ page, agentType }) => {
   await enterSession(page);
 
-  const before = await snapshotTids(page);
-
   // Type text to create draft task
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill('Please reply with "draft-active-test"');
-
-  // Wait for draft to appear in sidebar
-  const draftTid = await waitForNewTid(page, before);
+  const draftTid = await composeTask(page, () =>
+    input.fill('Please reply with "draft-active-test"'),
+  );
 
   // Send the message
   await page.locator(".btn-send:visible").first().click();
@@ -102,22 +71,17 @@ test("draft task becomes active on send", async ({ page, agentType }) => {
 test("no remount during draft creation", async ({ page, agentType }) => {
   await enterSession(page);
 
-  const before = await snapshotTids(page);
-
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
 
   const initialInput = await input.elementHandle();
   // Trigger draft creation with the first keystroke, then wait for the
   // promotion boundary to settle before continuing to type through it.
-  await input.press("h");
-
-  const draftTid = await waitForNewTid(page, before);
+  const draftTid = await composeTask(page, () => input.press("h"));
   await expect(
     page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
   ).toBeVisible();
 
-  await expect(page).toHaveURL(new RegExp(`/task/${draftTid}(?:/|$)`));
   expect(await initialInput!.evaluate((element) => element.isConnected)).toBe(
     true,
   );
@@ -145,9 +109,7 @@ test("multiple draft create-delete cycles", async ({ page }) => {
   await input.click();
 
   // Cycle 1: type → draft created
-  const before1 = await snapshotTids(page);
-  await input.fill("first draft");
-  const tid1 = await waitForNewTid(page, before1);
+  const tid1 = await composeTask(page, () => input.fill("first draft"));
 
   // Clear → draft deleted
   await input.fill("");
@@ -156,9 +118,7 @@ test("multiple draft create-delete cycles", async ({ page }) => {
   ).not.toBeAttached();
 
   // Cycle 2: type new text → new draft created (different tid)
-  const before2 = await snapshotTids(page);
-  await input.fill("second draft");
-  const tid2 = await waitForNewTid(page, before2);
+  const tid2 = await composeTask(page, () => input.fill("second draft"));
 
   // The two drafts should have different task IDs
   expect(tid2).not.toBe(tid1);
@@ -174,15 +134,12 @@ test("multiple draft create-delete cycles", async ({ page }) => {
 test("draft task visible to second client", async ({ page, browser }) => {
   await enterSession(page);
 
-  const before = await snapshotTids(page);
-
   // Client 1: type text (creates draft)
   const input1 = page.locator(".input-textarea:visible").first();
   await input1.click();
-  await input1.fill("visible to others");
-
-  // Wait for new draft to appear in client 1's sidebar
-  const draftTid = await waitForNewTid(page, before);
+  const draftTid = await composeTask(page, () =>
+    input1.fill("visible to others"),
+  );
 
   // Open second page (client 2)
   const context2 = await browser.newContext();
@@ -223,20 +180,16 @@ test("new task opens a blank composition after local promotion", async ({
 
   await enterSession(page);
 
-  const before = await snapshotTids(page);
-
   // Create and persist draft A.
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill("draft navigation test");
-
-  // The sidebar's concrete task id confirms the empty draft was persisted.
-  const draftTid = await waitForNewTid(page, before);
+  const draftTid = await composeTask(page, () =>
+    input.fill("draft navigation test"),
+  );
   await expect(
     page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
   ).toBeVisible();
 
-  await expect(page).toHaveURL(new RegExp(`/task/${draftTid}(?:/|$)`));
   await page.locator(".sidebar-new-task").click();
 
   const projectInput = page.locator(".input-textarea:visible");
@@ -270,12 +223,12 @@ test("new task is blank after leaving a directly opened persisted draft", async 
   const seedContext = await browser.newContext({ baseURL });
   const seedPage = await seedContext.newPage();
   const persistedText = "persisted draft must not become a new task";
-  let draftTid: string;
+  let draftTid: number;
   try {
     await enterSession(seedPage);
-    const before = await snapshotTids(seedPage);
-    await seedPage.locator(".input-textarea:visible").fill(persistedText);
-    draftTid = await waitForNewTid(seedPage, before);
+    draftTid = await composeTask(seedPage, () =>
+      seedPage.locator(".input-textarea:visible").fill(persistedText),
+    );
     // Read the body after reload to verify persistence.
     await seedPage.reload();
     await seedPage.locator(`.sidebar-item[data-tid="${draftTid}"]`).click();
@@ -313,17 +266,13 @@ test("new task is blank after leaving a directly opened persisted draft", async 
 test("draft sidebar title survives page reload", async ({ page }) => {
   await enterSession(page);
 
-  const before = await snapshotTids(page);
   const draft = "my important draft title";
   const observer = await openDraftObserver(page);
 
   // Type text to create draft task
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill(draft);
-
-  // Wait for draft to appear in sidebar
-  const draftTid = await waitForNewTid(page, before);
+  const draftTid = await composeTask(page, () => input.fill(draft));
 
   // Verify sidebar shows draft text as title (before reload)
   const sidebarLabel = page.locator(
@@ -331,7 +280,7 @@ test("draft sidebar title survives page reload", async ({ page }) => {
   );
   await expect(sidebarLabel).toHaveText(draft);
 
-  await observer.waitFor(Number(draftTid), draft);
+  await observer.waitFor(draftTid, draft);
   await observer.peer.close();
 
   // Navigate Home so InputBox for this task is NOT mounted after reload.
@@ -356,18 +305,14 @@ test("draft sidebar title survives page reload", async ({ page }) => {
 test("draft deletable after page reload", async ({ page }) => {
   await enterSession(page);
 
-  const before = await snapshotTids(page);
   const draft = "delete after reload";
   const observer = await openDraftObserver(page);
 
   // Type text to create draft task
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill(draft);
-
-  // Wait for the draft task and its persisted text.
-  const draftTid = await waitForNewTid(page, before);
-  await observer.waitFor(Number(draftTid), draft);
+  const draftTid = await composeTask(page, () => input.fill(draft));
+  await observer.waitFor(draftTid, draft);
   await observer.peer.close();
 
   // Reload the page

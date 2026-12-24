@@ -9,30 +9,6 @@ import {
   historyPathForTask,
   readHistoryFile,
 } from "./fixtures";
-import type { Page } from "./fixtures";
-
-async function snapshotTids(page: Page): Promise<Set<string>> {
-  const tids = await page
-    .locator(".sidebar-item[data-tid]")
-    .evaluateAll((els: Element[]) =>
-      els.map((el) => el.getAttribute("data-tid")!),
-    );
-  return new Set(tids);
-}
-
-async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
-  let newTid: string | undefined;
-  await expect(async () => {
-    const tids = await page
-      .locator(".sidebar-item[data-tid]")
-      .evaluateAll((els: Element[]) =>
-        els.map((el) => el.getAttribute("data-tid")!),
-      );
-    newTid = tids.find((tid: string) => !before.has(tid));
-    expect(newTid).toBeTruthy();
-  }).toPass();
-  return newTid!;
-}
 
 test("fast typing must wait for task_created before Send", async ({ page, agentType }) => {
   const sends: WsRequest[] = [];
@@ -44,8 +20,6 @@ test("fast typing must wait for task_created before Send", async ({ page, agentT
     }
   });
   await enterSession(page);
-
-  const before = await snapshotTids(page);
 
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
@@ -116,13 +90,8 @@ test("fast typing must wait for task_created before Send", async ({ page, agentT
       .toBe(seal.item_id);
   }
 
-  // Assert no zombie draft tasks remain — any new sidebar items should not
-  // have .draft-label (the sent task becomes active, not a lingering draft).
-  const current = await snapshotTids(page);
-  const newTids = [...current].filter((tid) => !before.has(tid));
-  for (const tid of newTids) {
-    await expect(
-      page.locator(`.sidebar-item[data-tid="${tid}"] .draft-label`),
-    ).not.toBeAttached();
-  }
+  await expect(
+    page.locator(`.sidebar-item[data-tid="${currentTaskTid(page)}"]`),
+  ).toHaveCount(1);
+  await expect(page.locator(".sidebar-item[data-tid] .draft-label")).toHaveCount(0);
 });

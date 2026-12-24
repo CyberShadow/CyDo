@@ -1,29 +1,4 @@
-import { test, expect, enterSession } from "./fixtures";
-import type { Page } from "./fixtures";
-
-async function snapshotTids(page: Page): Promise<Set<string>> {
-  const tids = await page
-    .locator(".sidebar-item[data-tid]")
-    .evaluateAll((els: Element[]) =>
-      els.map((el) => el.getAttribute("data-tid")!),
-    );
-  return new Set(tids);
-}
-
-async function waitForNewTid(page: Page, before: Set<string>): Promise<string> {
-  let newTid: string | undefined;
-  await expect(async () => {
-    const tids = await page
-      .locator(".sidebar-item[data-tid]")
-      .evaluateAll((els: Element[]) =>
-        els.map((el) => el.getAttribute("data-tid")!),
-      );
-    newTid = tids.find((tid: string) => !before.has(tid));
-    expect(newTid).toBeTruthy();
-  }).toPass();
-  return newTid!;
-}
-
+import { composeTask, test, expect, enterSession } from "./fixtures";
 test("agent type dropdown not reset when typing first character", async ({
   page,
 }) => {
@@ -38,8 +13,6 @@ test("agent type dropdown not reset when typing first character", async ({
   // Agent picker should be visible in draft mode
   await expect(page.locator(".agent-picker")).toBeVisible();
 
-  const before = await snapshotTids(page);
-
   // Select a non-default agent type before typing
   await page.locator(".agent-picker").selectOption(targetAgent);
   await expect(page.locator(".agent-picker")).toHaveValue(targetAgent);
@@ -47,10 +20,7 @@ test("agent type dropdown not reset when typing first character", async ({
   // Type a character — this triggers onContentStart → createDraftTask
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill("x");
-
-  // Wait for draft task to appear in sidebar (confirms backend task was created)
-  await waitForNewTid(page, before);
+  await composeTask(page, () => input.fill("x"));
 
   // The agent picker should still show the user's selection, not the backend default
   await expect(page.locator(".agent-picker")).toHaveValue(targetAgent);
@@ -72,8 +42,6 @@ test("agent type dropdown not reset when typing then deleting", async ({
 
   await expect(page.locator(".agent-picker")).toBeVisible();
 
-  const before = await snapshotTids(page);
-
   // Select a non-default agent type
   await page.locator(".agent-picker").selectOption(targetAgent);
   await expect(page.locator(".agent-picker")).toHaveValue(targetAgent);
@@ -81,10 +49,7 @@ test("agent type dropdown not reset when typing then deleting", async ({
   // Type a character — creates a draft task
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill("x");
-
-  // Wait for draft to appear
-  const draftTid = await waitForNewTid(page, before);
+  const draftTid = await composeTask(page, () => input.fill("x"));
   await expect(
     page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
   ).toBeVisible();
@@ -109,8 +74,6 @@ test("task type dropdown not reset when typing then deleting", async ({
   // Task type picker should be visible in draft mode
   await expect(page.locator(".task-type-picker")).toBeVisible();
 
-  const before = await snapshotTids(page);
-
   // Select a non-default task type before typing
   await page.locator(".task-type-row", { hasText: "blank" }).click();
   await expect(
@@ -120,10 +83,7 @@ test("task type dropdown not reset when typing then deleting", async ({
   // Type a character — creates a draft task
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill("x");
-
-  // Wait for draft to appear
-  const draftTid = await waitForNewTid(page, before);
+  const draftTid = await composeTask(page, () => input.fill("x"));
   await expect(
     page.locator(`.sidebar-item[data-tid="${draftTid}"] .draft-label`),
   ).toBeVisible();

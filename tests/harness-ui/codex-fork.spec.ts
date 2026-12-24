@@ -14,6 +14,8 @@ import {
 import { basename, dirname, join, relative } from "path";
 import { writeTestConfig } from "../lib/config";
 import {
+  forkTask,
+  composeTask,
   waitForTaskAlive,
   test,
   expect,
@@ -31,34 +33,6 @@ import {
   readHistoryFile,
 } from "./fixtures";
 import type { Page } from "@playwright/test";
-
-async function snapshotTids(
-  page: Parameters<typeof sendMessage>[0],
-): Promise<Set<string>> {
-  const tids = await page
-    .locator(".sidebar-item[data-tid]")
-    .evaluateAll((els: Element[]) =>
-      els.map((el) => el.getAttribute("data-tid")!),
-    );
-  return new Set(tids);
-}
-
-async function waitForNewTid(
-  page: Parameters<typeof sendMessage>[0],
-  before: Set<string>,
-): Promise<string> {
-  let newTid: string | undefined;
-  await expect(async () => {
-    const tids = await page
-      .locator(".sidebar-item[data-tid]")
-      .evaluateAll((els: Element[]) =>
-        els.map((el) => el.getAttribute("data-tid")!),
-      );
-    newTid = tids.find((tid: string) => !before.has(tid));
-    expect(newTid).toBeTruthy();
-  }).toPass();
-  return newTid!;
-}
 
 async function resumeIfNeeded(page: Parameters<typeof sendMessage>[0]) {
   const resumeBtn = page.locator(".btn-banner-resume:visible").first();
@@ -136,8 +110,8 @@ function observeSuccessfulTurns(page: Page) {
       }
     });
   });
-  return (tid: string | number, count: number) =>
-    expect.poll(() => counts.get(Number(tid)) ?? 0).toBe(count);
+  return (tid: number, count: number) =>
+    expect.poll(() => counts.get(tid) ?? 0).toBe(count);
 }
 
 async function undoUserMessage(page: Page, text: string) {
@@ -197,10 +171,9 @@ test(
     const parentOnly = "FORK_PARENT_ONLY";
 
     await enterSession(page);
-    const before = await snapshotTids(page);
-
-    await sendMessage(page, `Reply exactly with ${turnOne}`);
-    const parentTid = Number(await waitForNewTid(page, before));
+    const parentTid = await composeTask(page, () =>
+      sendMessage(page, `Reply exactly with ${turnOne}`),
+    );
     expect(parentTid).toBeGreaterThan(0);
     await expect(activeAssistantText(page, turnOne)).toBeVisible({
       timeout: responseTimeout(agentType),
@@ -304,12 +277,12 @@ test(
 
     const waitForSuccessfulTurns = observeSuccessfulTurns(page);
     await enterSession(page);
-    const userBefore = await snapshotTids(page);
     const offlineUser = "FORK_OFFLINE_USER";
     const offlineResponse = "FORK_OFFLINE_USER_RESPONSE";
     const offlineTail = "FORK_OFFLINE_LAST_TURN";
-    await sendMessage(page, `Reply exactly with ${turnOne}`);
-    const offlineParentTid = Number(await waitForNewTid(page, userBefore));
+    const offlineParentTid = await composeTask(page, () =>
+      sendMessage(page, `Reply exactly with ${turnOne}`),
+    );
     await expect(activeAssistantText(page, turnOne)).toBeVisible({
       timeout: responseTimeout(agentType),
     });
@@ -336,15 +309,15 @@ test(
       timeout: responseTimeout(agentType),
     });
     const offlineParentHistory = await activePersistedMessages(page);
-    const offlineTids = await snapshotTids(page);
     const offlineHistoryPath = historyPathForTask(offlineParentTid);
     const offlineRollout = readHistoryFile(offlineHistoryPath);
 
-    await forkFromMessage(page, ".user-message", offlineUser);
-    const offlineForkTid = await waitForNewTid(page, offlineTids);
+    const offlineForkTid = await forkTask(page, offlineParentTid, () =>
+      forkFromMessage(page, ".user-message", offlineUser),
+    );
     await expect(page).toHaveURL(new RegExp(`/task/${offlineForkTid}$`));
     await expect.poll(() => taskCreatedEvents).toContainEqual({
-      tid: Number(offlineForkTid),
+      tid: offlineForkTid,
       parent_tid: offlineParentTid,
       relation_type: "fork",
     });
@@ -387,9 +360,14 @@ test(
     await expect(activeAssistantText(page, offlineTail)).toBeVisible({
       timeout: responseTimeout(agentType),
     });
-    expect(await snapshotTids(page)).toEqual(
-      new Set([...offlineTids, offlineForkTid]),
-    );
+    await expect
+      .poll(async () => {
+        const tids = await page.locator(".sidebar-item[data-tid]").evaluateAll((rows) =>
+          rows.map((row) => Number(row.getAttribute("data-tid"))),
+        );
+        return new Set(tids);
+      })
+      .toEqual(new Set([parentTid, forkTid, offlineParentTid, offlineForkTid]));
     expect(await activePersistedMessages(page)).toEqual(offlineParentHistory);
     expect(readHistoryFile(offlineHistoryPath)).toBe(offlineRolloutAfterFork);
   },
@@ -416,9 +394,9 @@ test(
     const waitForSuccessfulTurns = observeSuccessfulTurns(page);
     const timeout = responseTimeout(agentType);
     await enterSession(page);
-    const before = await snapshotTids(page);
-    await sendMessage(page, earlierPrompt);
-    const parentTid = await waitForNewTid(page, before);
+    const parentTid = await composeTask(page, () =>
+      sendMessage(page, earlierPrompt),
+    );
     await expect(activeAssistantText(page, earlierReply)).toBeVisible({
       timeout,
     });
@@ -443,14 +421,14 @@ test(
     await waitForTaskAlive(page, true);
     const parentHistory = await activePersistedMessages(page);
 
-    const tidsBeforeFork = await snapshotTids(page);
-    await forkFromMessage(page, ".user-message", laterPrompt);
-    const childTid = await waitForNewTid(page, tidsBeforeFork);
+    const childTid = await forkTask(page, parentTid, () =>
+      forkFromMessage(page, ".user-message", laterPrompt),
+    );
     await expect(page).toHaveURL(new RegExp(`/task/${childTid}$`));
     await expect.poll(() => taskCreatedEvents).toContainEqual(
       expect.objectContaining({
-        tid: Number(childTid),
-        parent_tid: Number(parentTid),
+        tid: childTid,
+        parent_tid: parentTid,
         relation_type: "fork",
       }),
     );
@@ -514,9 +492,9 @@ test(
 
     const waitForSuccessfulTurns = observeSuccessfulTurns(page);
     await enterSession(page);
-    const before = await snapshotTids(page);
-    await sendMessage(page, `Reply exactly with ${marker}`);
-    const parentTid = Number(await waitForNewTid(page, before));
+    const parentTid = await composeTask(page, () =>
+      sendMessage(page, `Reply exactly with ${marker}`),
+    );
     await expect(activeAssistantText(page, marker)).toBeVisible({
       timeout: responseTimeout(agentType),
     });
@@ -525,8 +503,8 @@ test(
       messageWrapper(page, ".assistant-message", marker).locator(".fork-btn"),
     ).toHaveCount(1);
     const parentHistory = await visibleHistory(page);
-    const tidsBeforeFork = await snapshotTids(page);
 
+    const createdBeforeFork = taskCreatedEvents.length;
     await forkThroughBridge(page, parentTid, "line:999999");
     const forkError = page.locator(".command-error-dialog");
     await expect(forkError).toContainText(
@@ -534,7 +512,7 @@ test(
     );
     await forkError.getByRole("button", { name: "Dismiss" }).click();
     await expect(forkError).not.toBeVisible();
-    expect(await snapshotTids(page)).toEqual(tidsBeforeFork);
+    expect(taskCreatedEvents).toHaveLength(createdBeforeFork);
     expect(
       taskCreatedEvents.filter(
         (event) =>
@@ -573,9 +551,9 @@ test(
     });
 
     await enterSession(page);
-    const before = await snapshotTids(page);
-    await sendMessage(page, `Reply exactly with ${retained}`);
-    const parentTid = Number(await waitForNewTid(page, before));
+    const parentTid = await composeTask(page, () =>
+      sendMessage(page, `Reply exactly with ${retained}`),
+    );
     await expect(activeAssistantText(page, retained)).toBeVisible({
       timeout: responseTimeout(agentType),
     });
@@ -602,9 +580,9 @@ test(
     await expect(activeAssistantText(page, retained)).toBeVisible({
       timeout: responseTimeout(agentType),
     });
-    const tidsBeforeFork = await snapshotTids(page);
     const parentHistory = await visibleHistory(page);
 
+    const createdBeforeFork = taskCreatedEvents.length;
     await forkThroughBridge(page, staleTid, staleAnchor!);
     const forkError = page.locator(".command-error-dialog");
     await expect(forkError).toContainText(
@@ -612,7 +590,7 @@ test(
     );
     await forkError.getByRole("button", { name: "Dismiss" }).click();
     await expect(forkError).not.toBeVisible();
-    expect(await snapshotTids(page)).toEqual(tidsBeforeFork);
+    expect(taskCreatedEvents).toHaveLength(createdBeforeFork);
     expect(
       taskCreatedEvents.filter(
         (event) =>
@@ -901,9 +879,9 @@ codexProfileTest(
     });
     const waitForSuccessfulTurns = observeSuccessfulTurns(page);
     await enterSession(page);
-    const before = await snapshotTids(page);
-    await sendMessage(page, `Reply exactly with ${parentMarker}`);
-    const parentTid = await waitForNewTid(page, before);
+    const parentTid = await composeTask(page, () =>
+      sendMessage(page, `Reply exactly with ${parentMarker}`),
+    );
     await expect(activeAssistantText(page, parentMarker)).toBeVisible({
       timeout,
     });
@@ -942,11 +920,9 @@ codexProfileTest(
     );
 
     // Fork from the parent's turn while the parent session is still alive.
-    // Exclude parentTid too — reusing the original `before` set alone would
-    // let this match parentTid again, since it also satisfies "not in the
-    // pre-session baseline".
-    await forkFromMessage(page, ".assistant-message", parentMarker);
-    const forkTid = await waitForNewTid(page, new Set([...before, parentTid]));
+    const forkTid = await forkTask(page, parentTid, () =>
+      forkFromMessage(page, ".assistant-message", parentMarker),
+    );
     await expect(page).toHaveURL(new RegExp(`/task/${forkTid}$`));
 
     // Let the child's copied history (and its dead-state resume banner)

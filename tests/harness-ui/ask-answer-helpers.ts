@@ -7,7 +7,7 @@ import type {
   TaskEventSeqEnvelope,
   TaskReloadMessage,
 } from "../../web/src/protocol";
-import { expect, sendMessage } from "./fixtures";
+import { composeTask, enterSession, expect, sendMessage } from "./fixtures";
 import type { Frame, Locator, Page } from "@playwright/test";
 import { getCydoTaskResultItems } from "../../web/src/toolResultFields";
 import type { ToolResultContent } from "../../web/src/types";
@@ -284,13 +284,12 @@ export async function activeTid(page: Page): Promise<number> {
 }
 
 export async function createTopLevelTask(page: Page): Promise<number> {
-  const beforeTids = await sidebarTids(page);
-  const beforeMaxTid = beforeTids[beforeTids.length - 1] ?? 0;
   const marker = `top-level-ready-${Date.now()}`;
 
-  await page.goto("/");
-  await page.locator('a[title="New task"]').first().click();
-  await sendMessage(page, `reply with "${marker}"`);
+  await enterSession(page);
+  const tid = await composeTask(page, () =>
+    sendMessage(page, `reply with "${marker}"`),
+  );
   await expect(
     page
       .locator('[style*="display: contents"] .message-list')
@@ -298,14 +297,7 @@ export async function createTopLevelTask(page: Page): Promise<number> {
       .last(),
   ).toBeVisible();
 
-  await expect
-    .poll(async () => {
-      const tids = await sidebarTids(page);
-      return tids[tids.length - 1] ?? 0;
-    })
-    .toBeGreaterThan(beforeMaxTid);
-
-  return activeTid(page);
+  return tid;
 }
 
 export async function openTask(page: Page, tid: number): Promise<void> {
@@ -313,20 +305,6 @@ export async function openTask(page: Page, tid: number): Promise<void> {
   await expect(
     page.locator(`.sidebar-item[data-tid="${tid}"].active`),
   ).toBeVisible();
-}
-
-export async function sidebarTids(page: Page): Promise<number[]> {
-  await expect
-    .poll(async () => page.locator(".sidebar-item[data-tid]").count())
-    .toBeGreaterThan(0);
-  return page.locator(".sidebar-item[data-tid]").evaluateAll((nodes) =>
-    nodes
-      .map((node) =>
-        Number.parseInt((node as HTMLElement).dataset.tid ?? "", 10),
-      )
-      .filter((tid) => Number.isInteger(tid))
-      .sort((a, b) => a - b),
-  );
 }
 
 export function observeSelectionHistory(page: Page) {
