@@ -19,7 +19,6 @@ struct TaskSpawnOptions
 	bool requireNonInitParent;
 	bool reportBwrapChild = true;
 	EnvironmentEntry[] driverEnv;
-	bool useChildEnvForLauncher;
 	bool useChildCwdForLauncher;
 	bool scoped = true;
 	bool mergeStderr;
@@ -93,12 +92,6 @@ final class SpawnInvocation
 				invocation.requireNonInitParent = options.requireNonInitParent;
 				if (options.reportBwrapChild && recipe.bwrapArgs.length)
 					invocation.bwrapIndex = recipe.scopeArgs.length;
-				if (options.useChildEnvForLauncher)
-				{
-					invocation.launcherEnv = core.env.dup;
-					foreach (entry; core.driverEnv)
-						invocation.launcherEnv[entry.name] = entry.value;
-				}
 				if (options.useChildCwdForLauncher)
 					invocation.launcherCwd = core.cwd;
 			}

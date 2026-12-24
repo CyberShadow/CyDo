@@ -1012,9 +1012,7 @@ class AgentProcess
 			}
 
 			auto argv = launch.argv;
-			auto env = launch.env;
 			tracef("Spawning agent process: %s", argv);
-			tracef("Environment: %s", env);
 			advanceSetupPhase(phase, SetupPhase.spawning);
 			version (linux)
 				inheritReportPipes(childFds);

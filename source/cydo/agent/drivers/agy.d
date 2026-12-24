@@ -911,7 +911,7 @@ private SpawnInvocation agyInvocation(ProcessLaunch launch, string[] argv,
 		defaults = [EnvironmentEntry("BROWSER", "false")];
 	return SpawnInvocation.forTask(launch, argv, TaskSpawnOptions(memoryScopeSlice: memoryScopeSlice,
 		requireNonInitParent: requireNonInitParent, driverEnv: driverEnv,
-		useChildEnvForLauncher: true, useChildCwdForLauncher: true, driverEnvDefaults: defaults));
+		useChildCwdForLauncher: true, driverEnvDefaults: defaults));
 }
 
 private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
@@ -4307,6 +4307,44 @@ unittest
 
 	if (externalTestsEnabled("Antigravity BROWSER in real bwrap"))
 		assertAgyBrowserInChild(true, true);
+}
+
+version (linux)
+@("Antigravity's environment reaches the child only through the environment descriptor")
+unittest
+{
+	import cydo.runtime.launch.invocation : lowerInvocation, SetupPhase;
+	import std.algorithm : canFind, find, splitter;
+	import std.file : read, thisExePath;
+
+	enum marker = "sentinel-agy-env";
+	auto scratch = TestDir("agy-launcher-env");
+	foreach (bubblewrap; [false, true])
+	{
+		LinuxLaunchRecipe recipe;
+		if (bubblewrap)
+			recipe.bwrapArgs = [thisExePath()];
+		auto spec = ProcessSpec(cwd: scratch.path, env: ["CYDO_TEST_TOKEN": marker]);
+		auto launch = testLaunch(profile: NativeHistoryProfile(AgentDriver.agy, scratch.sub("profile")),
+			spec: spec, recipe: recipe, isolation: bubblewrap
+				? LaunchIsolation.bubblewrap : LaunchIsolation.disabledByConfig).launch;
+
+		auto phase = SetupPhase.preparing;
+		auto lowered = lowerInvocation(agyInvocation(launch, ["/bin/true"],
+				driverEnv: [EnvironmentEntry("ANTIGRAVITY_APP_DATA_DIR", "/disposable-profile")]),
+			ProcessSpec.init.stdin, ProcessSpec.init.stdout, ProcessSpec.init.stderr, phase);
+		scope (exit) lowered.closeReportPipes();
+
+		assert(lowered.process.env.length == 0, to!string(lowered.process.env.keys));
+		auto argv = lowered.process.argv;
+		foreach (arg; argv)
+			assert(!arg.canFind(marker), arg);
+		auto envFd = argv.find("--env-fd")[1];
+		auto records = (cast(string) read("/proc/self/fd/" ~ envFd)).splitter('\0');
+		assert(records.canFind("CYDO_TEST_TOKEN=" ~ marker));
+		assert(records.canFind("BROWSER=false"));
+		assert(records.canFind("ANTIGRAVITY_APP_DATA_DIR=/disposable-profile"));
+	}
 }
 
 version (linux) version (unittest) package(cydo)
