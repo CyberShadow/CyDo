@@ -128,7 +128,12 @@ unittest // Launch prompt helpers enable guidance for the shipped integrator sin
 
 	auto integrator = render("integrator", "integrator");
 	assert(integrator.canFind("## Status File") && integrator.canFind(path), integrator);
+	assert(integrator.canFind("## Reaching the User"), integrator);
 
 	auto plan = render("plan");
 	assert(!plan.canFind("## Status File") && !plan.canFind(path), plan);
+	assert(!plan.canFind("## Reaching the User"), plan);
+
+	auto conversation = render("conversation");
+	assert(!conversation.canFind("## Reaching the User"), conversation);
 }

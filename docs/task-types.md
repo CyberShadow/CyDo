@@ -258,7 +258,7 @@ Keep these DJinja rules in mind when writing expressions:
 ### System Prompt Master and Sections
 
 `system_prompts/master.md` assembles the system prompt from `role_prompt` and
-six section templates under `system_prompts/master/`. The master applies to
+seven section templates under `system_prompts/master/`. The master applies to
 every catalogued type. For types without a role template, `role_prompt` is empty.
 
 The shipped sections are:
@@ -269,6 +269,7 @@ The shipped sections are:
 - `system_prompts/master/task_links.md` — referring to CyDo tasks
 - `system_prompts/master/suggestions.md` — reply suggestions (included when `interactive` and `suggestions` are both set)
 - `system_prompts/master/status_file.md` — the task's status file (included when `status_file` is set)
+- `system_prompts/master/singleton.md` — reaching the user through AskUserQuestion (included when `singleton_session` is set)
 
 Each section file resolves through the same prompt search path as other
 templates. Placing an empty file at a higher-priority layer removes that
@@ -276,8 +277,8 @@ section, and writing `{{ default }}` inside a section override extends the
 lower-priority section.
 
 The master and its sections receive `task_type`, `tid` (the task ID),
-`role_prompt`, `generated_guidance`, `interactive`, `suggestions`, and
-`status_file`, plus
+`role_prompt`, `generated_guidance`, `interactive`, `suggestions`,
+`status_file`, and `singleton_session` (set for singleton tasks), plus
 `output_file` and `output_dir` when set. Role templates also receive
 `task_type` and `tid`. To exclude a section for a single task type, gate
 `{{ default }}` on `task_type` in a section override:

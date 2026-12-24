@@ -3174,7 +3174,8 @@ string renderSystemPromptSource(ref const TaskTypeDef def, string[] typesDirs,
 	if (!hasRole)
 		enforce!PromptConfigException(def.system_prompt_template.length == 0, format(
 			"Task type '%s' role template '%s' not found.", def.name, def.system_prompt_template));
-	foreach (key; ["generated_guidance", "interactive", "suggestions", "stewards", "status_file"])
+	foreach (key; ["generated_guidance", "interactive", "suggestions", "stewards", "status_file",
+			"singleton_session"])
 		if (key !in extraVars)
 			throw new Exception(format(
 				"Task type '%s' requires %s when loading a system prompt.",
@@ -3847,6 +3848,7 @@ string[string] buildTaskGuidancePromptVars(const(TaskTypeDef)[] allTypes, string
 		"suggestions": suggestionsStr,
 		"stewards": stewardsStr,
 		"status_file": statusFile,
+		"singleton_session": audience == TaskAudience.singleton ? "true" : "",
 	];
 }
 
@@ -4571,9 +4573,11 @@ unittest // Each required system prompt variable must be supplied, even if its v
 
 	auto def = TaskTypeDef(name: "test");
 	auto source = TaskTemplateSource(text: "Role prompt");
-	foreach (missing; ["generated_guidance", "interactive", "suggestions", "stewards", "status_file"])
+	foreach (missing; ["generated_guidance", "interactive", "suggestions", "stewards", "status_file",
+			"singleton_session"])
 	{
-		auto vars = ["generated_guidance": "", "interactive": "", "suggestions": "", "stewards": "", "status_file": ""];
+		auto vars = ["generated_guidance": "", "interactive": "", "suggestions": "", "stewards": "", "status_file": "",
+			"singleton_session": ""];
 		vars.remove(missing);
 		auto error = collectException(renderSystemPromptSource(def, null, source, "", vars));
 		assert(error !is null, missing);
@@ -4862,7 +4866,8 @@ unittest // Override variables are checked even along branches the render skips.
 	auto role = resolveSystemPromptSource(type, null, Nullable!string(
 		"{% if generated_guidance %}{{ hidden_role_variable }}{% endif %}"));
 	auto unknownRole = collectException!ConfigFileException(renderSystemPromptSource(
-		type, null, role, "", ["generated_guidance": "", "interactive": "", "suggestions": "", "stewards": "", "status_file": ""]));
+		type, null, role, "", ["generated_guidance": "", "interactive": "", "suggestions": "", "stewards": "", "status_file": "",
+			"singleton_session": ""]));
 	assert(unknownRole !is null && unknownRole.msg.canFind("hidden_role_variable")
 		&& unknownRole.msg.canFind("System prompt template"));
 
